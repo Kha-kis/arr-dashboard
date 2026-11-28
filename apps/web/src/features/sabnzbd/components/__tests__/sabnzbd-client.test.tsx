@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
 	globalAction: vi.fn(),
 	jobAction: vi.fn(),
+	correlation: { isFetching: false, isError: false, isSuccess: true },
 }));
 
 vi.mock("next/link", () => ({
@@ -94,8 +95,7 @@ vi.mock("../../lib/sabnzbd-model", () => ({
 	useSabGlobalAction: () => ({ mutateAsync: mocks.globalAction, isPending: false }),
 	useSabJobAction: () => ({ mutateAsync: mocks.jobAction, isPending: false }),
 	useSabCorrelation: (instanceId: string) => ({
-		isFetching: false,
-		isError: false,
+		...mocks.correlation,
 		refetch: vi.fn(),
 		data:
 			instanceId === "sab-1"
@@ -113,6 +113,7 @@ import { SabnzbdClient } from "../sabnzbd-client";
 
 afterEach(() => {
 	cleanup();
+	Object.assign(mocks.correlation, { isFetching: false, isError: false, isSuccess: true });
 	vi.restoreAllMocks();
 });
 
@@ -161,5 +162,22 @@ describe("SABnzbd operator page", () => {
 		);
 		expect(screen.getByText(/Sonarr · TV · Synthetic Series/)).toBeInTheDocument();
 		expect(screen.getByRole("status")).toHaveTextContent("Only exact unique matches are shown");
+	});
+
+	it("withholds cached matches during a refetch and after its failure", async () => {
+		const { rerender } = render(<SabnzbdClient />);
+		await act(async () =>
+			fireEvent.click(screen.getByRole("button", { name: "Match library items" })),
+		);
+		expect(screen.getByText(/Sonarr · TV · Synthetic Series/)).toBeInTheDocument();
+
+		mocks.correlation.isFetching = true;
+		rerender(<SabnzbdClient />);
+		expect(screen.queryByText(/Synthetic Series/)).not.toBeInTheDocument();
+
+		Object.assign(mocks.correlation, { isFetching: false, isError: true, isSuccess: false });
+		rerender(<SabnzbdClient />);
+		expect(screen.queryByText(/Synthetic Series/)).not.toBeInTheDocument();
+		expect(screen.getByRole("status")).toHaveTextContent("Library matching is unavailable");
 	});
 });

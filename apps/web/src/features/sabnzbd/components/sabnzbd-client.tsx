@@ -107,6 +107,13 @@ export function SabnzbdClient() {
 				<div className="grid gap-5 xl:grid-cols-2">
 					{(data?.instances ?? []).map((instance) => {
 						const label = incognito ? getLinuxInstanceName(instance.label) : instance.label;
+						const matching =
+							correlationInstanceId === instance.id &&
+							instance.reachable &&
+							correlation.isSuccess &&
+							!correlation.isFetching
+								? correlation.data
+								: undefined;
 						return (
 							<GlassmorphicCard key={instance.id}>
 								<div className="space-y-5 p-5">
@@ -178,10 +185,10 @@ export function SabnzbdClient() {
 												{instance.queueCoverage}
 											</span>
 										</div>
-										{correlationInstanceId === instance.id && correlation.data ? (
+										{matching ? (
 											<p role="status" className="mb-2 text-xs text-muted-foreground">
-												Read-only library matching is {correlation.data.coverage}. Only exact unique
-												matches are shown.
+												Read-only library matching is {matching.coverage}. Only exact unique matches
+												are shown.
 											</p>
 										) : null}
 										{correlationInstanceId === instance.id && correlation.isError ? (
@@ -194,10 +201,7 @@ export function SabnzbdClient() {
 										) : null}
 										<div className="space-y-2">
 											{instance.queue.map((job) => {
-												const match =
-													correlationInstanceId === instance.id
-														? correlation.data?.matches[job.nzoId]
-														: undefined;
+												const match = matching?.matches[job.nzoId];
 												return (
 													<div
 														key={job.nzoId}

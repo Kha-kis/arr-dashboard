@@ -89,13 +89,26 @@ function configuredSabEndpoint(config: ArrDownloadClient): string | null {
 
 function configuredClients(value: unknown): ArrDownloadClient[] | null {
 	if (!Array.isArray(value) || value.length > 200) return null;
-	return value.map(record);
+	const configs = value.map(record);
+	if (
+		configs.some(
+			(config) =>
+				typeof config.name !== "string" ||
+				!config.name.trim() ||
+				typeof config.implementation !== "string" ||
+				!config.implementation.trim(),
+		)
+	)
+		return null;
+	return configs;
 }
 
 function queueRecords(value: unknown): ArrQueueRecord[] | null {
-	const records = record(value).records;
-	if (!Array.isArray(records) || records.length > 100) return null;
-	return records.map(record);
+	const { records, totalRecords } = record(value);
+	if (!Array.isArray(records) || records.length > 100 || totalRecords !== records.length)
+		return null;
+	if (records.some((row) => !row || typeof row !== "object" || Array.isArray(row))) return null;
+	return records;
 }
 
 function positiveId(value: unknown): number | null {
@@ -119,7 +132,7 @@ export async function correlateSabQueue(
 	const target = canonicalEndpoint(sabBaseUrl);
 	if (!target) return associations;
 	const allMatches = new Map<string, Library[]>();
-	await Promise.all(
+	const verifiedScopes = await Promise.all(
 		arrInstances.map(async (instance) => {
 			try {
 				const client =
@@ -128,25 +141,32 @@ export async function correlateSabQueue(
 						: instance.service === "RADARR"
 							? factory.createRadarrClient(instance, { timeout: 4_000 })
 							: null;
-				if (!client) return;
-				const [rawConfigs, rawQueue] = await Promise.all([
-					client.downloadClient.getAll(),
-					client.queue.get({ pageSize: 100 }),
-				]);
-				const configs = configuredClients(rawConfigs);
-				const records = queueRecords(rawQueue);
-				if (!configs || !records) return;
-				const matchingConfigs = configs.filter(
-					(config) =>
-						config.implementation === "SABnzbd" && configuredSabEndpoint(config) === target,
+				if (!client) return false;
+				const configs = configuredClients(await client.downloadClient.getAll());
+				if (!configs) return false;
+				const names = new Set<string>();
+				for (const config of configs) {
+					if (scalar(config.implementation).toLowerCase() !== "sabnzbd") continue;
+					const endpoint = configuredSabEndpoint(config);
+					if (!endpoint) return false;
+					if (endpoint === target) names.add(scalar(config.name));
+				}
+				if (!names.size) return true;
+				const records = queueRecords(
+					await client.queue.get(
+						instance.service === "SONARR"
+							? { pageSize: 100, includeSeries: true }
+							: { pageSize: 100, includeMovie: true },
+					),
 				);
-				const names = matchingConfigs.map((config) => scalar(config.name)).filter(Boolean);
+				if (!records) return false;
 				for (const row of records) {
 					const downloadId = scalar(row.downloadId);
 					const clientName = scalar(row.downloadClient);
-					if (!downloadId || !clientName || !names.includes(clientName)) continue;
-					const matchingNameCount = names.filter((name) => name === clientName).length;
-					if (matchingNameCount !== 1) continue;
+					if (!downloadId || !clientName || !names.has(clientName)) continue;
+					if (configs.filter((config) => scalar(config.name) === clientName).length !== 1) {
+						return false;
+					}
 					const rawTitle =
 						instance.service === "SONARR"
 							? scalar(row.seriesTitle ?? record(row.series).title)
@@ -166,11 +186,14 @@ export async function correlateSabQueue(
 					});
 					allMatches.set(downloadId, found);
 				}
+				return true;
 			} catch {
-				// Correlation is optional, read-only enrichment; provider failures never become a match.
+				return false;
 			}
 		}),
 	);
+	// An unread or truncated relevant scope can hide another match for the same download ID.
+	if (!verifiedScopes.every(Boolean)) return associations;
 	for (const job of sabJobs) {
 		const matches = allMatches.get(job.nzoId);
 		if (matches?.length === 1) associations.set(job.nzoId, matches[0]!);
