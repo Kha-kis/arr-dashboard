@@ -31,6 +31,21 @@ describe("SABnzbd API client", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		["http://sab.example", "/api"],
+		["http://sab.example/nested/proxy", "/nested/proxy/api"],
+		["http://sab.example/nested/proxy///", "/nested/proxy/api"],
+	])(
+		"normalizes the trailing slash on %s while preserving its proxy path",
+		async (baseUrl, path) => {
+			const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse("{}"));
+			await sabCall(baseUrl, "synthetic-key", { mode: "queue" });
+			const [input] = fetchMock.mock.calls[0]!;
+			expect(new URL(String(input)).pathname).toBe(path);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
+
 	it("forwards only the optional same-request proxy authorization and still refuses redirects", async () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse('{"queue":{}}'));
 		await sabCall(

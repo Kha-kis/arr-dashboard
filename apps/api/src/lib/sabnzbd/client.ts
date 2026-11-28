@@ -47,7 +47,11 @@ export async function sabCall(
 			"SABnzbd URL must be an HTTP(S) address without credentials, query, or fragment",
 		);
 	}
-	const url = new URL(`${baseUrl.replace(/\/+$/, "")}/api`);
+	let baseUrlEnd = baseUrl.length;
+	while (baseUrlEnd > 0 && baseUrl[baseUrlEnd - 1] === "/") {
+		baseUrlEnd -= 1;
+	}
+	const url = new URL(`${baseUrl.slice(0, baseUrlEnd)}/api`);
 	if (!["http:", "https:"].includes(url.protocol)) {
 		throw new Error("SABnzbd URL must use HTTP or HTTPS");
 	}
