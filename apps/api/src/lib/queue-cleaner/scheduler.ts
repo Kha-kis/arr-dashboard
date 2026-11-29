@@ -1,5 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import {
+	isUnenteredQueueCleanerResultError,
+	persistQueueCleanerRunResult,
+} from "../backup/restore-runtime-client.js";
+import {
 	acquireCleanupOperationGuard,
 	withIndependentCleanupOperationGuard,
 } from "../library-cleanup/cleanup-maintenance-gate.js";
@@ -21,10 +25,7 @@ import {
 	MAX_CLEAN_DURATION_MS,
 	SCHEDULER_TICK_MS,
 } from "./constants.js";
-import {
-	queueCleanerSqliteDiagnosticsFrom,
-	runQueueCleanerSqliteTransaction,
-} from "./sqlite-contention-diagnostics.js";
+import { queueCleanerSqliteDiagnosticsFrom } from "./sqlite-contention-diagnostics.js";
 
 const log = loggers.scheduler;
 
@@ -688,6 +689,7 @@ class QueueCleanerScheduler {
 		});
 
 		let exceededReportingDeadline = false;
+		let sqliteResultPending = false;
 		try {
 			const execution = this.trackWork(
 				withIndependentCleanupOperationGuard(() =>
@@ -757,44 +759,24 @@ class QueueCleanerScheduler {
 			const durationMs = Date.now() - startTime;
 			const completedAt = new Date();
 
-			// Update log and config state in a transaction for consistency
-			await runQueueCleanerSqliteTransaction(
-				app.config?.DATABASE_URL,
-				"run-result-commit",
-				(callback) => app.prisma.$transaction(callback),
-				async (tx) => {
-					// Update log with results
-					await tx.queueCleanerLog.update({
-						where: { id: logEntry.id },
-						data: {
-							itemsCleaned: result.itemsCleaned,
-							itemsSkipped: result.itemsSkipped,
-							itemsWarned: result.itemsWarned,
-							isDryRun: result.isDryRun,
-							cleanedItems:
-								result.cleanedItems.length > 0 ? JSON.stringify(result.cleanedItems) : null,
-							skippedItems:
-								result.skippedItems.length > 0 ? JSON.stringify(result.skippedItems) : null,
-							warnedItems:
-								result.warnedItems.length > 0 ? JSON.stringify(result.warnedItems) : null,
-							status: result.status,
-							message: result.message,
-							durationMs,
-							completedAt,
-						},
-					});
-
-					// Update config state
-					await tx.queueCleanerConfig.update({
-						where: { instanceId },
-						data: {
-							lastRunAt: completedAt,
-							lastRunItemsCleaned: result.itemsCleaned,
-							lastRunItemsSkipped: result.itemsSkipped,
-						},
-					});
-				},
-			);
+			const databaseUrl = app.config?.DATABASE_URL;
+			sqliteResultPending = databaseUrl?.startsWith("file:") === true;
+			await persistQueueCleanerRunResult(app.prisma, databaseUrl, {
+				logId: logEntry.id,
+				instanceId,
+				itemsCleaned: result.itemsCleaned,
+				itemsSkipped: result.itemsSkipped,
+				itemsWarned: result.itemsWarned,
+				isDryRun: result.isDryRun,
+				cleanedItems: result.cleanedItems.length > 0 ? JSON.stringify(result.cleanedItems) : null,
+				skippedItems: result.skippedItems.length > 0 ? JSON.stringify(result.skippedItems) : null,
+				warnedItems: result.warnedItems.length > 0 ? JSON.stringify(result.warnedItems) : null,
+				status: result.status,
+				message: result.message,
+				durationMs,
+				completedAt,
+			});
+			sqliteResultPending = false;
 
 			// Best-effort notifications remain inside the operation lease.
 			if (result.itemsCleaned > 0 && !result.isDryRun) {
@@ -865,10 +847,29 @@ class QueueCleanerScheduler {
 				? "Queue clean settled without a confirmed result after the " +
 					String(MAX_CLEAN_DURATION_MS / 1000) +
 					"-second reporting deadline. Some provider actions may have completed; review the upstream queue before retrying."
-				: getErrorMessage(error, "Unknown error");
+				: sqliteResultPending
+					? "Queue Cleaner could not confirm its saved result. Provider actions may have completed. Review the upstream queue before retrying."
+					: getErrorMessage(error, "Unknown error");
 			const contentionDiagnostics = queueCleanerSqliteDiagnosticsFrom(error);
 			if (contentionDiagnostics)
 				log.error(contentionDiagnostics, "Queue Cleaner SQLite transaction failed");
+
+			if (sqliteResultPending && isUnenteredQueueCleanerResultError(error)) {
+				// Result admission refused before either write. An ordinary
+				// fallback could compete with an independent writer or with a
+				// different result sharing the slot. Keep the Activity unresolved.
+				log.warn(
+					{
+						instanceId,
+						logId: logEntry.id,
+						operation: "run-result-commit",
+						boundary: "transaction-admission",
+						outcome: "unconfirmed",
+					},
+					"Queue Cleaner result remains unconfirmed after SQLite writer admission",
+				);
+				return;
+			}
 
 			// The result may already be committed when its acknowledgement is lost.
 			// If even the guarded terminal check is unavailable, preserve the single
@@ -894,11 +895,8 @@ class QueueCleanerScheduler {
 			}
 
 			if (!contentionDiagnostics) {
-				if (exceededReportingDeadline) {
-					log.error(
-						{ instanceId },
-						"Queue cleaner settled after reporting deadline without a confirmed result",
-					);
+				if (exceededReportingDeadline || sqliteResultPending) {
+					log.error({ instanceId }, "Queue Cleaner settled without a confirmed result");
 				} else {
 					log.error({ err: error, instanceLabel: config.instance.label }, "Queue cleaner error");
 				}
@@ -911,7 +909,9 @@ class QueueCleanerScheduler {
 				?.notify(
 					{
 						eventType: "QUEUE_CLEANER_FAILED",
-						title: `Queue cleaner failed on ${config.instance.label}`,
+						title: sqliteResultPending
+							? `Queue Cleaner result unconfirmed on ${config.instance.label}`
+							: `Queue cleaner failed on ${config.instance.label}`,
 						body: message,
 						url: "/settings?tab=queue-cleaner",
 						metadata: {

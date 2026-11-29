@@ -10,6 +10,7 @@ import { createRuntimePrismaClient } from "../../lib/backup/restore-runtime-clie
 import { withCleanupMaintenanceGuard } from "../../lib/library-cleanup/cleanup-maintenance-gate.js";
 import { createNotificationOutboxNativeFixture } from "../../lib/notifications/__tests__/notification-outbox-native-fixture.js";
 import { NotificationDispatcher } from "../../lib/notifications/notification-dispatcher.js";
+import * as prismaModule from "../../lib/prisma.js";
 import {
 	MANUAL_CLEAN_COOLDOWN_MINS,
 	MAX_CLEAN_DURATION_MS,
@@ -27,6 +28,8 @@ vi.mock("../../lib/queue-cleaner/cleaner-executor.js", () => ({
 	executeQueueCleaner: executors.clean,
 	executeEnhancedPreview: executors.preview,
 }));
+const ActualPrismaClient = prismaModule.PrismaClient;
+let restorePrismaConstructor: (() => void) | undefined;
 const RESULT_FAILURE = "Synthetic result transaction interrupted";
 const DEADLINE_RESULT_FAILURE =
 	"Queue clean settled without a confirmed result after the 300-second reporting deadline. Some provider actions may have completed; review the upstream queue before retrying.";
@@ -90,6 +93,10 @@ async function boot(
 		hold?: { phase: Phase; gate: Promise<void>; reject?: boolean };
 	} = {},
 ) {
+	// Some cases boot two fixtures sequentially. Keep each constructor
+	// observer on its own native clients and never wrap a previous spy.
+	restorePrismaConstructor?.();
+	restorePrismaConstructor = undefined;
 	const native = await createNotificationOutboxNativeFixture();
 	natives.push(native);
 	const owned = {
@@ -327,59 +334,75 @@ async function boot(
 		await pause("subscription");
 		return rows;
 	});
-	const transaction = prisma.$transaction.bind(prisma);
-	vi.spyOn(prisma, "$transaction").mockImplementation(async (operation, transactionOptions) => {
-		let wroteRunResult = false;
-		const result = await transaction(async (tx) => {
-			const resultWrite = tx.queueCleanerLog.update.bind(tx.queueCleanerLog);
-			const results: { update: AwaitOnly<typeof tx.queueCleanerLog.update> } = tx.queueCleanerLog;
-			vi.spyOn(results, "update").mockImplementation(async (args) => {
-				expect(owned.logs.map((row) => row.id)).toContain(args.where.id);
-				const row = await resultWrite(args);
-				wroteRunResult = true;
-				outcomes.push(row.status);
-				await pause("result");
-				return row;
-			});
-			const bookkeepingWrite = tx.queueCleanerConfig.update.bind(tx.queueCleanerConfig);
-			const bookkeeping: { update: AwaitOnly<typeof tx.queueCleanerConfig.update> } =
-				tx.queueCleanerConfig;
-			vi.spyOn(bookkeeping, "update").mockImplementation(async (args) => {
-				expect(args.where).toEqual({ instanceId: id });
-				const row = await bookkeepingWrite(args);
-				await pause("bookkeeping");
-				return row;
-			});
-			const historyWrite = tx.notificationLog.create.bind(tx.notificationLog);
-			const history: { create: AwaitOnly<typeof tx.notificationLog.create> } = tx.notificationLog;
-			vi.spyOn(history, "create").mockImplementation(async (args) => {
-				expect(args.data.channelId).toBe(channelId);
-				const row = await historyWrite(args);
-				logs.push(row.status);
-				await pause("log");
-				return row;
-			});
-			const channelWrite = tx.notificationChannel.updateMany.bind(tx.notificationChannel);
-			const channels: { updateMany: AwaitOnly<typeof tx.notificationChannel.updateMany> } =
-				tx.notificationChannel;
-			vi.spyOn(channels, "updateMany").mockImplementation(async (args) => {
-				expect(args.where?.id).toBe(channelId);
-				expect(args.where?.userId).toBe(owner);
-				const row = await channelWrite(args);
-				if (args.data.lastSendResult !== undefined) await pause("channel");
-				return row;
-			});
-			const value = await operation(tx);
-			if (wroteRunResult && options.resultFailure === "before-commit") {
+	const observeTransactions = (client: prismaModule.PrismaClientInstance) => {
+		const transaction = client.$transaction.bind(client);
+		vi.spyOn(client, "$transaction").mockImplementation(async (operation, transactionOptions) => {
+			let wroteRunResult = false;
+			const result = await transaction(async (tx) => {
+				const resultWrite = tx.queueCleanerLog.update.bind(tx.queueCleanerLog);
+				const results: { update: AwaitOnly<typeof tx.queueCleanerLog.update> } = tx.queueCleanerLog;
+				vi.spyOn(results, "update").mockImplementation(async (args) => {
+					expect(owned.logs.map((row) => row.id)).toContain(args.where.id);
+					const row = await resultWrite(args);
+					wroteRunResult = true;
+					outcomes.push(row.status);
+					await pause("result");
+					return row;
+				});
+				const bookkeepingWrite = tx.queueCleanerConfig.update.bind(tx.queueCleanerConfig);
+				const bookkeeping: { update: AwaitOnly<typeof tx.queueCleanerConfig.update> } =
+					tx.queueCleanerConfig;
+				vi.spyOn(bookkeeping, "update").mockImplementation(async (args) => {
+					expect(args.where).toEqual({ instanceId: id });
+					const row = await bookkeepingWrite(args);
+					await pause("bookkeeping");
+					return row;
+				});
+				const historyWrite = tx.notificationLog.create.bind(tx.notificationLog);
+				const history: { create: AwaitOnly<typeof tx.notificationLog.create> } = tx.notificationLog;
+				vi.spyOn(history, "create").mockImplementation(async (args) => {
+					expect(args.data.channelId).toBe(channelId);
+					const row = await historyWrite(args);
+					logs.push(row.status);
+					await pause("log");
+					return row;
+				});
+				const channelWrite = tx.notificationChannel.updateMany.bind(tx.notificationChannel);
+				const channels: { updateMany: AwaitOnly<typeof tx.notificationChannel.updateMany> } =
+					tx.notificationChannel;
+				vi.spyOn(channels, "updateMany").mockImplementation(async (args) => {
+					expect(args.where?.id).toBe(channelId);
+					expect(args.where?.userId).toBe(owner);
+					const row = await channelWrite(args);
+					if (args.data.lastSendResult !== undefined) await pause("channel");
+					return row;
+				});
+				const value = await operation(tx);
+				if (wroteRunResult && options.resultFailure === "before-commit") {
+					throw new Error(RESULT_FAILURE);
+				}
+				return value;
+			}, transactionOptions);
+			if (wroteRunResult && options.resultFailure === "after-commit") {
 				throw new Error(RESULT_FAILURE);
 			}
-			return value;
-		}, transactionOptions);
-		if (wroteRunResult && options.resultFailure === "after-commit") {
-			throw new Error(RESULT_FAILURE);
-		}
-		return result;
+			return result;
+		});
+	};
+	observeTransactions(prisma);
+	// The dedicated result client is constructed lazily. Attach the same
+	// real-transaction observer there before the scheduler starts its result.
+	const observedConstructor = new Proxy(ActualPrismaClient, {
+		construct(_target, [options]: [prismaModule.Prisma.PrismaClientOptions]) {
+			const nativeClient = new ActualPrismaClient(options);
+			observeTransactions(nativeClient);
+			return nativeClient;
+		},
 	});
+	const constructorSpy = vi
+		.spyOn(prismaModule, "PrismaClient")
+		.mockImplementation(observedConstructor);
+	restorePrismaConstructor = () => constructorSpy.mockRestore();
 	const result = {
 		itemsCleaned: options.outcome === "removed" || options.outcome === "both" ? 1 : 0,
 		itemsWarned: options.outcome === "warned" || options.outcome === "both" ? 1 : 0,
