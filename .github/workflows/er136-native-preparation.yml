@@ -1,0 +1,79 @@
+name: Disposable Native ARM64 Preparation
+on:
+  push:
+    branches: [qualification/er136-arm64-preparation]
+permissions:
+  contents: read
+env:
+  PROOF_SOURCE: f275ace8138e9cd43b4d189615d2867834bbbfa0
+  PROOF_TREE: 2beadf9bde2ae9ad6725ef46c02a9e05fe40090d
+jobs:
+  local-build-and-verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PROOF_SOURCE }}
+          persist-credentials: "false"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4abbbbce0c15c1
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+        with:
+          version: "10.33.0"
+      - name: Install pinned browser dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Verify native architecture and build locally
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          test "$(git rev-parse HEAD)" = "$PROOF_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PROOF_TREE"
+          image="arr-er136-proof:$GITHUB_RUN_ID"
+          docker build --platform linux/arm64 --build-arg VERSION=2.25.3 \
+            --build-arg COMMIT_SHA="$PROOF_SOURCE" --tag "$image" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$PROOF_SOURCE"
+          echo "Native ARM64 source $PROOF_SOURCE tree $PROOF_TREE"
+          echo "LOCAL_PROOF_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Verify packaged runtime, clean restart and browser
+        run: |
+          set -euo pipefail
+          vol=$(docker volume create "arr-er136-proof-$GITHUB_RUN_ID")
+          cid=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+            docker volume rm "$vol" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          cid=$(docker run -d --mount "type=volume,src=$vol,dst=/config" \
+            -e PUID=1000 -e PGID=1000 \
+            -p 127.0.0.1:3000:3000 -p 127.0.0.1:3001:3001 "$LOCAL_PROOF_IMAGE")
+          ready() {
+            for _ in $(seq 1 150); do
+              if curl -fsS http://127.0.0.1:3001/health 2>/dev/null |
+                jq -e --arg source "$PROOF_SOURCE" '.status=="ok" and .commit==$source and .version=="2.25.3"' >/dev/null &&
+                curl -fsS http://127.0.0.1:3000/login >/dev/null; then return 0; fi
+              test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true || break
+              sleep 1
+            done
+            return 1
+          }
+          ready
+          docker exec "$cid" node /app/api/validate-provider-runtime.cjs /app/api/providers/sqlite sqlite
+          docker exec "$cid" node /app/api/validate-provider-runtime.cjs /app/api/providers/postgresql postgresql
+          docker stop --time 120 "$cid"
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")" = "exited 0 false"
+          docker start "$cid"
+          ready
+          CI=true pnpm exec playwright test e2e/trash-cache-mobile.spec.ts --project=chromium --retries=0
+          docker stop --time 120 "$cid"
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")" = "exited 0 false"
+      - name: Verify SQLite storage lifecycle and legacy encrypted Restore
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release_sqlite_storage.py "$LOCAL_PROOF_IMAGE" arm64 "$RUNNER_TEMP/er136-storage.json"
+          jq -c . "$RUNNER_TEMP/er136-storage.json"
