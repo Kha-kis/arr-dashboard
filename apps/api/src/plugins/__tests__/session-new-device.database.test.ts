@@ -538,12 +538,18 @@ describe("actual scheduler new-device baseline and native outbox", () => {
 			transcodingInfo: { isVideoDirect: false, isAudioDirect: false },
 		}));
 		await boot();
+		expect(app?.getNewDeviceHistoryPause?.()).toBeUndefined();
 		await tick();
+		expect(app?.getNewDeviceHistoryPause?.()).toEqual({
+			reason: "history-read-failed",
+			observedAt: new realDate(now).toISOString(),
+		});
 		expect((await events()).map((event) => event.eventType).sort()).toEqual([
 			"JELLYFIN_CONCURRENT_PEAK",
 			"JELLYFIN_TRANSCODE_HEAVY",
 		]);
 		await tick(5);
+		expect(app?.getNewDeviceHistoryPause?.()).toBeUndefined();
 		expect(read).toHaveBeenCalledTimes(2);
 		expect((await events()).filter((event) => event.eventType === "JELLYFIN_NEW_DEVICE")).toEqual(
 			[],

@@ -49,6 +49,14 @@ const MAX_HISTORICAL_IDLE_RECEIPTS = 24;
 
 type HistoryPauseReason = "history-incomplete" | "history-scan-limit" | "history-read-failed";
 
+type HistoryPause = Readonly<{ reason: HistoryPauseReason; observedAt: string }>;
+
+declare module "fastify" {
+	interface FastifyInstance {
+		getNewDeviceHistoryPause?: () => HistoryPause | undefined;
+	}
+}
+
 function notificationDeviceLabel(platform: unknown, fallback?: unknown): string | undefined {
 	const primary = typeof platform === "string" ? platform.trim() : "";
 	return primary || (typeof fallback === "string" ? fallback.trim() || undefined : undefined);
@@ -105,7 +113,8 @@ const sessionSnapshotSchedulerPlugin = fastifyPlugin(
 		let platformRebuild: Promise<PlatformBaseline> | null = null;
 		let observedDuringRebuild: Set<string> | null = null;
 		let platformCacheBuiltAt = 0;
-		let reportedHistoryPause: HistoryPauseReason | undefined;
+		let reportedHistoryPause: HistoryPause | undefined;
+		app.decorate("getNewDeviceHistoryPause", () => reportedHistoryPause);
 		const PLATFORM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Rebuild every 6 hours
 
 		/** Resolve history before either provider can persist the current tick. */
@@ -279,7 +288,7 @@ const sessionSnapshotSchedulerPlugin = fastifyPlugin(
 				for (const platform of observed) platforms.add(platform);
 				baseline.platforms = platforms;
 				baseline.complete = complete;
-				if (!admissionClosed && pauseReason !== reportedHistoryPause) {
+				if (!admissionClosed && pauseReason !== reportedHistoryPause?.reason) {
 					const observedAt = new Date().toISOString();
 					if (pauseReason) {
 						app.log.warn(
@@ -292,7 +301,7 @@ const sessionSnapshotSchedulerPlugin = fastifyPlugin(
 							"New-device alerts resumed after session history verification",
 						);
 					}
-					reportedHistoryPause = pauseReason;
+					reportedHistoryPause = pauseReason ? { reason: pauseReason, observedAt } : undefined;
 				}
 				return baseline;
 			})();
