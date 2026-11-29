@@ -24,7 +24,8 @@ export async function collectSabnzbdSignals(
 	const items: PulseItem[] = [];
 	const now = new Date().toISOString();
 
-	for (const instance of instances) {
+	const collectInstance = async (instance: (typeof instances)[number]): Promise<PulseItem[]> => {
+		const items: PulseItem[] = [];
 		let apiKey: string;
 		try {
 			apiKey = app.encryptor.decrypt({
@@ -45,7 +46,7 @@ export async function collectSabnzbdSignals(
 				source: "sabnzbd",
 				timestamp: now,
 			});
-			continue;
+			return items;
 		}
 
 		try {
@@ -77,7 +78,7 @@ export async function collectSabnzbdSignals(
 					source: "sabnzbd",
 					timestamp: now,
 				});
-				continue;
+				return items;
 			}
 			if (warningList.length > 0) {
 				const sample = "SABnzbd reported an active warning.";
@@ -124,6 +125,11 @@ export async function collectSabnzbdSignals(
 				timestamp: now,
 			});
 		}
+		return items;
+	};
+	for (let start = 0; start < instances.length; start += 2) {
+		const batch = await Promise.all(instances.slice(start, start + 2).map(collectInstance));
+		for (const signals of batch) items.push(...signals);
 	}
 
 	return items;
