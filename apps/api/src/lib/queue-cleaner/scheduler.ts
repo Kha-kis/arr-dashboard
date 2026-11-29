@@ -1,5 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { persistQueueCleanerRunResult } from "../backup/restore-runtime-client.js";
+import {
+	isQueueCleanerResultSlotRefusal,
+	persistQueueCleanerRunResult,
+} from "../backup/restore-runtime-client.js";
 import {
 	acquireCleanupOperationGuard,
 	withIndependentCleanupOperationGuard,
@@ -853,12 +856,13 @@ class QueueCleanerScheduler {
 
 			if (
 				sqliteResultPending &&
-				contentionDiagnostics?.nativeCode === "SQLITE_BUSY" &&
-				!contentionDiagnostics.transactionEntered
+				(isQueueCleanerResultSlotRefusal(error) ||
+					(contentionDiagnostics?.nativeCode === "SQLITE_BUSY" &&
+						!contentionDiagnostics.transactionEntered))
 			) {
-				// Native writer admission refused before either result write. A
-				// second writer can interfere with the peer still holding the
-				// reservation in DELETE mode. Retain the original Activity row.
+				// Result admission refused before either write. An ordinary
+				// fallback could compete with an independent writer or with a
+				// different result sharing the slot. Keep the Activity unresolved.
 				log.warn(
 					{ instanceId, logId: logEntry.id },
 					"Queue Cleaner result remains unconfirmed after SQLite writer admission",

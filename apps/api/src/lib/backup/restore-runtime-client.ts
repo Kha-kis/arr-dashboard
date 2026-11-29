@@ -90,6 +90,8 @@ type QueueCleanerRunResult = Readonly<{
 	durationMs: number;
 	completedAt: Date;
 }>;
+const queueCleanerResultSlotRefusals = new WeakSet<object>();
+
 type QueueCleanerResultAttempt = {
 	assertAdmission(): void;
 	initialize?: () => Promise<void>;
@@ -223,6 +225,17 @@ export function withIsolatedRuntimePrismaBulkReadClient<T>(
 	return withIsolatedRuntimePrismaReadClient(prisma, operation, { workload: "bulk-cache" });
 }
 
+/** The result slot refused admission before either result write. */
+export function isQueueCleanerResultSlotRefusal(error: unknown): boolean {
+	return typeof error === "object" && error !== null && queueCleanerResultSlotRefusals.has(error);
+}
+
+function refuseQueueCleanerResultSlot(): never {
+	const refusal = new RestoreRuntimeAdmissionError();
+	queueCleanerResultSlotRefusals.add(refusal);
+	throw refusal;
+}
+
 /** Only the fixed Activity/config pair can use the SQLite result connection. */
 export async function persistQueueCleanerRunResult(
 	prisma: Pick<PrismaClientInstance, "$transaction">,
@@ -312,10 +325,10 @@ function createQueueCleanerResultSlot(
 				const assertAdmission = () => {
 					loan();
 					if (closing || isClientClosed() || performance.now() >= admissionUntil)
-						throw new RestoreRuntimeAdmissionError();
+						refuseQueueCleanerResultSlot();
 				};
 				assertAdmission();
-				if (!(await acquire(admissionUntil))) throw new RestoreRuntimeAdmissionError();
+				if (!(await acquire(admissionUntil))) refuseQueueCleanerResultSlot();
 				try {
 					assertAdmission();
 					const attempt: QueueCleanerResultAttempt = { assertAdmission };
