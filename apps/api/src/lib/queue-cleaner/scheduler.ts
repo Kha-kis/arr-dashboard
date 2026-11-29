@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import {
-	isQueueCleanerResultSlotRefusal,
+	isUnenteredQueueCleanerResultError,
 	persistQueueCleanerRunResult,
 } from "../backup/restore-runtime-client.js";
 import {
@@ -854,17 +854,18 @@ class QueueCleanerScheduler {
 			if (contentionDiagnostics)
 				log.error(contentionDiagnostics, "Queue Cleaner SQLite transaction failed");
 
-			if (
-				sqliteResultPending &&
-				(isQueueCleanerResultSlotRefusal(error) ||
-					(contentionDiagnostics?.nativeCode === "SQLITE_BUSY" &&
-						!contentionDiagnostics.transactionEntered))
-			) {
+			if (sqliteResultPending && isUnenteredQueueCleanerResultError(error)) {
 				// Result admission refused before either write. An ordinary
 				// fallback could compete with an independent writer or with a
 				// different result sharing the slot. Keep the Activity unresolved.
 				log.warn(
-					{ instanceId, logId: logEntry.id },
+					{
+						instanceId,
+						logId: logEntry.id,
+						operation: "run-result-commit",
+						boundary: "transaction-admission",
+						outcome: "unconfirmed",
+					},
 					"Queue Cleaner result remains unconfirmed after SQLite writer admission",
 				);
 				return;

@@ -8,7 +8,10 @@ import Database from "better-sqlite3";
 import type { FastifyInstance } from "fastify";
 import { afterAll, expect, it, vi } from "vitest";
 import { SqliteSchemaFixture } from "../../__tests__/sqlite-schema-fixture.js";
-import { openRestoreRuntime } from "../../backup/restore-runtime-admission.js";
+import {
+	openRestoreRuntime,
+	RestoreRuntimeAdmissionError,
+} from "../../backup/restore-runtime-admission.js";
 import { createRuntimePrismaClient } from "../../backup/restore-runtime-client.js";
 import { withCleanupMaintenanceGuard } from "../../library-cleanup/cleanup-maintenance-gate.js";
 import { getQueueCleanerScheduler } from "../scheduler.js";
@@ -27,6 +30,8 @@ it.each([
 	{ mode: "DELETE", delayMs: 5300, ackLost: false, fault: "exhaustion" },
 	{ mode: "WAL", delayMs: 650, ackLost: false, fault: "late" },
 	{ mode: "DELETE", delayMs: 650, ackLost: false, fault: "late" },
+	{ mode: "WAL", delayMs: 650, ackLost: false, fault: "opaque-admission" },
+	{ mode: "DELETE", delayMs: 650, ackLost: false, fault: "opaque-admission" },
 ])(
 	"$mode persists a result under a $delayMs ms writer (acknowledgement lost: $ackLost, fault: $fault)",
 	async ({ mode, delayMs, ackLost, fault }) => {
@@ -108,6 +113,7 @@ it.each([
 			const notify = vi.fn(async (_event: { eventType: string }) => {});
 			let entries = 0;
 			let actualCommits = 0;
+			const fallback = vi.spyOn(prisma.queueCleanerLog, "updateMany");
 			let firstWrite: Database.Database | undefined;
 			let resultHandle: Database.Database | undefined;
 			const resultStatements: string[] = [];
@@ -149,6 +155,18 @@ it.each([
 				const statement = prepare.call(this, sql);
 				const transactionSql = this === resultHandle && this.inTransaction;
 				if (transactionSql) resultStatements.push(sql);
+				if (transactionSql && fault === "opaque-admission" && sql.endsWith("WHERE 0")) {
+					const original = statement.run;
+					statement.run = function (this: typeof statement, ...args: unknown[]) {
+						try {
+							return Reflect.apply(original, this, args);
+						} catch (error) {
+							if (error instanceof Database.SqliteError && error.code === "SQLITE_BUSY")
+								throw new RestoreRuntimeAdmissionError();
+							throw error;
+						}
+					} as typeof statement.run;
+				}
 				if (transactionSql && sql === "ROLLBACK") rolledBackAt = performance.now();
 				if (transactionSql && /UPDATE .*queue_cleaner_logs/i.test(sql)) {
 					firstWrite = this;
@@ -255,13 +273,15 @@ it.each([
 			expect(resultStatements[0]).toMatch(/UPDATE "RestoreRuntimeControl".*WHERE 0/i);
 			if (fault) {
 				expect(rolledBackAt).toBeDefined();
-				expect(rolledBackAt! - startedAt).toBeGreaterThanOrEqual(4800);
+				if (fault !== "opaque-admission")
+					expect(rolledBackAt! - startedAt).toBeGreaterThanOrEqual(4800);
 				expect(resultStatements.some((sql) => /UPDATE .*queue_cleaner_configs/i.test(sql))).toBe(
 					false,
 				);
 				expect(firstWrite === resultHandle).toBe(fault === "late");
 				expect(resultHandle?.inTransaction).toBe(false);
-				if (fault === "exhaustion") {
+				if (fault === "exhaustion" || fault === "opaque-admission") {
+					expect(fallback).not.toHaveBeenCalled();
 					expect(logs).toEqual([{ status: "running", itemsCleaned: 0, completedAt: null }]);
 					expect(config).toEqual({ lastRunItemsCleaned: 0 });
 					expect(notify).not.toHaveBeenCalled();

@@ -90,7 +90,7 @@ type QueueCleanerRunResult = Readonly<{
 	durationMs: number;
 	completedAt: Date;
 }>;
-const queueCleanerResultSlotRefusals = new WeakSet<object>();
+const unenteredQueueCleanerResultErrors = new WeakSet<object>();
 
 type QueueCleanerResultAttempt = {
 	assertAdmission(): void;
@@ -225,15 +225,11 @@ export function withIsolatedRuntimePrismaBulkReadClient<T>(
 	return withIsolatedRuntimePrismaReadClient(prisma, operation, { workload: "bulk-cache" });
 }
 
-/** The result slot refused admission before either result write. */
-export function isQueueCleanerResultSlotRefusal(error: unknown): boolean {
-	return typeof error === "object" && error !== null && queueCleanerResultSlotRefusals.has(error);
-}
-
-function refuseQueueCleanerResultSlot(): never {
-	const refusal = new RestoreRuntimeAdmissionError();
-	queueCleanerResultSlotRefusals.add(refusal);
-	throw refusal;
+/** True only for an exact failed SQLite result whose write body never entered. */
+export function isUnenteredQueueCleanerResultError(error: unknown): boolean {
+	return (
+		typeof error === "object" && error !== null && unenteredQueueCleanerResultErrors.has(error)
+	);
 }
 
 /** Only the fixed Activity/config pair can use the SQLite result connection. */
@@ -316,6 +312,7 @@ function createQueueCleanerResultSlot(
 	});
 
 	return (isClientClosed, result) => {
+		let resultBodyEntered = false;
 		const operation = runQueueCleanerSqliteTransaction<void>(
 			context.databaseUrl,
 			"run-result-commit",
@@ -325,10 +322,10 @@ function createQueueCleanerResultSlot(
 				const assertAdmission = () => {
 					loan();
 					if (closing || isClientClosed() || performance.now() >= admissionUntil)
-						refuseQueueCleanerResultSlot();
+						throw new RestoreRuntimeAdmissionError();
 				};
 				assertAdmission();
-				if (!(await acquire(admissionUntil))) refuseQueueCleanerResultSlot();
+				if (!(await acquire(admissionUntil))) throw new RestoreRuntimeAdmissionError();
 				try {
 					assertAdmission();
 					const attempt: QueueCleanerResultAttempt = { assertAdmission };
@@ -347,10 +344,13 @@ function createQueueCleanerResultSlot(
 					assertAdmission();
 					return await client.prisma.$transaction(
 						async (tx) => {
-							if (!attempt.initialize) throw new RestoreRuntimeAdmissionError();
+							if (activeAttempt !== attempt || !attempt.initialize)
+								throw new RestoreRuntimeAdmissionError();
 							await attempt.initialize();
+							if (activeAttempt !== attempt) throw new RestoreRuntimeAdmissionError();
 							// The diagnostic callback boundary begins with the first
 							// result write, after guarded initialization succeeds.
+							resultBodyEntered = true;
 							return callback(tx);
 						},
 						{
@@ -366,7 +366,15 @@ function createQueueCleanerResultSlot(
 				}
 			},
 			(tx) => writeQueueCleanerRunResult(tx, result),
-		);
+		).catch((error: unknown) => {
+			// Classify only this invocation, after physically joining the slot.
+			// Driver expiry can replace a native busy cause with an opaque error.
+			if (typeof error === "object" && error !== null) {
+				if (resultBodyEntered) unenteredQueueCleanerResultErrors.delete(error);
+				else unenteredQueueCleanerResultErrors.add(error);
+			}
+			throw error;
+		});
 		operations.add(operation);
 		void operation.then(
 			() => operations.delete(operation),
@@ -1112,6 +1120,7 @@ function createGuardedPrismaClient(
 														remaining(),
 													);
 													await guard(loan, undefined, false, remaining);
+													assertTransaction();
 												};
 												return admitted;
 											}
