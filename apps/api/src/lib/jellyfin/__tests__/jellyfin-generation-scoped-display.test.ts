@@ -803,6 +803,21 @@ describe("generation-scoped episode display freshness", () => {
 		});
 	});
 
+	it("marks the episode evidence superseded when the unchanged parent ages out", async () => {
+		const f = fixture();
+		f.parent.publishedAt = new Date(now.getTime() - maxAgeMs - 1);
+
+		expect(await f.read()).toMatchObject({
+			available: true,
+			providerStatus: {
+				availability: "last-known",
+				reasonCodes: expect.arrayContaining(["publication-superseded"]),
+			},
+			mutationAvailable: false,
+			authority: null,
+		});
+	});
+
 	it("keeps a catalog-compatible replacement parent last-known", async () => {
 		const f = fixture();
 		f.parent.generationId = "replacement-generation";
