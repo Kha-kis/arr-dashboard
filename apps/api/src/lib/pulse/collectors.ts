@@ -69,6 +69,7 @@ import {
 import { createTautulliClient } from "../tautulli/tautulli-client.js";
 import { readOwnedTautulliObservation } from "../tautulli/tautulli-observation-repository.js";
 import { integrationHealth } from "../validation/integration-health.js";
+import { collectSabnzbdSignals } from "./sabnzbd-collector.js";
 
 // ============================================================================
 // Helpers
@@ -1939,4 +1940,5 @@ export const pulseCollectors: Collector[] = [
 	collectSchedulerHealth,
 	collectCleanupOpportunities,
 	collectQuiSignals,
+	collectSabnzbdSignals,
 ];
