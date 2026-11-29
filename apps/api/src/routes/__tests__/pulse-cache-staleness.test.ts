@@ -508,6 +508,45 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		});
 	});
 
+	it.each([
+		["JELLYFIN", "jellyfin_episode", "Jellyfin episodes"],
+		["EMBY", "emby_episode", "Emby episodes"],
+	] as const)(
+		"describes complete %s episode evidence retained after the parent was superseded",
+		async (service, cacheType, cacheLabel) => {
+			cacheStatuses = [];
+			evidenceMocks.readOwnedJellyfinCacheHealthSources.mockResolvedValueOnce([
+				makeHealthSource({
+					service,
+					cacheType,
+					status: {
+						availability: "last-known",
+						evidence: "complete",
+						latestAttempt: "successful",
+						reasonCodes: ["publication-superseded"],
+					},
+				}),
+			]);
+
+			const body = JSON.parse(
+				(await injectAuthenticated("GET", "/pulse?attentionOnly=true")).payload,
+			);
+			const item = body.items.find(
+				(item: { id: string }) =>
+					item.id === `cache-${service.toLowerCase()}-error-inst-jellyfin-${cacheType}`,
+			);
+			expect(item).toMatchObject({
+				severity: "warning",
+				title: `Home Jellyfin: ${cacheLabel} cache uses last-known evidence`,
+				detail: "Previous episode results were retained. A refresh needs current library evidence.",
+				actionUrl: "/settings",
+				actionLabel: "View status",
+				timestamp: "2026-09-01T00:00:00.000Z",
+			});
+			expect(item.action).toBeUndefined();
+		},
+	);
+
 	it("projects active running evidence as informational without an action", async () => {
 		cacheStatuses = [];
 		findJellyfinInstances.mockResolvedValueOnce([

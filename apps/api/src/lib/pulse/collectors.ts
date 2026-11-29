@@ -784,7 +784,21 @@ function projectJellyfinPulseItem(
 			actionLabel: "Check settings",
 		},
 	} as const;
-	const detail = details[projection.condition];
+	const retainedSupersededEpisode =
+		projection.condition === "unavailable" &&
+		cacheType.endsWith("_episode") &&
+		status?.availability === "last-known" &&
+		status.evidence === "complete" &&
+		status.reasonCodes.length === 1 &&
+		status.reasonCodes[0] === "publication-superseded";
+	const detail = retainedSupersededEpisode
+		? {
+				...details.unavailable,
+				suffix: "cache uses last-known evidence",
+				detail: "Previous episode results were retained. A refresh needs current library evidence.",
+				actionLabel: "View status",
+			}
+		: details[projection.condition];
 	const action =
 		projection.condition === "retryable-failure" && !activeWatch
 			? actionForCache(
