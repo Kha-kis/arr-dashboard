@@ -5,8 +5,8 @@ on:
 permissions:
   contents: read
 env:
-  PROOF_SOURCE: f275ace8138e9cd43b4d189615d2867834bbbfa0
-  PROOF_TREE: 2beadf9bde2ae9ad6725ef46c02a9e05fe40090d
+  PROOF_SOURCE: ab29a249634a99f3dfce4355d95156528adcfc86
+  PROOF_TREE: 622e0d64a621029bf5d9d1b271c2400955e72cd1
 jobs:
   local-build-and-verify:
     runs-on: ubuntu-24.04-arm
