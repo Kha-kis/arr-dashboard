@@ -35,11 +35,11 @@ import {
 	isReadarrClient,
 	isSonarrClient,
 } from "../arr/client-helpers.js";
-import { QuiApiError, QuiInstanceUnreachableError } from "../errors.js";
 import {
 	withIsolatedRuntimePrismaBulkReadClient,
 	withIsolatedRuntimePrismaReadClient,
 } from "../backup/restore-runtime-client.js";
+import { QuiApiError, QuiInstanceUnreachableError } from "../errors.js";
 import type { JellyfinCacheHealthInstance } from "../jellyfin/jellyfin-cache-health.js";
 import {
 	DEFAULT_JELLYFIN_CACHE_HEALTH_MAX_AGE_MS,
@@ -1583,6 +1583,13 @@ function actionForDisabledScheduler(jobId: string): PulseAction | undefined {
 	};
 }
 
+const deviceHistoryPauseDetails = {
+	"history-incomplete": "The 30-day session history could not verify whether a device is new.",
+	"history-scan-limit":
+		"The 30-day session history reached its scan limit before it could be verified.",
+	"history-read-failed": "The 30-day session history could not be read.",
+};
+
 const collectSchedulerHealth: Collector = async (app) => {
 	// Scheduler state is a process-global registry — all jobs are system-wide
 	// (backup, library-sync, trash-sync, etc.), not per-user. arr-dashboard is
@@ -1591,6 +1598,21 @@ const collectSchedulerHealth: Collector = async (app) => {
 	// collector needs per-user gating or the registry needs userId tracking.
 	const jobs = app.schedulerRegistry.list();
 	const items: PulseItem[] = [];
+	const pause = app.getNewDeviceHistoryPause?.();
+	if (pause) {
+		const id = "new-device-history-paused";
+		items.push({
+			id,
+			severity: "warning",
+			category: "operations",
+			title: "New-device alerts are paused",
+			detail: deviceHistoryPauseDetails[pause.reason],
+			actionUrl: `/pulse#${id}`,
+			actionLabel: "View in Pulse",
+			source: "system",
+			timestamp: pause.observedAt,
+		});
+	}
 
 	for (const job of jobs) {
 		// Rule 1: disabled with a meaningful reason takes precedence.
