@@ -1,0 +1,113 @@
+name: Disposable Native ARM64 Preparation
+on:
+  push:
+    branches: [qualification/er140-arm64-preparation]
+permissions:
+  contents: read
+env:
+  PROOF_SOURCE: 048e0f9c5d5b749d38ad78f8cf26eb0e75055100
+  PROOF_TREE: 029fac9bea00237070dc3850d784e4861c8cc2a8
+jobs:
+  local-build-and-verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PROOF_SOURCE }}
+          persist-credentials: "false"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+        with:
+          version: "10.33.0"
+      - name: Install pinned browser dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Verify native architecture and build locally
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          test "$(git rev-parse HEAD)" = "$PROOF_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PROOF_TREE"
+          image="arr-er140-proof:$GITHUB_RUN_ID"
+          docker build --platform linux/arm64 --build-arg VERSION=2.25.3 \
+            --build-arg COMMIT_SHA="$PROOF_SOURCE" --tag "$image" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$PROOF_SOURCE"
+          echo "Native ARM64 source $PROOF_SOURCE tree $PROOF_TREE"
+          echo "LOCAL_PROOF_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Verify packaged runtime, clean restart and browser
+        run: |
+          set -euo pipefail
+          vol=$(docker volume create "arr-er140-proof-$GITHUB_RUN_ID")
+          cid=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+            docker volume rm "$vol" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          cid=$(docker run -d --mount "type=volume,src=$vol,dst=/config" \
+            -e PUID=1000 -e PGID=1000 \
+            -p 127.0.0.1:3000:3000 -p 127.0.0.1:3001:3001 "$LOCAL_PROOF_IMAGE")
+          ready() {
+            for _ in $(seq 1 150); do
+              if curl -fsS http://127.0.0.1:3001/health 2>/dev/null |
+                jq -e --arg source "$PROOF_SOURCE" '.status=="ok" and .commit==$source and .version=="2.25.3"' >/dev/null &&
+                curl -fsS http://127.0.0.1:3000/login >/dev/null; then return 0; fi
+              test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true || break
+              sleep 1
+            done
+            return 1
+          }
+          ready
+          docker exec "$cid" node /app/api/validate-provider-runtime.cjs /app/api/providers/sqlite sqlite
+          docker exec "$cid" node /app/api/validate-provider-runtime.cjs /app/api/providers/postgresql postgresql
+          docker stop --time 120 "$cid"
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")" = "exited 0 false"
+          docker start "$cid"
+          ready
+          CI=true pnpm exec playwright test e2e/trash-cache-mobile.spec.ts --project=chromium --retries=0
+          docker stop --time 120 "$cid"
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")" = "exited 0 false"
+      - name: Verify SQLite storage lifecycle and legacy encrypted Restore
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release_sqlite_storage.py "$LOCAL_PROOF_IMAGE" arm64 "$RUNNER_TEMP/er140-storage.json"
+          jq -c . "$RUNNER_TEMP/er140-storage.json"
+      - name: Verify PostgreSQL 18 packaged startup on native ARM64
+        run: |
+          set -euo pipefail
+          suffix="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          net=$(docker network create --internal "arr-er140-pg18-$suffix")
+          pg=""
+          api=""
+          cleanup() {
+            if [[ -n "$api" ]]; then docker rm -fv "$api" >/dev/null 2>&1 || true; fi
+            if [[ -n "$pg" ]]; then docker rm -fv "$pg" >/dev/null 2>&1 || true; fi
+            docker network rm "$net" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          password=$(openssl rand -hex 24)
+          pg=$(docker run -d --network "$net" --network-alias postgres -e POSTGRES_USER=arr \
+            -e POSTGRES_DB=arr -e POSTGRES_PASSWORD="$password" \
+            postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71)
+          for attempt in $(seq 1 45); do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U arr -d arr >/dev/null 2>&1; then break; fi
+            test "$attempt" != 45 || exit 1
+            sleep 1
+          done
+          test "$(docker exec "$pg" psql -U arr -d arr -XAtc 'SHOW server_version_num')" = "180007"
+          api=$(docker run -d --network "$net" -e DATABASE_URL="postgresql://arr:$password@postgres:5432/arr" \
+            -e TRASH_UPDATE_SCHEDULER_ENABLED=false "$LOCAL_PROOF_IMAGE")
+          for attempt in $(seq 1 60); do
+            if docker exec "$api" node -e 'fetch("http://127.0.0.1:3001/health").then(async r=>{const j=await r.json(); process.exit(r.ok&&j.status==="ok"&&j.commit===process.argv[1]?0:1)}).catch(()=>process.exit(1))' \
+              "$PROOF_SOURCE" >/dev/null 2>&1; then break; fi
+            test "$attempt" != 60 || exit 1
+            sleep 1
+          done
+          docker stop -t 120 "$api" >/dev/null
+          test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$api")" = "exited 0 false"
+          echo "PostgreSQL 18.7 fresh startup and clean stop verified on native ARM64."
