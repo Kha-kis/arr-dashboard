@@ -1,6 +1,7 @@
 import { setTimeout as delay, setImmediate } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { Prisma, PrismaClient, type PrismaClientInstance } from "../prisma.js";
+import { runQueueCleanerSqliteTransaction } from "../queue-cleaner/sqlite-contention-diagnostics.js";
 import { createRecoverableSqliteAdapter, type SqliteStatementFence } from "../sqlite-adapter.js";
 import { hasSqliteTransactionWriteIntent } from "../sqlite-transaction-intent.js";
 import {
@@ -74,8 +75,36 @@ type RuntimeReadOptions = Readonly<{
 	maxWait?: number;
 	signal?: AbortSignal;
 }>;
+type QueueCleanerRunResult = Readonly<{
+	logId: string;
+	instanceId: string;
+	itemsCleaned: number;
+	itemsSkipped: number;
+	itemsWarned: number;
+	isDryRun: boolean;
+	cleanedItems: string | null;
+	skippedItems: string | null;
+	warnedItems: string | null;
+	status: string;
+	message: string | null;
+	durationMs: number;
+	completedAt: Date;
+}>;
+type QueueCleanerResultAttempt = {
+	assertAdmission(): void;
+	initialize?: () => Promise<void>;
+};
+const QUEUE_CLEANER_RESULT_MAX_WAIT = 2000;
+const QUEUE_CLEANER_RESULT_TIMEOUT = 5000;
+type QueueCleanerResultSlot = (
+	isClientClosed: () => boolean,
+	result: QueueCleanerRunResult,
+) => Promise<void>;
+const queueCleanerResultSlots = new WeakMap<RestoreRuntime, QueueCleanerResultSlot>();
+
 type SqliteClientRegistration = {
 	closed: boolean;
+	queueCleanerResult: QueueCleanerResultSlot;
 	publicationTransaction<T>(
 		operation: (tx: Prisma.TransactionClient) => Promise<T>,
 		options?: RuntimeTransactionOptions,
@@ -194,6 +223,146 @@ export function withIsolatedRuntimePrismaBulkReadClient<T>(
 	return withIsolatedRuntimePrismaReadClient(prisma, operation, { workload: "bulk-cache" });
 }
 
+/** Only the fixed Activity/config pair can use the SQLite result connection. */
+export async function persistQueueCleanerRunResult(
+	prisma: Pick<PrismaClientInstance, "$transaction">,
+	databaseUrl: string | undefined,
+	result: QueueCleanerRunResult,
+): Promise<void> {
+	const registration = ordinarySqliteClients.get(prisma);
+	if (registration) return registration.queueCleanerResult(() => registration.closed, result);
+	if (databaseUrl?.startsWith("file:")) throw new RestoreRuntimeAdmissionError();
+	await prisma.$transaction((tx) => writeQueueCleanerRunResult(tx, result));
+}
+
+async function writeQueueCleanerRunResult(
+	tx: Prisma.TransactionClient,
+	{ logId, instanceId, ...activity }: QueueCleanerRunResult,
+) {
+	await tx.queueCleanerLog.update({ where: { id: logId }, data: activity });
+	await tx.queueCleanerConfig.update({
+		where: { instanceId },
+		data: {
+			lastRunAt: activity.completedAt,
+			lastRunItemsCleaned: activity.itemsCleaned,
+			lastRunItemsSkipped: activity.itemsSkipped,
+		},
+	});
+}
+
+function createQueueCleanerResultSlot(
+	runtime: RestoreRuntime,
+	context: ReturnType<typeof getRestoreRuntimeClientContext>,
+): QueueCleanerResultSlot {
+	let client: RuntimePrismaClient | undefined;
+	let activeAttempt: QueueCleanerResultAttempt | undefined;
+	let closing = false;
+	let occupied = false;
+	type Waiter = (acquired: boolean) => void;
+	const waiters = new Set<Waiter>();
+	const operations = new Set<Promise<void>>();
+	const transactions = new Set<Promise<void>>();
+	const acquire = (until: number): Promise<boolean> => {
+		if (closing) return Promise.resolve(false);
+		if (!occupied) {
+			occupied = true;
+			return Promise.resolve(true);
+		}
+		return new Promise((resolve) => {
+			const settle: Waiter = (acquired) => {
+				clearTimeout(timer);
+				waiters.delete(settle);
+				resolve(acquired);
+			};
+			const timer = setTimeout(() => settle(false), Math.max(0, until - performance.now()));
+			waiters.add(settle);
+		});
+	};
+	const release = () => {
+		const next = waiters.values().next().value;
+		if (!closing && next) next(true);
+		else occupied = false;
+	};
+	const retainTransaction = () => {
+		let finish!: () => void;
+		const settled = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		transactions.add(settled);
+		return () => {
+			transactions.delete(settled);
+			finish();
+		};
+	};
+	const unregister = context.registerClose(async () => {
+		closing = true;
+		for (const settle of waiters) settle(false);
+		await Promise.allSettled(operations);
+		await client?.close();
+		unregister();
+	});
+
+	return (isClientClosed, result) => {
+		const operation = runQueueCleanerSqliteTransaction<void>(
+			context.databaseUrl,
+			"run-result-commit",
+			async (callback) => {
+				const admissionUntil = performance.now() + QUEUE_CLEANER_RESULT_MAX_WAIT;
+				const loan = context.captureTicket();
+				const assertAdmission = () => {
+					loan();
+					if (closing || isClientClosed() || performance.now() >= admissionUntil)
+						throw new RestoreRuntimeAdmissionError();
+				};
+				assertAdmission();
+				if (!(await acquire(admissionUntil))) throw new RestoreRuntimeAdmissionError();
+				try {
+					assertAdmission();
+					const attempt: QueueCleanerResultAttempt = { assertAdmission };
+					activeAttempt = attempt;
+					client ??= createGuardedPrismaClient(
+						{ ...context, registerClose: () => () => undefined },
+						runtime,
+						undefined,
+						undefined,
+						undefined,
+						retainTransaction,
+						{ queueCleanerResultAttempt: () => activeAttempt },
+					);
+					// Lazy connection establishment consumes the same admission budget.
+					await client.prisma.$connect();
+					assertAdmission();
+					return await client.prisma.$transaction(
+						async (tx) => {
+							if (!attempt.initialize) throw new RestoreRuntimeAdmissionError();
+							await attempt.initialize();
+							// The diagnostic callback boundary begins with the first
+							// result write, after guarded initialization succeeds.
+							return callback(tx);
+						},
+						{
+							maxWait: Math.max(1, Math.floor(admissionUntil - performance.now())),
+							timeout: QUEUE_CLEANER_RESULT_TIMEOUT,
+						},
+					);
+				} finally {
+					// A timed-out Prisma start can leave native rollback in progress.
+					while (transactions.size > 0) await Promise.all(transactions);
+					activeAttempt = undefined;
+					release();
+				}
+			},
+			(tx) => writeQueueCleanerRunResult(tx, result),
+		);
+		operations.add(operation);
+		void operation.then(
+			() => operations.delete(operation),
+			() => operations.delete(operation),
+		);
+		return operation;
+	};
+}
+
 function projection(result: Awaited<ReturnType<Driver["queryRaw"]>>, columns: string[]) {
 	if (result.rows.length !== 1 || result.rows[0]?.length !== columns.length)
 		throw new RestoreRuntimeAdmissionError();
@@ -213,6 +382,11 @@ export function createRuntimePrismaClient(
 		options?.sqliteTransactionIntent,
 	);
 	if (!context.databaseUrl.startsWith("file:")) return native;
+	let queueCleanerResult = queueCleanerResultSlots.get(runtime);
+	if (!queueCleanerResult) {
+		queueCleanerResult = createQueueCleanerResultSlot(runtime, context);
+		queueCleanerResultSlots.set(runtime, queueCleanerResult);
+	}
 	// Reserve its close lifetime before admission can close, not a second Prisma
 	// object for every reader-only client. Accepted work can first publish during
 	// drain because materialization uses this existing slot, never a new claim.
@@ -417,6 +591,7 @@ export function createRuntimePrismaClient(
 	};
 	const registration: SqliteClientRegistration = {
 		closed: false,
+		queueCleanerResult,
 		publicationTransaction: async (operation, transactionOptions) => {
 			// The adapter's BEGIN mutex does not cover our preceding guard reads.
 			// Own the entire companion invocation so a guard cannot borrow another
@@ -574,7 +749,10 @@ function createGuardedPrismaClient(
 	sqliteTimeout?: number,
 	sqliteTransactionIntent?: "write",
 	retainTransaction?: () => () => void,
-	options?: { isolatedReadLane?: boolean },
+	options?: {
+		isolatedReadLane?: boolean;
+		queueCleanerResultAttempt?: () => QueueCleanerResultAttempt | undefined;
+	},
 ): Readonly<{ prisma: PrismaClientInstance; close(): Promise<void> }> {
 	const replacement = "restoreId" in context ? context : undefined;
 	if (/^postgres(ql)?:\/\//i.test(context.databaseUrl)) {
@@ -762,10 +940,16 @@ function createGuardedPrismaClient(
 						finishOwnerTiming();
 					}
 				};
-				const guard = async (loan?: () => void, sql?: string, isolatedSelect = false) => {
+				const guard = async (
+					loan?: () => void,
+					sql?: string,
+					isolatedSelect = false,
+					assertBudget?: () => void,
+				) => {
 					const finishGuardTiming = startRuntimeReadTiming("guard");
 					try {
 						await ownershipGuard(loan, isolatedSelect);
+						assertBudget?.();
 						assertForeignKeys();
 						const journal = await actual.queryRaw({
 							sql: `SELECT ${JOURNAL_COLUMNS.join(", ")} FROM RestoreRuntimeControl LIMIT 2`,
@@ -780,6 +964,7 @@ function createGuardedPrismaClient(
 							context.unavailable("client-invalid-journal");
 							throw new RestoreRuntimeAdmissionError();
 						}
+						assertBudget?.();
 						const binding = await actual.queryRaw({
 							sql: `SELECT ${BINDING_COLUMNS.join(", ")} FROM SqliteRestoreStorageBinding LIMIT 2`,
 							args: [],
@@ -795,6 +980,7 @@ function createGuardedPrismaClient(
 						}
 						context.assertTicket();
 						loan?.();
+						assertBudget?.();
 					} finally {
 						finishGuardTiming();
 					}
@@ -843,69 +1029,119 @@ function createGuardedPrismaClient(
 						if (property === "dispose") return dispose;
 						if (property === "startTransaction")
 							return (isolation?: Parameters<Driver["startTransaction"]>[0]) =>
-								trackNativeTransactionStart(async () => {
-									const writeIntent =
-										sqliteTransactionIntent === "write" ||
-										(!replacement && hasSqliteTransactionWriteIntent());
-									const loan = context.captureTicket();
-									await guard(loan);
-									context.assertTicket();
-									loan();
-									const transaction = await target.startTransaction(isolation);
-									const generation = ++transactionGeneration;
-									const assertTransaction = () => {
+								trackNativeTransactionStart(
+									async () => {
+										const writeIntent =
+											sqliteTransactionIntent === "write" ||
+											(!replacement && hasSqliteTransactionWriteIntent());
+										const resultAttempt = options?.queueCleanerResultAttempt?.();
+										if (options?.queueCleanerResultAttempt && !resultAttempt)
+											throw new RestoreRuntimeAdmissionError();
+										const assertAdmission = resultAttempt?.assertAdmission;
+										const loan = context.captureTicket();
+										assertAdmission?.();
+										await guard(loan, undefined, false, assertAdmission);
 										context.assertTicket();
 										loan();
-										assertNative(true, generation);
-									};
-									const admitted = guardTransaction(
-										transaction,
-										(sql) => guard(loan, sql),
-										async () => {
-											context.unavailable("transaction-cleanup-failed");
-											await dispose();
-										},
-										assertTransaction,
-										(query, invoke, revalidate, assert, isClosedTransactionError) =>
-											statement(query, invoke, revalidate, assert, isClosedTransactionError),
-									);
-									try {
-										if (writeIntent) {
-											// Reserve the WAL writer before guard reads pin a snapshot.
-											// No row matches: coordinator state and row triggers stay untouched.
+										assertAdmission?.();
+										const transaction = await target.startTransaction(isolation);
+										const generation = ++transactionGeneration;
+										const executionUntil = resultAttempt
+											? performance.now() + QUEUE_CLEANER_RESULT_TIMEOUT
+											: undefined;
+										const remaining = () => {
+											if (executionUntil === undefined) return undefined;
+											const milliseconds = executionUntil - performance.now();
+											if (milliseconds <= 0) throw new RestoreRuntimeAdmissionError();
+											return Math.floor(milliseconds);
+										};
+										const assertTransaction = () => {
+											remaining();
 											context.assertTicket();
 											loan();
-											await statement(
-												SQLITE_WRITE_INTENT,
-												(query) => transaction.executeRaw(query),
-												async () => {
-													// Recheck live owner/participation/stamps without pinning a
-													// main-file snapshot before the no-row writer reservation.
-													await ownershipGuard(loan);
-													if (!bindingRecord) throw new RestoreRuntimeAdmissionError();
-													context.validateSqliteBinding(bindingRecord);
-												},
-												assertTransaction,
-												undefined,
-												// Settle before Prisma's default 2s start-admission deadline.
-												1000,
-											);
-										}
-										await guard(loan);
-									} catch (error) {
+											assertNative(true, generation);
+										};
+										const admitted = guardTransaction(
+											transaction,
+											(sql) => guard(loan, sql, false, remaining),
+											async () => {
+												context.unavailable("transaction-cleanup-failed");
+												await dispose();
+											},
+											assertTransaction,
+											(query, invoke, revalidate, assert, isClosedTransactionError) =>
+												statement(
+													query,
+													invoke,
+													revalidate,
+													assert,
+													isClosedTransactionError,
+													remaining(),
+												),
+										);
 										try {
-											await admitted.rollback();
-										} catch (cleanupError) {
-											if (!writeIntent) throw cleanupError;
-											// Rollback already fails closed and disposes on uncertain cleanup.
-											// Preserve the opt-in admission or reservation failure.
+											if (resultAttempt) {
+												assertAdmission?.();
+												resultAttempt.initialize = async () => {
+													// The first transaction statement must reserve the writer
+													// before any main-file guard reads pin its snapshot.
+													await ownershipGuard(loan);
+													assertTransaction();
+													await statement(
+														SQLITE_WRITE_INTENT,
+														(query) => transaction.executeRaw(query),
+														async () => {
+															await ownershipGuard(loan);
+															assertTransaction();
+														},
+														assertTransaction,
+														undefined,
+														remaining(),
+													);
+													await guard(loan, undefined, false, remaining);
+												};
+												return admitted;
+											}
+											if (writeIntent) {
+												// Reserve the WAL writer before guard reads pin a snapshot.
+												// No row matches: coordinator state and row triggers stay untouched.
+												context.assertTicket();
+												loan();
+												await statement(
+													SQLITE_WRITE_INTENT,
+													(query) => transaction.executeRaw(query),
+													async () => {
+														// Recheck live owner/participation/stamps without pinning a
+														// main-file snapshot before the no-row writer reservation.
+														await ownershipGuard(loan);
+														if (!bindingRecord) throw new RestoreRuntimeAdmissionError();
+														context.validateSqliteBinding(bindingRecord);
+													},
+													assertTransaction,
+													undefined,
+													// Settle before Prisma's default 2s start-admission deadline.
+													1000,
+												);
+											}
+											await guard(loan);
+										} catch (error) {
+											try {
+												await admitted.rollback();
+											} catch (cleanupError) {
+												if (!writeIntent) throw cleanupError;
+												// Rollback already fails closed and disposes on uncertain cleanup.
+												// Preserve the opt-in admission or reservation failure.
+											}
+											throw error;
 										}
-										throw error;
-									}
-									return admitted;
-								}, retainTransaction);
+										return admitted;
+									},
+									retainTransaction,
+									options?.queueCleanerResultAttempt !== undefined,
+								);
 						if (property === "queryRaw" || property === "executeRaw")
 							return async (query: Query) => {
+								if (options?.queueCleanerResultAttempt) throw new RestoreRuntimeAdmissionError();
 								const loan = context.captureTicket();
 								const isolatedSelect =
 									options?.isolatedReadLane === true &&
@@ -990,6 +1226,7 @@ function createGuardedPrismaClient(
 async function trackNativeTransactionStart(
 	start: () => Promise<Transaction>,
 	retain?: () => () => void,
+	settleFailedEnd = false,
 ): Promise<Transaction> {
 	const finish = retain?.();
 	try {
@@ -1004,6 +1241,16 @@ async function trackNativeTransactionStart(
 							return await Reflect.apply(value, target, []);
 						} finally {
 							finish();
+						}
+					};
+				if (settleFailedEnd && property === "executeRaw")
+					return async (query: Query) => {
+						try {
+							return await target.executeRaw(query);
+						} catch (error) {
+							// The guarded adapter finishes cleanup before rejecting either end.
+							if (commitSql(query.sql) || rollbackSql(query.sql)) finish();
+							throw error;
 						}
 					};
 				return typeof value === "function" ? value.bind(target) : value;
@@ -1077,10 +1324,12 @@ function guardTransaction(
 						// Native COMMIT ends the transaction before adapter cleanup
 						// resolves; fence pending SQL without claiming commit success.
 						if (commitSql(query.sql)) committing = true;
-						attempted = true;
 						const result = await statement(
 							query,
-							(copied) => target.executeRaw(copied),
+							(copied) => {
+								attempted = true;
+								return target.executeRaw(copied);
+							},
 							() => guard(query.sql),
 							() => {
 								if (commitSql(query.sql)) {

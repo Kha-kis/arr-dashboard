@@ -2,6 +2,7 @@ import { execFile, fork } from "node:child_process";
 import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { BackupData, BackupFormatVersion } from "@arr/shared";
@@ -20,6 +21,7 @@ import * as runtimeOperations from "../restore-runtime-admission.js";
 import {
 	createRuntimePrismaClient,
 	createRuntimeReplacementPrismaClient,
+	persistQueueCleanerRunResult,
 } from "../restore-runtime-client.js";
 import { publishPreparedRestore } from "../restore-runtime-replacement.js";
 import { writeRestoreRuntimeCommit } from "../restore-runtime-repository.js";
@@ -213,6 +215,126 @@ describe.each(["WAL", "DELETE"])("real SQLite prepared replacement publication i
 		await runtime?.close();
 		if (directory) rmSync(directory, { recursive: true, force: true });
 	});
+	it("drains the dedicated Queue Cleaner writer before the actual Restore controller enters", async () => {
+		const peer = new Database(path, { timeout: 0 });
+		const databaseUrl = `file:${path}`;
+		let release: Promise<void> | undefined;
+		let resultHandle: Database.Database | undefined;
+		let settled = false;
+		try {
+			await runtime.runOperation(async () => {
+				await ordinary.prisma.serviceInstance.create({
+					data: {
+						id: "publication-instance",
+						userId: "publication-owner",
+						service: "SONARR",
+						label: "Owned fixture",
+						baseUrl: "http://127.0.0.1:8989",
+						encryptedApiKey: "synthetic",
+						encryptionIv: "synthetic",
+					},
+				});
+				await ordinary.prisma.queueCleanerConfig.create({
+					data: { instanceId: "publication-instance" },
+				});
+				await ordinary.prisma.queueCleanerLog.create({
+					data: { id: "queue-result", instanceId: "publication-instance", status: "running" },
+				});
+			});
+			const ready = await prepare();
+			let started!: () => void;
+			const reservation = new Promise<void>((resolve) => {
+				started = resolve;
+			});
+			const native = Database.prototype.prepare;
+			vi.spyOn(Database.prototype, "prepare").mockImplementation(function (
+				this: Database.Database,
+				sql,
+			) {
+				if (
+					this !== peer &&
+					this.name === path &&
+					this.inTransaction &&
+					sql.startsWith('UPDATE "RestoreRuntimeControl"') &&
+					sql.endsWith("WHERE 0")
+				) {
+					resultHandle = this;
+					started();
+				}
+				return native.call(this, sql);
+			});
+			peer.exec("BEGIN IMMEDIATE");
+			peer
+				.prepare("UPDATE User SET username = ? WHERE id = ?")
+				.run("peer-committed", "publication-owner");
+			release = delay(2500).then(() => {
+				peer.exec("COMMIT");
+			});
+			const result = runtime
+				.runOperation(() =>
+					persistQueueCleanerRunResult(ordinary.prisma, databaseUrl, {
+						logId: "queue-result",
+						instanceId: "publication-instance",
+						status: "completed",
+						message: null,
+						durationMs: 100,
+						completedAt: new Date(),
+						itemsCleaned: 1,
+						itemsSkipped: 0,
+						itemsWarned: 0,
+						isDryRun: false,
+						cleanedItems: null,
+						skippedItems: null,
+						warnedItems: null,
+					}),
+				)
+				.finally(() => {
+					settled = true;
+				});
+			await Promise.race([
+				reservation,
+				result.then(() => {
+					throw new Error("Result settled without reserving");
+				}),
+			]);
+			expect(resultHandle?.open).toBe(true);
+			let controllerEntered = false;
+			const replacement = runtimeOperations.withRestoreRuntimeReplacement(
+				runtime,
+				ready,
+				async () => {
+					controllerEntered = true;
+					expect(settled).toBe(true);
+					expect(resultHandle?.open).toBe(false);
+					expect(peer.prepare("SELECT phase FROM RestoreRuntimeControl").get()).toEqual({
+						phase: "restore-pending",
+					});
+					expect(peer.prepare("SELECT status FROM queue_cleaner_logs").get()).toEqual({
+						status: "completed",
+					});
+					expect(
+						peer.prepare("SELECT lastRunItemsCleaned FROM queue_cleaner_configs").get(),
+					).toEqual({ lastRunItemsCleaned: 1 });
+					expect(
+						peer.prepare("SELECT username FROM User WHERE id = ?").get("publication-owner"),
+					).toEqual({ username: "peer-committed" });
+				},
+			);
+			await expect(runtime.runOperation(() => "unexpected")).rejects.toHaveProperty(
+				"statusCode",
+				503,
+			);
+			expect(controllerEntered).toBe(false);
+			await Promise.all([result, replacement]);
+			expect(controllerEntered).toBe(true);
+		} finally {
+			await release;
+			vi.restoreAllMocks();
+			if (peer.inTransaction) peer.exec("ROLLBACK");
+			peer.close();
+		}
+	}, 20_000);
+
 	async function preparedReplacement() {
 		const records = await runtime.runOperation(() =>
 			databaseOperations.exportDatabase(ordinary.prisma),
