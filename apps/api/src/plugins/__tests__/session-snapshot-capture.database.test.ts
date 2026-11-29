@@ -16,6 +16,7 @@ import { synchronizeSqliteRuntimeSchema } from "../../lib/backup/runtime-schema-
 import { JellyfinClient, type JellyfinSession } from "../../lib/jellyfin/jellyfin-client.js";
 import { PlexClient, type PlexSessionItem } from "../../lib/plex/plex-client.js";
 import type { PrismaClient, ServiceType } from "../../lib/prisma.js";
+import { collectSchedulerHealth } from "../../lib/pulse/collectors.js";
 import { JOB_ID } from "../../lib/scheduler-registry/job-definitions.js";
 import { TautulliClient } from "../../lib/tautulli/tautulli-client.js";
 import { aggregateCodecAnalytics } from "../../routes/plex/lib/codec-analytics-helpers.js";
@@ -336,7 +337,19 @@ describe("actual SessionSnapshot scheduler persistence on populated disposable S
 				.map(([event]) => event.eventType)
 				.filter((type) => type === "PLEX_NEW_DEVICE" || type === "JELLYFIN_NEW_DEVICE");
 
+		const pauseInPulse = async () =>
+			(await collectSchedulerHealth(fixture.app, "owner-a", fixture.app.log)).find(
+				(item) => item.id === "new-device-history-paused",
+			);
+
+		expect(await pauseInPulse()).toBeUndefined();
 		expect(await fixture.tick()).toHaveLength(4);
+		expect(await pauseInPulse()).toMatchObject({
+			title: "New-device alerts are paused",
+			severity: "warning",
+			actionUrl: "/pulse#new-device-history-paused",
+			timestamp: "2026-10-05T00:00:00.000Z",
+		});
 		expect(pauses()).toEqual([
 			[
 				{ reason: "history-incomplete", observedAt: "2026-10-05T00:00:00.000Z" },
@@ -350,6 +363,7 @@ describe("actual SessionSnapshot scheduler persistence on populated disposable S
 		vi.setSystemTime(new Date("2026-10-05T06:00:01Z"));
 		expect(await fixture.tick()).toHaveLength(4);
 		expect(pauses()).toHaveLength(1);
+		expect((await pauseInPulse())?.timestamp).toBe("2026-10-05T00:00:00.000Z");
 		expect(resumes()).toHaveLength(0);
 
 		await fixture.run(() =>
@@ -367,6 +381,10 @@ describe("actual SessionSnapshot scheduler persistence on populated disposable S
 		vi.setSystemTime(new Date("2026-10-05T12:00:02Z"));
 		expect(await fixture.tick()).toHaveLength(4);
 		expect(pauses()).toHaveLength(2);
+		expect(await pauseInPulse()).toMatchObject({
+			detail: "The 30-day session history could not be read.",
+			timestamp: "2026-10-05T12:00:02.000Z",
+		});
 		expect(pauses()[1]).toEqual([
 			{ reason: "history-read-failed", observedAt: "2026-10-05T12:00:02.000Z" },
 			"New-device alerts paused while session history is incomplete",
@@ -395,6 +413,7 @@ describe("actual SessionSnapshot scheduler persistence on populated disposable S
 			],
 		]);
 		expect(noveltyEvents()).toEqual(["PLEX_NEW_DEVICE"]);
+		expect(await pauseInPulse()).toBeUndefined();
 		vi.setSystemTime(new Date("2026-10-05T12:15:02Z"));
 		await fixture.tick();
 		expect(pauses()).toHaveLength(2);
@@ -426,6 +445,12 @@ describe("actual SessionSnapshot scheduler persistence on populated disposable S
 			"JELLYFIN_NEW_DEVICE",
 		);
 		expect(await fixture.run(() => fixture.prisma.sessionSnapshot.count())).toBe(10_005);
+		expect(await collectSchedulerHealth(fixture.app, "owner-a", fixture.app.log)).toContainEqual(
+			expect.objectContaining({
+				id: "new-device-history-paused",
+				detail: "The 30-day session history reached its scan limit before it could be verified.",
+			}),
+		);
 	}, 60_000);
 	it("retains original rows and separates reused actor IDs after persisted source replacement", async () => {
 		const fixture = await boot([plexSessions()[1]!], [jellyfinSessions()[1]!]);

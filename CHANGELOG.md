@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+- Show a Pulse warning while new-device alerts are paused because the 30-day session history could not be verified. Other session monitoring and alerts continue.
+
 ## [2.25.3] — SQLite availability and provider maintenance
 
 ### Before you upgrade

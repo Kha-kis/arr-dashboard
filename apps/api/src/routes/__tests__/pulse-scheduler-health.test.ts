@@ -34,6 +34,7 @@ import { createInjectAuthenticated, setupAuthInjection } from "./test-helpers.js
 let app: ReturnType<typeof Fastify>;
 let injectAuthenticated: ReturnType<typeof createInjectAuthenticated>;
 let jobs: JobStatus[];
+let getHistoryPause: NonNullable<typeof app.getNewDeviceHistoryPause>;
 
 // The pulse route caches responses in a module-level Map keyed by userId for
 // 60 seconds. Each test uses a unique user so results are not served from
@@ -72,6 +73,8 @@ beforeEach(async () => {
 	app.decorate("schedulerRegistry", {
 		list: () => jobs,
 	} as unknown as never);
+	getHistoryPause = () => undefined;
+	app.decorate("getNewDeviceHistoryPause", () => getHistoryPause());
 	await app.register(registerPulseRoutes);
 	await app.ready();
 	injectAuthenticated = createInjectAuthenticated(app);
@@ -82,6 +85,32 @@ afterEach(async () => {
 });
 
 describe("GET /pulse — scheduler health signals", () => {
+	it("includes the new-device pause in authenticated attention results without a mutation", async () => {
+		jobs = [];
+		getHistoryPause = () => ({
+			reason: "history-incomplete",
+			observedAt: "2026-11-29T07:00:00.000Z",
+		});
+
+		const res = await injectAuthenticated("GET", "/pulse?attentionOnly=true");
+		expect(res.statusCode).toBe(200);
+		const body = res.json();
+		expect(body.summary).toEqual({ warning: 1, critical: 0, info: 0 });
+		expect(body.items).toEqual([
+			{
+				id: "new-device-history-paused",
+				severity: "warning",
+				category: "operations",
+				title: "New-device alerts are paused",
+				detail: "The 30-day session history could not verify whether a device is new.",
+				actionUrl: "/pulse#new-device-history-paused",
+				actionLabel: "View in Pulse",
+				source: "system",
+				timestamp: "2026-11-29T07:00:00.000Z",
+			},
+		]);
+	});
+
 	it("surfaces a disabled scheduler as scheduler-disabled-<jobId>", async () => {
 		jobs = [
 			makeJob({

@@ -43,6 +43,16 @@ function jellyfin(overrides: Partial<JellyfinSession> = {}): JellyfinSession {
 }
 
 describe("native snapshot measurement provenance", () => {
+	it("preserves the stored bytes of a historical v1 idle receipt", () => {
+		// Synthetic v1 bytes matching the published writer. Keep the expected bytes fixed.
+		const stored =
+			'{"version":1,"provider":"JELLYFIN","sourceScope":{"connectionGeneration":2,"identityGeneration":1},"methodAxis":"video","userIdentity":"provider-native","deviceLabelAxis":"client","bandwidthBasis":"encoding-estimate","status":"idle","observedSessions":0,"bandwidth":{"status":"complete","observedSessions":0,"measuredSessions":0,"knownTotalKbps":0},"methods":{"directPlayCount":0,"transcodeCount":0,"directStreamCount":0,"unknownDecisionCount":0},"network":{"status":"complete","lanKbps":0,"wanKbps":0}}';
+
+		const parsed = parseSessionSnapshotMeasurement(stored);
+		expect(parsed.status).toBe("verified");
+		if (parsed.status !== "verified") throw new Error("Historical idle receipt rejected");
+		expect(JSON.stringify(parsed.measurement)).toBe(stored);
+	});
 	it("hashes the captured actor tuple exactly without labels or playback coordinates", () => {
 		const snapshot = buildPlexSessionSnapshot([plex()], {
 			connectionGeneration: 0,
