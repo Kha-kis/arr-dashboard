@@ -51,10 +51,17 @@ export async function collectSabnzbdSignals(
 
 		try {
 			const headers = getStoredHttpAuthHeaders(app.encryptor, instance);
-			const [warningBody, historyBody] = await Promise.all([
+			const [warningResult, historyResult] = await Promise.allSettled([
 				sabCall(instance.baseUrl, apiKey, { mode: "warnings" }, { headers }),
 				sabCall(instance.baseUrl, apiKey, { mode: "history", limit: "20" }, { headers }),
 			]);
+			// Keep the instance's concurrency slot until both requests have settled.
+			// Promise.all rejects on the first failed endpoint, which could admit a
+			// later instance while its sibling request is still consuming resources.
+			if (warningResult.status === "rejected") throw warningResult.reason;
+			if (historyResult.status === "rejected") throw historyResult.reason;
+			const warningBody = warningResult.value;
+			const historyBody = historyResult.value;
 			const warnings = asRecord(warningBody).warnings;
 			const slots = asRecord(asRecord(historyBody).history).slots;
 			const warningList = Array.isArray(warnings) ? warnings : null;

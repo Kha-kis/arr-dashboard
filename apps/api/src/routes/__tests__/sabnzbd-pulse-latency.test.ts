@@ -150,3 +150,119 @@ it("bounds stalled SABnzbd instances while preserving other Pulse evidence and r
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 }, 30_000);
+
+it("keeps an instance slot until a quick failure's sibling request settles", async () => {
+	const activeByInstance = new Map<string, number>();
+	const activeInstances = new Set<string>();
+	const arrivals: Array<{ instance: string; at: number }> = [];
+	let maximumActiveInstances = 0;
+	let heldSiblingFinishedAt = 0;
+	let recover = false;
+	const server = createServer((request, response) => {
+		const url = new URL(request.url ?? "/", "http://127.0.0.1");
+		const instance = url.pathname.split("/")[1] ?? "";
+		const mode = url.searchParams.get("mode");
+		const at = performance.now();
+		arrivals.push({ instance, at });
+		activeByInstance.set(instance, (activeByInstance.get(instance) ?? 0) + 1);
+		activeInstances.add(instance);
+		maximumActiveInstances = Math.max(maximumActiveInstances, activeInstances.size);
+		response.once("finish", () => {
+			const remaining = (activeByInstance.get(instance) ?? 1) - 1;
+			activeByInstance.set(instance, remaining);
+			if (remaining === 0) activeInstances.delete(instance);
+			if (instance === "instance0" && mode === "history") heldSiblingFinishedAt = performance.now();
+		});
+
+		if (!recover && instance === "instance0" && mode === "warnings") {
+			response.writeHead(503, { "content-type": "application/json" });
+			response.end(JSON.stringify({ error: "private synthetic failure" }));
+			return;
+		}
+		const sendSuccess = () => {
+			const body = mode === "warnings" ? { warnings: [] } : { history: { slots: [] } };
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify(body));
+		};
+		if (!recover && instance === "instance0" && mode === "history") {
+			setTimeout(sendSuccess, 400);
+			return;
+		}
+		setTimeout(sendSuccess, 10);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	if (!address || typeof address === "string")
+		throw new Error("Expected an owned loopback listener");
+
+	const app = Fastify({ logger: false });
+	const userId = "synthetic-owner";
+	try {
+		setupAuthInjection(app, { id: userId, username: "admin" });
+		app.decorate("schedulerRegistry", { list: () => [] } as never);
+		const instances = Array.from({ length: 4 }, (_, index) => ({
+			id: `sab-${index}`,
+			userId,
+			service: "SABNZBD",
+			label: `Owned fixture ${index}`,
+			baseUrl: `http://127.0.0.1:${address.port}/instance${index}`,
+			encryptedApiKey: "synthetic",
+			encryptionIv: "synthetic",
+			enabled: true,
+		}));
+		app.decorate("prisma", {
+			serviceInstance: {
+				findMany: vi.fn().mockResolvedValue(instances),
+			},
+		} as never);
+		app.decorate("encryptor", { decrypt: () => "synthetic-ephemeral" } as never);
+		await app.register(registerPulseRoutes);
+		await app.ready();
+		invalidatePulseCache(userId);
+		const readPulse = createInjectAuthenticated(app);
+
+		const first = await readPulse("GET", "/pulse?attentionOnly=true");
+		expect(first.statusCode).toBe(200);
+		const firstItems = first.json().items;
+		expect(firstItems).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: "cache-jellyfin-unavailable-inst-jellyfin-jellyfin_episode",
+				}),
+				expect.objectContaining({ id: "new-device-history-paused" }),
+			]),
+		);
+		expect(firstItems.filter((item: { source: string }) => item.source === "sabnzbd")).toEqual([
+			expect.objectContaining({ id: "sabnzbd-offline-sab-0", severity: "critical" }),
+		]);
+		// This cap applies to a single collection; independent cold requests have
+		// their own concurrency and are not serialized by this collector.
+		expect(maximumActiveInstances).toBe(2);
+		expect(heldSiblingFinishedAt).toBeGreaterThan(0);
+		const thirdInstanceStartedAt = arrivals.find((arrival) => arrival.instance === "instance2")?.at;
+		expect(thirdInstanceStartedAt).toBeGreaterThan(heldSiblingFinishedAt);
+
+		recover = true;
+		invalidatePulseCache(userId);
+		const recovered = await readPulse("GET", "/pulse?attentionOnly=true");
+		expect(recovered.statusCode).toBe(200);
+		const recoveredItems = recovered.json().items;
+		expect(recoveredItems).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: "cache-jellyfin-unavailable-inst-jellyfin-jellyfin_episode",
+				}),
+				expect.objectContaining({ id: "new-device-history-paused" }),
+			]),
+		);
+		expect(recoveredItems.filter((item: { source: string }) => item.source === "sabnzbd")).toEqual(
+			[],
+		);
+		expect(maximumActiveInstances).toBe(2);
+	} finally {
+		await app.close();
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+}, 10_000);
