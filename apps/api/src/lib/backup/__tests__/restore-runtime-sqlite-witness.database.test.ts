@@ -27,20 +27,24 @@ vi.mock("node:fs", async (original) => {
 	};
 });
 
-vi.mock("../restore-runtime-sqlite-witness.js", () => ({
-	inspectSqliteNativeWitness(path: string) {
-		if (witness.missing) throw new Error("witness unavailable");
-		const stat = lstatSync(path, { bigint: true });
-		return {
-			filesystemType: 0x2fc12fc1n,
-			device: stat.dev,
-			inode: stat.ino,
-			lineage: witness.lineage,
-			handle: `1:${stat.ino.toString(16).padStart(16, "0")}`,
-			mountId: path === witness.foreignMount ? witness.mountId + 1 : witness.mountId,
-		};
-	},
-}));
+vi.mock("../restore-runtime-sqlite-witness.js", async (original) => {
+	const actual = await original<typeof import("../restore-runtime-sqlite-witness.js")>();
+	return {
+		...actual,
+		inspectSqliteNativeWitness(path: string) {
+			if (witness.missing) throw new actual.SqliteStorageWitnessUnavailableError();
+			const stat = lstatSync(path, { bigint: true });
+			return {
+				filesystemType: 0x2fc12fc1n,
+				device: stat.dev,
+				inode: stat.ino,
+				lineage: witness.lineage,
+				handle: `1:${stat.ino.toString(16).padStart(16, "0")}`,
+				mountId: path === witness.foreignMount ? witness.mountId + 1 : witness.mountId,
+			};
+		},
+	};
+});
 
 describe("versioned SQLite storage binding under real startup and rollback", () => {
 	let root: string;
@@ -132,7 +136,9 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 		const journal = row("RestoreRuntimeControl");
 		witness.zfs = true;
 		witness.missing = true;
-		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
+		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toMatchObject({
+			category: "sqlite-storage-witness-unavailable",
+		});
 		expect(binding()).toEqual(retained);
 		expect(row("RestoreRuntimeControl")).toEqual(journal);
 	});
