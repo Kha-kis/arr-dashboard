@@ -1,19 +1,21 @@
 import { createHash } from "node:crypto";
+import { JSONParser, TokenType } from "@streamparser/json";
 import { z } from "zod";
 
 /** Scope availability is pinned to the provider release exercised in the owned lab. */
 const VERIFIED_VERSION = "5.0.0.3041";
 const PAGE_SIZE = 500;
 const MAX_PAGES = 6;
-const MAX_CATALOG_SIZE = 4096;
+const MAX_CATALOG_SIZE = 8192;
+const MAX_CATALOG_BYTES = 8 * 1024 * 1024;
 const MAX_READS = 3 + 2 * MAX_PAGES;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
 const DEADLINE_MS = 8000;
 
 const providerId = z.number().int().positive().max(2147483647);
 const versionSchema = z.object({ appName: z.literal("Sonarr"), version: z.string() });
-const catalogSchema = z.array(z.object({ id: providerId })).max(MAX_CATALOG_SIZE);
+const catalogSeries = z.object({ id: providerId });
 const wantedSchema = z.object({
 	page: z.number().int().positive(),
 	pageSize: z.number().int().positive().max(PAGE_SIZE),
@@ -62,7 +64,7 @@ function makeBoundedReader(read: ReadResponse) {
 	let reads = 0;
 	let bytes = 0;
 	const remaining = () => Math.floor(deadline - performance.now());
-	return async (path: string): Promise<unknown> => {
+	return async (path: string, maxBytes: number, consume: (chunk: Uint8Array) => void) => {
 		if (reads === MAX_READS || remaining() <= 0) throw new Error("Diagnostic read limit");
 		reads++;
 		const response = await read(path, Math.max(1, remaining()));
@@ -71,13 +73,10 @@ function makeBoundedReader(read: ReadResponse) {
 			throw new Error("Diagnostic response unavailable");
 		}
 		const reader = response.body.getReader();
-		const decoder = new TextDecoder("utf-8", { fatal: true });
-		const chunks: string[] = [];
 		let responseBytes = 0;
 		let finished = false;
 		try {
 			while (remaining() > 0) {
-				// The fetcher's remaining budget also bounds the response stream.
 				const result = await reader.read();
 				if (result.done) {
 					finished = true;
@@ -85,14 +84,12 @@ function makeBoundedReader(read: ReadResponse) {
 				}
 				responseBytes += result.value.byteLength;
 				bytes += result.value.byteLength;
-				if (responseBytes > MAX_RESPONSE_BYTES || bytes > MAX_TOTAL_BYTES) {
+				if (responseBytes > maxBytes || bytes > MAX_TOTAL_BYTES) {
 					throw new Error("Diagnostic byte limit");
 				}
-				chunks.push(decoder.decode(result.value, { stream: true }));
+				consume(result.value);
 			}
 			if (!finished || remaining() <= 0) throw new Error("Diagnostic time limit");
-			chunks.push(decoder.decode());
-			return JSON.parse(chunks.join(""));
 		} finally {
 			if (!finished) void reader.cancel().catch(() => {});
 			reader.releaseLock();
@@ -100,17 +97,42 @@ function makeBoundedReader(read: ReadResponse) {
 	};
 }
 
-type ReadJson = ReturnType<typeof makeBoundedReader>;
+type ReadBody = ReturnType<typeof makeBoundedReader>;
 
-async function readCatalog(read: ReadJson): Promise<number[]> {
-	const catalog = catalogSchema.parse(await read("/api/v5/series"));
-	const ids = new Set(catalog.map(({ id }) => id));
-	if (ids.size !== catalog.length) throw new Error("Duplicate series identity");
+async function readJson(read: ReadBody, path: string): Promise<unknown> {
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	const chunks: string[] = [];
+	await read(path, MAX_RESPONSE_BYTES, (chunk) => {
+		chunks.push(decoder.decode(chunk, { stream: true }));
+	});
+	chunks.push(decoder.decode());
+	return JSON.parse(chunks.join(""));
+}
+
+async function readCatalog(read: ReadBody): Promise<number[]> {
+	const ids = new Set<number>();
+	const parser = new JSONParser({ paths: ["$.*"], keepStack: false });
+	let rootSeen = false;
+	parser.onToken = ({ token }) => {
+		if (rootSeen) return;
+		rootSeen = true;
+		if (token !== TokenType.LEFT_BRACKET) throw new Error("Expected series catalog array");
+	};
+	parser.onValue = ({ value }) => {
+		const { id } = catalogSeries.parse(value);
+		if (ids.size === MAX_CATALOG_SIZE || ids.has(id)) {
+			throw new Error("Unproven series catalog identity");
+		}
+		ids.add(id);
+	};
+	await read("/api/v5/series", MAX_CATALOG_BYTES, (chunk) => parser.write(chunk));
+	if (!parser.isEnded) parser.end();
+	if (!rootSeen || !parser.isEnded) throw new Error("Incomplete series catalog");
 	return [...ids].sort((a, b) => a - b);
 }
 
 async function readScope(
-	read: ReadJson,
+	read: ReadBody,
 	mode: "missing" | "cutoff",
 	seriesId: number,
 ): Promise<Set<number>> {
@@ -126,7 +148,7 @@ async function readScope(
 			sortDirection: "descending",
 			monitored: "true",
 		});
-		const result = wantedSchema.parse(await read("/api/v5/wanted/" + mode + "?" + query));
+		const result = wantedSchema.parse(await readJson(read, "/api/v5/wanted/" + mode + "?" + query));
 		total ??= result.totalRecords;
 		pageSize ??= result.pageSize;
 		const expectedPageCount = Math.min(pageSize, total - seen.size);
@@ -157,7 +179,7 @@ export async function observeWantedCoverage(
 ): Promise<WantedCoverage> {
 	const read = makeBoundedReader(fetch);
 	try {
-		const version = versionSchema.parse(await read("/api/v3/system/status"));
+		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
 		if (version.version !== VERIFIED_VERSION)
 			return wantedCoverageUnavailable("unsupported-version");
 	} catch {

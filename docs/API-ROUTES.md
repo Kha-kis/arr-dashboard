@@ -972,7 +972,7 @@ bookmark to pass together in the next request. The diagnostic validates two
 complete bounded catalog reads before advancing, restarts on a catalog or
 connection change, and wraps after the last series. A single unavailable series
 can be skipped with its bookmark so subsequent series still get a turn.
-This endpoint makes provider GET requests only and creates no hunt, search,
+Counts reflect two agreeing scoped reads. Sonarr offset paging does not supply\nan atomic inventory snapshot. This endpoint makes provider GET requests only\nand creates no hunt, search,
 job, configuration, or notification.
 
 Manual Import candidate reads distinguish a genuinely empty provider list from

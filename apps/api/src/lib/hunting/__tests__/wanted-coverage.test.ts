@@ -113,9 +113,39 @@ describe("read-only Sonarr Wanted coverage", () => {
 	});
 
 	it("bounds response bytes even without a Content-Length header", async () => {
-		const oversized = new Response(new Uint8Array(4 * 1024 * 1024 + 1));
+		const oversized = new Response(new Uint8Array(8 * 1024 * 1024 + 1));
 		const fetch = responses([json(version), oversized]);
 		expect(await observeWantedCoverage(fetch, "c", "missing")).toMatchObject({
+			reason: "catalog-unavailable",
+			bookmark: null,
+		});
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it("projects a provider-sized catalog of 7,200 series within fixed bytes", async () => {
+		const rows = Array.from({ length: 7200 }, (_, offset) => ({
+			id: offset + 1,
+			metadata: "x".repeat(715),
+		}));
+		const fetch = responses([
+			json(version),
+			json(rows),
+			json(rows),
+			json(wanted(1)),
+			json(wanted(1)),
+		]);
+		expect(await observeWantedCoverage(fetch, "c", "missing")).toMatchObject({
+			status: "scoped",
+			catalogSeries: 7200,
+			seriesId: 1,
+			observedEpisodes: 1,
+		});
+	});
+
+	it("refuses an incomplete JSON catalog before attempting a scoped observation", async () => {
+		const fetch = responses([json(version), new Response('[{"id":1}')]);
+		expect(await observeWantedCoverage(fetch, "c", "missing")).toMatchObject({
+			status: "unavailable",
 			reason: "catalog-unavailable",
 			bookmark: null,
 		});
