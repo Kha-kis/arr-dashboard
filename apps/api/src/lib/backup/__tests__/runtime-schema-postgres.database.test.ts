@@ -144,6 +144,58 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 			],
 		});
 	});
+	it("reads validated NOT NULL columns and preserves nullable values", async () => {
+		await database.query(`CREATE TABLE "Nullability"(id INTEGER PRIMARY KEY, required TEXT NOT NULL, optional TEXT);
+			INSERT INTO "Nullability" VALUES (1,'preserved',NULL)`);
+		const result = await read(["Nullability"]);
+		expect(result.catalog.tables[0]).toMatchObject({
+			name: "Nullability",
+			rowCount: 1,
+			columns: [
+				{ name: "id", nullable: false },
+				{ name: "required", nullable: false },
+				{ name: "optional", nullable: true },
+			],
+		});
+	});
+
+	it("refuses a PostgreSQL 18 not-valid NOT NULL constraint without changing rows", async (context) => {
+		const version = (
+			await database.query<{ server_version_num: string }>("SHOW server_version_num")
+		).rows[0]?.server_version_num;
+		if (Number(version) < 180000) context.skip();
+		await database.query(`CREATE TABLE "Nullability"(id INTEGER PRIMARY KEY, predecessor TEXT);
+			INSERT INTO "Nullability" VALUES(1,NULL);
+			ALTER TABLE "Nullability" ADD CONSTRAINT "not_valid" NOT NULL predecessor NOT VALID`);
+		await refuse(["Nullability"]);
+		expect((await database.query('SELECT * FROM "Nullability"')).rows).toEqual([
+			{ id: 1, predecessor: null },
+		]);
+	});
+
+	it("refuses a PostgreSQL 18 NO INHERIT NOT NULL constraint", async (context) => {
+		const version = (
+			await database.query<{ server_version_num: string }>("SHOW server_version_num")
+		).rows[0]?.server_version_num;
+		if (Number(version) < 180000) context.skip();
+		await database.query(
+			`CREATE TABLE "Nullability"(id INTEGER PRIMARY KEY, observed TEXT NOT NULL NO INHERIT)`,
+		);
+		await refuse(["Nullability"]);
+	});
+
+	it("refuses a PostgreSQL 18 non-enforced foreign key", async (context) => {
+		const version = (
+			await database.query<{ server_version_num: string }>("SHOW server_version_num")
+		).rows[0]?.server_version_num;
+		if (Number(version) < 180000) context.skip();
+		await database.query(`CREATE TABLE "Parent"(id INTEGER PRIMARY KEY);
+			CREATE TABLE "Child"(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES "Parent"(id) NOT ENFORCED);
+			INSERT INTO "Child" VALUES(1,7)`);
+		await refuse(["Parent", "Child"]);
+		expect((await database.query('SELECT parent FROM "Child"')).rows).toEqual([{ parent: 7 }]);
+	});
+
 	it("executes the complete packaged PostgreSQL target in the actual custom-schema transaction", async () => {
 		const registry = loadRuntimeSchemaRegistry("postgresql");
 		const names = registry.tables.map((definition) => definition.target.name);

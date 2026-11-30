@@ -83,6 +83,9 @@ type Constraint = {
 	deferred: boolean;
 	deferrable: boolean;
 	validated: boolean;
+	enforced: boolean;
+	period: boolean;
+	no_inherit: boolean;
 	local: boolean;
 	ancestors: number;
 	columns: number[] | null;
@@ -279,10 +282,13 @@ export async function readPostgresRuntimeSchemaCatalog(
 			)
 		)
 			unavailable();
+		// PostgreSQL 18 added conenforced and conperiod. Keep this query valid on earlier catalogs.
 		const constraints = (
 			await client.query<Constraint>(
 				`SELECT c.relname AS table_name,k.contype AS kind,
 			k.condeferred AS deferred,k.condeferrable AS deferrable,k.convalidated AS validated,k.conislocal AS local,k.coninhcount AS ancestors,
+			COALESCE((pg_catalog.to_jsonb(k)->>'conenforced')::boolean, true) AS enforced,
+			COALESCE((pg_catalog.to_jsonb(k)->>'conperiod')::boolean, false) AS period,k.connoinherit AS no_inherit,
 			k.conkey AS columns,p.relname AS parent,pn.nspname AS parent_namespace,k.confkey AS parent_columns,
 			k.confdeltype AS delete_action,k.confupdtype AS update_action,k.confmatchtype AS match,k.confdelsetcols AS delete_columns
 			FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid=k.conrelid
@@ -292,18 +298,34 @@ export async function readPostgresRuntimeSchemaCatalog(
 				[namespace],
 			)
 		).rows;
-		if (
-			constraints.some(
-				(constraint) =>
-					!["p", "u", "f"].includes(constraint.kind) ||
-					constraint.deferred ||
-					constraint.deferrable ||
-					!constraint.validated ||
-					!constraint.local ||
-					constraint.ancestors !== 0,
+		for (const constraint of constraints) {
+			if (
+				!["p", "u", "f", "n"].includes(constraint.kind) ||
+				constraint.deferred ||
+				constraint.deferrable ||
+				!constraint.validated ||
+				!constraint.enforced ||
+				constraint.period ||
+				!constraint.local ||
+				constraint.ancestors !== 0
 			)
-		)
-			unavailable();
+				unavailable();
+
+			// PostgreSQL 18+ records table NOT NULL in both catalogs. Only the
+			// ordinary validated form is already described by column nullability.
+			if (
+				constraint.kind === "n" &&
+				(constraint.no_inherit ||
+					constraint.columns?.length !== 1 ||
+					!columns.some(
+						(column) =>
+							column.table_name === constraint.table_name &&
+							column.position === constraint.columns?.[0] &&
+							!column.nullable,
+					))
+			)
+				unavailable();
+		}
 		const nativeIndexes = (
 			await client.query<Index>(
 				`SELECT c.relname AS table_name,ic.relname AS name,i.indisunique AS unique,
