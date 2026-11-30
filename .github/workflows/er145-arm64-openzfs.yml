@@ -36,7 +36,7 @@ jobs:
           fi
           if sudo modprobe zfs && test -c /dev/zfs; then
             sudo apt-get install --no-install-recommends -y zfsutils-linux
-            zpool version
+            sudo zpool version
             zfs_ready=1
           else
             echo 'OPENZFS_UNAVAILABLE: running runner kernel has no usable signed module'
