@@ -963,6 +963,18 @@ may return fewer rows than requested; pagination continues until its total is
 covered. Inventories beyond this budget are not silently treated as complete;
 large-inventory continuation remains unsupported by this bounded reader.
 
+Authenticated operators can inspect one verified Sonarr series with
+`GET /api/hunting/wanted-coverage/:instanceId?mode=missing` or `mode=cutoff`.
+The diagnostic supports the qualified Sonarr 5.0.0.3041 scoped read contract.
+It returns an observed series count or an unavailable state and always marks
+global coverage incomplete. A response may include an `after` and `witness`
+bookmark to pass together in the next request. The diagnostic validates two
+complete bounded catalog reads before advancing, restarts on a catalog or
+connection change, and wraps after the last series. A single unavailable series
+can be skipped with its bookmark so subsequent series still get a turn.
+This endpoint makes provider GET requests only and creates no hunt, search,
+job, configuration, or notification.
+
 Manual Import candidate reads distinguish a genuinely empty provider list from
 unavailable evidence. Invalid response shapes or unrepresentable rows produce
 a generic 502 rather than a silently reduced list. Fetch errors and candidate

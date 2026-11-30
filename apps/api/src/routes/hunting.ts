@@ -3,7 +3,8 @@ import { LidarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk
 import type { FastifyPluginCallback } from "fastify";
 import { z } from "zod";
 import { toServiceLabel } from "../lib/arr/client-helpers.js";
-import { requireInstance } from "../lib/arr/instance-helpers.js";
+import { requireEnabledInstance, requireInstance } from "../lib/arr/instance-helpers.js";
+import { createArrServiceFingerprint } from "../lib/arr/service-fingerprint.js";
 import {
 	MAX_BATCH_SIZE,
 	MAX_HOURLY_API_CAP,
@@ -17,11 +18,27 @@ import {
 } from "../lib/hunting/constants.js";
 import { getHuntingScheduler } from "../lib/hunting/scheduler.js";
 import { cleanupOldSearchHistory } from "../lib/hunting/search-history.js";
+import {
+	observeWantedCoverage,
+	wantedCoverageUnavailable,
+} from "../lib/hunting/wanted-coverage.js";
 import { safeJsonParse } from "../lib/utils/json.js";
 import { parsePaginationQuery } from "../lib/utils/pagination.js";
 import { validateRequest } from "../lib/utils/validate.js";
 
 const instanceIdParams = z.object({ instanceId: z.string().min(1) });
+const wantedCoverageQuery = z
+	.object({
+		mode: z.enum(["missing", "cutoff"]).default("missing"),
+		witness: z
+			.string()
+			.regex(/^[a-f0-9]{64}$/)
+			.optional(),
+		after: z.coerce.number().int().positive().max(2147483647).optional(),
+	})
+	.refine(({ witness, after }) => (witness === undefined) === (after === undefined), {
+		message: "Supply the complete bookmark",
+	});
 
 const huntConfigUpdateSchema = z.object({
 	// Feature toggles
@@ -371,6 +388,46 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 			message: `${huntType} hunt queued for ${instance.label}`,
 			queued: true,
 		});
+	});
+
+	const coverageInProgress = new Set<string>();
+	app.get("/hunting/wanted-coverage/:instanceId", async (request, reply) => {
+		const { instanceId } = validateRequest(instanceIdParams, request.params);
+		const { mode, witness, after } = validateRequest(wantedCoverageQuery, request.query);
+		const userId = request.currentUser!.id;
+		const instance = await requireEnabledInstance(app, userId, instanceId);
+		if (instance.service !== "SONARR") {
+			return reply.status(400).send({ error: "Wanted coverage diagnostics require Sonarr" });
+		}
+		if (coverageInProgress.has(instanceId)) {
+			return reply.status(429).send({ error: "Wanted coverage diagnostic already in progress" });
+		}
+		coverageInProgress.add(instanceId);
+		try {
+			const fingerprint = createArrServiceFingerprint(instance);
+			const connectionWitness = JSON.stringify([fingerprint, instance.connectionGeneration]);
+			const data = await observeWantedCoverage(
+				(path, timeout) =>
+					app.arrClientFactory.rawRequest(instance, path, {
+						method: "GET",
+						timeout,
+						redirect: "error",
+					}),
+				connectionWitness,
+				mode,
+				witness !== undefined && after !== undefined ? { witness, after } : undefined,
+			);
+			const current = await requireEnabledInstance(app, userId, instanceId);
+			if (
+				current.connectionGeneration !== instance.connectionGeneration ||
+				createArrServiceFingerprint(current) !== fingerprint
+			) {
+				return reply.send(wantedCoverageUnavailable("connection-changed"));
+			}
+			return reply.send(data);
+		} finally {
+			coverageInProgress.delete(instanceId);
+		}
 	});
 
 	// Get filter options (tags, quality profiles) from an instance
