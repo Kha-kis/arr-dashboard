@@ -386,7 +386,7 @@ See [Docker upgrade and rollback safety](../docker/README.md#upgrade-and-rollbac
 
 **Glassmorphic cards**: Use `<GlassmorphicCard>` component or the pattern `rounded-xl border border-border/50 bg-card/30 backdrop-blur-sm`.
 
-**Staggered animations**: `animationDelay: `${index * 30}ms`` with `animate-in fade-in slide-in-from-bottom-2`.
+**Staggered animations**: `animationDelay: \`${index * 30}ms\`` with `animate-in fade-in slide-in-from-bottom-2`.
 
 ## Testing
 
