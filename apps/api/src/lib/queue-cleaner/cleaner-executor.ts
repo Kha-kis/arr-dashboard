@@ -9,9 +9,10 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import type { QueueCapableClient } from "../arr/client-factory.js";
+import { isArrError, isNotFoundError, type QueueCapableClient } from "../arr/client-factory.js";
 import { findImportSourceProtection } from "../arr/import-operations/repository.js";
 import { readImportCommandOutcome } from "../arr/manual-import-command.js";
+import { RestoreRuntimeAdmissionError } from "../backup/restore-runtime-admission.js";
 import {
 	CleanupMaintenanceConflictError,
 	withIndependentCleanupOperationGuard,
@@ -70,6 +71,24 @@ import {
 } from "./torrent-file-policy.js";
 
 const log = loggers.queueCleaner;
+
+type RevalidationStage =
+	| "connection"
+	| "queue-observation"
+	| "import-receipts"
+	| "file-policy"
+	| "rule-and-safety";
+
+function revalidationFailureCategory(error: unknown) {
+	try {
+		if (error instanceof RestoreRuntimeAdmissionError) return "restore-admission-unavailable";
+		if (isNotFoundError(error)) return "provider-not-found";
+		if (isArrError(error)) return "provider-unavailable";
+	} catch {
+		// An opaque error may not support inspection. Keep the same deferral.
+	}
+	return "unavailable";
+}
 
 const IMPORT_PREVIEW_DETAIL =
 	"Would attempt import after current candidate, file and safety verification; source retained. " +
@@ -806,6 +825,7 @@ async function executeQueueCleanerWithGuard(
 	matched.push(...ungated);
 
 	const queueItemMap = new Map(queueRecords.map((item) => [Number(item.id), item]));
+	const reportedRevalidationFailures = new Set<string>();
 	const revalidate = async (
 		candidate: CleanerResultItem,
 		preparedOperationId?: string,
@@ -814,6 +834,7 @@ async function executeQueueCleanerWithGuard(
 			safetyDeferrals++;
 			return null;
 		};
+		let stage: RevalidationStage = "connection";
 		try {
 			const currentInstance = await app.prisma.serviceInstance.findUnique({
 				where: { id: instance.id, userId: instance.userId, enabled: true },
@@ -828,6 +849,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "queue-observation";
 			const observed = queueItemMap.get(candidate.id);
 			const current = await readCurrentQueueItem(client, instance.service, candidate.id);
 			if (
@@ -842,6 +864,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "import-receipts";
 			const currentTime = new Date();
 			const downloadKey = queueDownloadKey(current);
 			const receipts = await app.prisma.queueCleanerImportReceipt.findMany({
@@ -859,6 +882,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "file-policy";
 			if (!isEligibleForFilePolicy(current, config, currentTime, isSonarr, whitelistPatterns)) {
 				skipped.push({
 					...candidate,
@@ -876,6 +900,7 @@ async function executeQueueCleanerWithGuard(
 				allowedFileExtensions,
 			);
 			const policy = policies.get(current);
+			stage = "rule-and-safety";
 			const currentRule =
 				policy?.status === "violation"
 					? "disallowed_file_extension"
@@ -898,7 +923,16 @@ async function executeQueueCleanerWithGuard(
 				return defer();
 			}
 			return current;
-		} catch {
+		} catch (error) {
+			const category = revalidationFailureCategory(error);
+			const diagnosticKey = `${stage}:${category}`;
+			if (!reportedRevalidationFailures.has(diagnosticKey)) {
+				reportedRevalidationFailures.add(diagnosticKey);
+				log.warn(
+					{ operation: "target-revalidation", service: instance.service, stage, category },
+					"Queue Cleaner target revalidation unavailable; action deferred",
+				);
+			}
 			skipped.push({
 				...candidate,
 				reason: "Queue target identity or safety evidence is unavailable; action deferred.",
