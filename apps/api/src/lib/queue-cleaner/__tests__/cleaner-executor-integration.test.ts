@@ -906,6 +906,79 @@ describe("executeQueueCleaner — integration", () => {
 		expect(app.prisma.queueCleanerStrike.update).not.toHaveBeenCalled();
 	});
 
+	it("skips the automatic-import strike read when revalidation leaves no removal candidates", async () => {
+		const del = vi.fn();
+		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+		const strike = {
+			id: "active-strike",
+			instanceId: "inst-1",
+			downloadId: "42",
+			downloadHash: "dl-42",
+			downloadFingerprint: "existing-fingerprint",
+			downloadTitle: "Stalled.Show.S01E01",
+			strikeCount: 1,
+			lastRule: "stalled",
+			lastReason: "prior evidence",
+			importAttempts: 0,
+			lastImportAttempt: null,
+			lastImportError: null,
+			firstStrikeAt: new Date(),
+			lastStrikeAt: new Date(),
+		};
+		vi.mocked(app.prisma.queueCleanerStrike.findMany)
+			.mockResolvedValueOnce([strike])
+			.mockRejectedValueOnce(Object.assign(new Error("Operation timed out"), { code: "P1008" }));
+		vi.mocked(app.prisma.serviceInstance.findUnique).mockRejectedValueOnce(
+			Object.assign(new Error("Operation timed out"), { code: "P1008" }),
+		);
+
+		const result = await executeQueueCleaner(
+			app,
+			makeInstance(),
+			makeConfig({ strikeSystemEnabled: true, maxStrikes: 1 }),
+		);
+
+		expect(result.status).toBe("partial");
+		expect(result.itemsCleaned).toBe(0);
+		expect(result.itemsSkipped).toBe(1);
+		expect(result.skippedItems[0]?.reason).toMatch(/unavailable|changed|identity/i);
+		expect(app.prisma.queueCleanerStrike.findMany).toHaveBeenCalledTimes(1);
+		expect(app.prisma.queueCleanerStrike.deleteMany).not.toHaveBeenCalled();
+		expect(app.prisma.queueCleanerStrike.update).not.toHaveBeenCalled();
+		expect(app.prisma.queueCleanerStrike.create).not.toHaveBeenCalled();
+		expect(app.prisma.queueCleanerImportReceipt.create).not.toHaveBeenCalled();
+		expect(app.prisma.queueCleanerImportReceipt.updateMany).not.toHaveBeenCalled();
+		expect(del).not.toHaveBeenCalled();
+	});
+
+	it("keeps the strike read and successful action in a mixed deferred and eligible batch", async () => {
+		const secondItem = {
+			...STALLED_ITEM,
+			id: 43,
+			downloadId: "dl-43",
+			title: "Stalled.Show.S01E02",
+		};
+		const del = vi.fn().mockResolvedValue(undefined);
+		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM, secondItem] }), del });
+		vi.mocked(app.prisma.serviceInstance.findUnique)
+			.mockRejectedValueOnce(Object.assign(new Error("Operation timed out"), { code: "P1008" }))
+			.mockResolvedValue(makeInstance());
+
+		const result = await executeQueueCleaner(
+			app,
+			makeInstance(),
+			makeConfig({ strikeSystemEnabled: true, maxStrikes: 1 }),
+		);
+
+		expect(result.status).toBe("partial");
+		expect(result.itemsCleaned).toBe(1);
+		expect(result.itemsSkipped).toBe(1);
+		expect(result.skippedItems[0]?.id).toBe(42);
+		expect(del).toHaveBeenCalledTimes(1);
+		expect(del).toHaveBeenCalledWith(43, expect.anything());
+		expect(app.prisma.queueCleanerStrike.findMany).toHaveBeenCalledTimes(2);
+	});
+
 	it("reports a deletion 404 as unavailable, not a successful cleanup", async () => {
 		const del = vi.fn().mockRejectedValue(new Error("404 Not Found"));
 		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
