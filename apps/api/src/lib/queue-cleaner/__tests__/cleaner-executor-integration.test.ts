@@ -1159,6 +1159,26 @@ describe("executeQueueCleaner — integration", () => {
 		},
 	);
 
+	it("preserves a fail-closed deferral when revalidation logging fails", async () => {
+		const del = vi.fn();
+		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+		vi.mocked(app.prisma.serviceInstance.findUnique).mockRejectedValue(
+			new RestoreRuntimeAdmissionError(),
+		);
+		const warn = vi.spyOn(loggers.queueCleaner, "warn").mockImplementation(() => {
+			throw new Error("synthetic unavailable log transport");
+		});
+		try {
+			const result = await executeQueueCleaner(app, makeInstance(), makeConfig());
+			expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+			expect(result.skippedItems).toHaveLength(1);
+			expect(del).not.toHaveBeenCalled();
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	it("distinguishes a reference lookup outage from a verified library reference", async () => {
 		const del = vi.fn();
 		const app = makeApp({

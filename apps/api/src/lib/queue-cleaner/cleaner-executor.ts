@@ -928,10 +928,14 @@ async function executeQueueCleanerWithGuard(
 			const diagnosticKey = `${stage}:${category}`;
 			if (!reportedRevalidationFailures.has(diagnosticKey)) {
 				reportedRevalidationFailures.add(diagnosticKey);
-				log.warn(
-					{ operation: "target-revalidation", service: instance.service, stage, category },
-					"Queue Cleaner target revalidation unavailable; action deferred",
-				);
+				try {
+					log.warn(
+						{ operation: "target-revalidation", service: instance.service, stage, category },
+						"Queue Cleaner target revalidation unavailable; action deferred",
+					);
+				} catch {
+					// A diagnostic failure must not interrupt the deferral.
+				}
 			}
 			skipped.push({
 				...candidate,
