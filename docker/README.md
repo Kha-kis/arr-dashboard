@@ -107,8 +107,11 @@ separate environment-first precedence is unchanged.
 Unknown constraints, incompatible historical shapes, missing ownership evidence,
 or interrupted unanchored coordination refuse startup without reset or automatic
 repair. Compatible custom columns, indexes, views and triggers are preserved.
-SQLite retains its DELETE or WAL journal mode and original physical storage
-binding. If an upgrade requires an explicit migration, preserve the stopped
+SQLite retains its DELETE or WAL journal mode and verifies its storage binding.
+On qualifying ZFS storage, the launcher atomically migrates a healthy
+protocol-v1 binding to native filesystem and file-handle witnesses.
+See [SQLite storage continuity](../docs/SQLITE-STORAGE.md#local-storage-continuity)
+for ownership, upgrade, and recovery constraints. If an upgrade requires an explicit migration, preserve the stopped
 database and follow the release's validated backup/migration procedure.
 
 ### Upgrade and rollback safety

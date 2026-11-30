@@ -37,3 +37,17 @@ transition while the old container is still available. Pause automatic container
 5. If the original cannot start, an applicable verified backup can support the same procedure as of the backup's timestamp. Without one, preserve the original and seek operator-reviewed recovery. There is no verified general offline rebind procedure. Keep existing journals and coordination files intact.
 
 A copied protocol-v1 database and its sidecars carry the original physical binding. Copying them into a fresh mount cannot establish that binding's continuity. Startup may also refuse after an identity change on a previously working mount. Keep the original storage and backups so those cases can be investigated without losing the only source.
+
+## Local storage continuity
+
+Use one authoritative Arr Dashboard installation and one persistent storage domain. The operator controls that storage, and the runtime verifies exclusive SQLite ownership and Restore operation locks before granting authority. Keep backup and recovery destinations isolated from production providers until the source is stopped and the restored destination is verified.
+
+The successor ZFS binding records filesystem lineage and the kernel file handle for each of the five protected objects. It checks the database, its parent directory, the coordination directory, and both coordination databases. Runtime checks still validate current mount and descriptor identity, and SQLite retains its own journals and locks. A ZFS device number can change across a remount, export/import, or reboot. Continuity requires matching native witnesses and the normal ownership checks. Missing or ambiguous evidence causes startup refusal. Other eligible filesystems continue to use their existing binding.
+
+A complete storage-domain copy or in-place snapshot rollback can carry the same local identity. Treat known copies, migrations, and rollbacks as explicit recovery and keep independent clones away from the same production providers. Local witnesses establish the identity accepted by the running installation. They cannot certify historical provenance or fence another storage domain. Ordinary local installations do not require an external service.
+
+### Upgrading an existing ZFS binding
+
+Upgrade a healthy installation while its existing protocol-v1 binding still validates. Keep the original deployment and a verified encrypted backup. The launcher verifies the existing binding, journal, and native locks before committing the successor and startup journal together. A binding mismatch or unavailable native witness leaves startup refused. An already-refused v1 binding is ineligible for automatic migration. Older versions refuse a successor binding.
+
+For an already-affected installation, preserve the stopped database, journals, coordination files, configuration, secrets, and backups. Use the verified pre-event Backup and Restore procedure above to an independently enrolled destination when available. Without that evidence, keep the source intact for operator-reviewed recovery. A matching inode or filesystem copy does not authorize rebinding.
