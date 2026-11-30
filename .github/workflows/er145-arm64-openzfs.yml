@@ -1,0 +1,160 @@
+name: Disposable Native ARM64 OpenZFS Qualification
+on:
+  push:
+    branches: [qualification/er145-arm64-openzfs]
+permissions:
+  contents: read
+env:
+  PROOF_SOURCE: 992f08256ba40799a1632fd6f4513a60b0769314
+  PROOF_TREE: e49a6652a5cad10a5bcdfe658f9b3d5552fb43b9
+jobs:
+  native-filesystems:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify native platform and disposable filesystem support
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          case "$(docker info --format '{{.Architecture}}')" in aarch64|arm64) ;; *) exit 1 ;; esac
+          test "$(git rev-parse "$PROOF_SOURCE^{tree}")" = "$PROOF_TREE"
+          test "$(git diff --name-only "$PROOF_SOURCE" HEAD)" = .github/workflows/er145-arm64-openzfs.yml
+          uname -a
+          sudo apt-get -o Acquire::Retries=2 update
+          zfs_ready=0
+          if ! sudo modprobe zfs; then
+            module_package="linux-modules-extra-$(uname -r)"
+            if apt-cache show "$module_package" >/dev/null 2>&1; then
+              sudo apt-get install --no-install-recommends -y "$module_package"
+            fi
+          fi
+          if sudo modprobe zfs && test -c /dev/zfs; then
+            sudo apt-get install --no-install-recommends -y zfsutils-linux
+            zpool version
+            zfs_ready=1
+          else
+            echo 'OPENZFS_UNAVAILABLE: running runner kernel has no usable signed module'
+          fi
+          echo "ZFS_READY=$zfs_ready" >> "$GITHUB_ENV"
+          sudo apt-get install --no-install-recommends -y xfsprogs btrfs-progs
+          for binary in dockerd-rootless.sh rootlesskit newuidmap newgidmap; do
+            if command -v "$binary"; then :; else echo "ROOTLESS_PREREQUISITE_UNAVAILABLE: $binary"; fi
+          done
+      - name: Build exact ARM64 source locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -c advice.detachedHead=false checkout --detach "$PROOF_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PROOF_TREE"
+          image="arr-er145-native:$GITHUB_RUN_ID"
+          docker build --platform linux/arm64 --build-arg VERSION=2.25.3 \
+            --build-arg COMMIT_SHA="$PROOF_SOURCE" --tag "$image" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$PROOF_SOURCE"
+          docker image inspect --format '{{.Id}}' "$image"
+          echo "LOCAL_PROOF_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Exercise packaged startup on owned native filesystems
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d "$RUNNER_TEMP/arr-er145.XXXXXX")
+          pool="arr145_$GITHUB_RUN_ID"
+          pool_owned=0
+          imported=0
+          cid=""
+          mounted=""
+          cleanup() {
+            if [[ -n "$cid" ]]; then timeout 30 docker rm -fv "$cid" >/dev/null 2>&1 || true; fi
+            if [[ -n "$mounted" ]]; then sudo timeout 30 umount "$mounted" || true; fi
+            if [[ "$pool_owned" = 1 ]]; then
+              if [[ "$imported" = 0 ]]; then sudo timeout 30 zpool import -N -d "$root" "$pool" && imported=1 || true; fi
+              if [[ "$imported" = 1 ]]; then sudo timeout 30 zpool destroy "$pool" || true; fi
+            fi
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          launch() {
+            local data=$1
+            cid=$(docker run -d --network none --user 911:911 --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --mount "type=bind,src=$data,dst=/config" \
+              -e TRASH_UPDATE_SCHEDULER_ENABLED=false -e DISABLE_QUI_CACHE_PREWARM=true \
+              "$LOCAL_PROOF_IMAGE")
+          }
+          verify_health() {
+            for _ in $(seq 1 75); do
+              if timeout 8 docker exec "$cid" node -e 'fetch("http://127.0.0.1:3001/health").then(async r=>{const j=await r.json(); process.exit(r.ok&&j.status==="ok"&&j.commit===process.argv[1]?0:1)}).catch(()=>process.exit(1))' "$PROOF_SOURCE"; then return; fi
+              test "$(docker inspect --format '{{.State.Running}}' "$cid")" = true || break
+              sleep 1
+            done
+            docker logs --tail 30 "$cid"
+            return 1
+          }
+          stop_clean() {
+            docker stop -t 45 "$cid" >/dev/null
+            test "$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")" = 'exited 0 false'
+            docker rm -v "$cid" >/dev/null
+            cid=""
+          }
+          check_binding() {
+            sudo python3 - "$1/prod.db" "$2" <<'PY'
+          import sqlite3, sys
+          from pathlib import Path
+          handle = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
+          assert handle.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+          assert handle.execute("SELECT protocolVersion FROM SqliteRestoreStorageBinding WHERE id=1").fetchall() == [(int(sys.argv[2]),)]
+          PY
+          }
+          if [[ "$ZFS_READY" = 1 ]]; then
+            truncate -s 768M "$root/zfs.img"
+            sudo timeout 45 zpool create -m "$root/zfs" -o cachefile=none "$pool" "$root/zfs.img"
+            pool_owned=1
+            imported=1
+            mkdir_path="$root/zfs/config"
+            sudo install -d -o 911 -g 911 "$mkdir_path"
+            test "$(findmnt -T "$mkdir_path" -n -o FSTYPE)" = zfs
+            launch "$mkdir_path"
+            verify_health
+            docker exec "$cid" awk '/^CapEff:/ { if ($2 != "0000000000000000") exit 1; print }' /proc/1/status
+            stop_clean
+            check_binding "$mkdir_path" 2
+            stat -c 'before-export device=%d inode=%i' "$mkdir_path/prod.db"
+            sudo timeout 45 zpool export "$pool"
+            imported=0
+            sudo timeout 45 zpool import -d "$root" "$pool"
+            imported=1
+            test "$(findmnt -T "$mkdir_path" -n -o FSTYPE)" = zfs
+            stat -c 'after-import device=%d inode=%i' "$mkdir_path/prod.db"
+            launch "$mkdir_path"
+            verify_health
+            stop_clean
+            check_binding "$mkdir_path" 2
+            echo 'NATIVE_ARM64_OPENZFS_FRESH_START_AND_POOL_EXPORT_IMPORT_PASS'
+          fi
+          for fs in xfs btrfs; do
+            truncate -s 512M "$root/$fs.img"
+            if [[ "$fs" = xfs ]]; then mkfs.xfs -q -f "$root/$fs.img"; else mkfs.btrfs -q -f "$root/$fs.img"; fi
+            mkdir "$root/$fs"
+            sudo timeout 30 mount -o loop -t "$fs" "$root/$fs.img" "$root/$fs"
+            mounted="$root/$fs"
+            test "$(findmnt -T "$mounted" -n -o FSTYPE)" = "$fs"
+            sudo install -d -o 911 -g 911 "$mounted/config"
+            launch "$mounted/config"
+            verify_health
+            stop_clean
+            check_binding "$mounted/config" 1
+            launch "$mounted/config"
+            verify_health
+            stop_clean
+            check_binding "$mounted/config" 1
+            sudo timeout 30 umount "$mounted"
+            mounted=""
+            echo "NATIVE_ARM64_FILESYSTEM_START_RESTART_PASS: $fs"
+          done
+          test "$ZFS_READY" = 1
