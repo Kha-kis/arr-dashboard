@@ -21,7 +21,11 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	closeScopedWriteFixtures,
+	createScopedWriteFixture,
+} from "../../__tests__/scoped-write-intent-fixture.js";
 import type {
 	QueueCleanerConfig,
 	QueueCleanerImportReceipt,
@@ -213,6 +217,8 @@ function makeApp(queueBehavior: {
 	app.prisma.$transaction = vi.fn(async (fn) => fn(app.prisma));
 	return app as unknown as FastifyInstance;
 }
+
+afterEach(closeScopedWriteFixtures);
 
 describe("executeQueueCleaner — integration", () => {
 	const STALLED_ITEM = {
@@ -978,6 +984,104 @@ describe("executeQueueCleaner — integration", () => {
 		expect(del).toHaveBeenCalledWith(43, expect.anything());
 		expect(app.prisma.queueCleanerStrike.findMany).toHaveBeenCalledTimes(2);
 	});
+
+	it.each(["WAL", "DELETE"] as const)(
+		"preserves native empty-batch summary and peer state (%s)",
+		async (journalMode) => {
+			const fixture = await createScopedWriteFixture({ journalMode });
+			try {
+				const instance = await fixture.plain.serviceInstance.create({
+					data: {
+						id: "owned-native-sonarr",
+						userId: "synthetic-user",
+						service: "SONARR",
+						label: "Synthetic Sonarr",
+						baseUrl: "http://synthetic.invalid",
+						encryptedApiKey: "synthetic-cipher",
+						encryptionIv: "synthetic-iv",
+					},
+				});
+				const strike = await fixture.plain.queueCleanerStrike.create({
+					data: {
+						instanceId: instance.id,
+						downloadId: String(STALLED_ITEM.id),
+						downloadTitle: STALLED_ITEM.title,
+						downloadFingerprint: queueItemFingerprint(STALLED_ITEM)!,
+						strikeCount: 2,
+						lastRule: "stalled",
+						lastReason: "Existing synthetic observation",
+					},
+				});
+				if (journalMode === "WAL") {
+					await fixture.plain.serviceInstance.update({
+						where: { id: instance.id },
+						data: { baseUrl: "http://replaced.synthetic.invalid" },
+					});
+				}
+				const del = vi.fn();
+				const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+				const prisma = fixture.client.prisma;
+				const errors: string[] = [];
+				const serviceRead = vi.fn(
+					async (args: Parameters<typeof prisma.serviceInstance.findUnique>[0]) => {
+						fixture.writer.exec(journalMode === "DELETE" ? "BEGIN EXCLUSIVE" : "BEGIN IMMEDIATE");
+						fixture.writer.exec("UPDATE CompetitionProbe SET value=1 WHERE id=1");
+						try {
+							return await prisma.serviceInstance.findUnique(args);
+						} catch (error) {
+							errors.push(String((error as { code?: string }).code));
+							throw error;
+						}
+					},
+				);
+				const strikeRead = vi.fn(
+					async (args: Parameters<typeof prisma.queueCleanerStrike.findMany>[0]) => {
+						try {
+							return await prisma.queueCleanerStrike.findMany(args);
+						} catch (error) {
+							errors.push(String((error as { code?: string }).code));
+							throw error;
+						}
+					},
+				);
+				Object.assign(app, {
+					prisma: new Proxy(prisma, {
+						get(target, prop) {
+							if (prop === "serviceInstance") return { findUnique: serviceRead };
+							if (prop === "queueCleanerStrike") return { findMany: strikeRead };
+							return Reflect.get(target, prop, target);
+						},
+					}),
+				});
+				const outcome = await fixture.runtime
+					.runOperation(() =>
+						executeQueueCleaner(
+							app,
+							instance,
+							makeConfig({ instanceId: instance.id, strikeSystemEnabled: false }),
+						),
+					)
+					.catch((error: unknown) => error);
+				expect(fixture.writer.inTransaction).toBe(true);
+				fixture.writer.exec("COMMIT");
+				expect(fixture.writer.prepare("SELECT value FROM CompetitionProbe").get()).toEqual({
+					value: 1,
+				});
+				expect(
+					await fixture.plain.queueCleanerStrike.findMany({ where: { instanceId: instance.id } }),
+				).toEqual([strike]);
+				expect(await fixture.plain.queueCleanerImportReceipt.count()).toBe(0);
+				expect(del).not.toHaveBeenCalled();
+				expect(serviceRead).toHaveBeenCalledTimes(1);
+				expect(strikeRead).not.toHaveBeenCalled();
+				expect(errors).toEqual(journalMode === "DELETE" ? ["P1008"] : []);
+				expect(outcome).toMatchObject({ status: "partial", itemsCleaned: 0, itemsSkipped: 1 });
+			} finally {
+				if (fixture.writer.inTransaction) fixture.writer.exec("ROLLBACK");
+			}
+		},
+		12_000,
+	);
 
 	it("reports a deletion 404 as unavailable, not a successful cleanup", async () => {
 		const del = vi.fn().mockRejectedValue(new Error("404 Not Found"));
