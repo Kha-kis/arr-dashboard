@@ -55,6 +55,7 @@ function fixture(provider: Provider = "sqlite") {
 	write(join(root, "prisma/schema.prisma"), `datasource db {\n provider = "${provider}"\n}\n`);
 	write(join(root, "src/generated/prisma/client.ts"), "export const fixture = true;\n");
 	for (const entry of entrypoints) write(join(root, `dist/${entry}.js`), "export {};\n");
+	write(join(root, "dist/sqlite-storage-witness.node"), "synthetic native module\n");
 	write(
 		join(root, "dist/client-config.js"),
 		`const config = { "clientVersion": "7.9.0", "activeProvider": "${provider}" };\n` +
@@ -232,6 +233,7 @@ describe("immutable Docker provider package admission", () => {
 	});
 	it.each([
 		"dist/combined-startup.js",
+		"dist/sqlite-storage-witness.node",
 		"dist/lib/jellyfin/jellyfin-episode-finalizer-worker.js",
 		"dist/lib/jellyfin/jellyfin-episode-page-worker.js",
 		"prisma/runtime-schema/registry-postgresql-v1.json",
@@ -302,6 +304,7 @@ describe("immutable Docker provider package admission", () => {
 		for (const path of [
 			"dist/index.js",
 			"dist/combined-startup.js",
+			"dist/sqlite-storage-witness.node",
 			"dist/reset-admin-password.js",
 			"src/generated/prisma/client.ts",
 			"prisma/schema.prisma",
