@@ -5,8 +5,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const apiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-// This runs only in the Linux build stage, after TypeScript bundling. The
-// resulting N-API addon is copied into each immutable provider package.
+// Linux source entrypoints prepare the addon before launch. Packaged builds
+// copy the same N-API addon into each immutable provider package.
 if (process.platform !== "linux") process.exit(0);
 
 const includeCandidates = [
@@ -22,7 +22,9 @@ const source = join(apiRoot, "native/sqlite-storage-witness.c");
 const output = join(apiRoot, "dist/sqlite-storage-witness.node");
 
 if (!includeDirectory || !existsSync(source)) {
-	process.stderr.write("Linux storage witness build prerequisites are unavailable.\n");
+	process.stderr.write(
+		"SQLite storage witness build prerequisites are unavailable. Install a C compiler and Node.js headers. See docs/DEVELOPMENT.md.\n",
+	);
 	process.exit(1);
 }
 
@@ -46,6 +48,8 @@ const result = spawnSync(
 	{ cwd: apiRoot, stdio: "inherit" },
 );
 if (result.error || result.status !== 0) {
-	process.stderr.write("Linux storage witness build failed.\n");
+	process.stderr.write(
+		"SQLite storage witness build failed. Check the C compiler and Node.js headers. See docs/DEVELOPMENT.md.\n",
+	);
 	process.exit(1);
 }

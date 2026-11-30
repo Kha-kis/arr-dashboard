@@ -61,6 +61,7 @@ const NAME_CATEGORIES = {
 	RestoreRuntimeStateError: "runtime-state",
 	SqliteRestoreStorageUnavailableError: "storage-identity",
 	SqliteDockerMountRequiredError: "sqlite-mount-required",
+	SqliteStorageWitnessUnavailableError: "sqlite-storage-witness-unavailable",
 	SqliteRestoreRuntimeEnrollmentError: "storage-identity",
 	RestoreRuntimeOwnershipError: "storage-ownership",
 	SqliteRestoreRuntimeOwnershipError: "storage-ownership",
@@ -140,6 +141,12 @@ export function writeApiStartupDiagnostic(diagnostic: ApiStartupDiagnostic): voi
 			writeSync(
 				2,
 				"Docker SQLite requires a separate writable local directory mount. Retain this mount across replacements. Preserve any existing container and appdata before changing mounts. See docs/SQLITE-STORAGE.md.\n",
+			);
+		}
+		if (diagnostic.errorCategory === "sqlite-storage-witness-unavailable") {
+			writeSync(
+				2,
+				"SQLite requires the native storage witness on this filesystem. For source development, build the addon as described in docs/DEVELOPMENT.md. For Docker, verify the complete image. Preserve the existing database and coordination files.\n",
 			);
 		}
 	} catch {

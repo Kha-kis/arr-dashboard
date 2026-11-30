@@ -13,7 +13,8 @@ export class RuntimeSchemaStartupError extends Error {
 			| "commit-unknown"
 			| "format-migration-required"
 			| "closure-unverified"
-			| "sqlite-mount-required" = "startup-unavailable",
+			| "sqlite-mount-required"
+			| "sqlite-storage-witness-unavailable" = "startup-unavailable",
 	) {
 		super("Database schema startup is unavailable.");
 		this.name = "RuntimeSchemaStartupError";

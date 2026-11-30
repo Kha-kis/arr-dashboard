@@ -7,6 +7,12 @@ version declared by the root package manager field. Run the native test
 harness on Linux or WSL using a private, writable Linux filesystem for
 temporary files. Install or activate tools through your existing environment
 manager. The repository setup command only installs the frozen dependencies.
+On Linux, install a C compiler and Node.js headers for the SQLite storage
+witness addon.
+The API's source development scripts and direct SQLite test script build it
+before startup. For raw source execution or a focused SQLite test on ZFS, run
+`pnpm --filter @arr/api run build:sqlite-storage-witness` first. Packaged Docker
+images include the addon from the build stage.
 
 ```bash
 node --version
@@ -43,6 +49,7 @@ logs, and generated local secrets.
 
 ```bash
 dev_data=$(mktemp -d)
+pnpm --filter @arr/api run build:sqlite-storage-witness
 DATABASE_URL="file:$dev_data/dev.db" LOG_DIR="$dev_data/logs" \
   API_HOST=127.0.0.1 API_PORT=3001 TRASH_UPDATE_SCHEDULER_ENABLED=false \
   pnpm --filter @arr/api exec tsx src/index.ts
@@ -379,7 +386,7 @@ See [Docker upgrade and rollback safety](../docker/README.md#upgrade-and-rollbac
 
 **Glassmorphic cards**: Use `<GlassmorphicCard>` component or the pattern `rounded-xl border border-border/50 bg-card/30 backdrop-blur-sm`.
 
-**Staggered animations**: `animationDelay: \`${index * 30}ms\`` with `animate-in fade-in slide-in-from-bottom-2`.
+**Staggered animations**: `animationDelay: `${index * 30}ms`` with `animate-in fade-in slide-in-from-bottom-2`.
 
 ## Testing
 

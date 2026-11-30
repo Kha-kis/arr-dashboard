@@ -28,7 +28,10 @@ import {
 	type SqliteRestoreStorage,
 	sqliteOpenedDescriptors,
 } from "./restore-runtime-sqlite-storage.js";
-import { inspectSqliteNativeWitness } from "./restore-runtime-sqlite-witness.js";
+import {
+	inspectSqliteNativeWitness,
+	SqliteStorageWitnessUnavailableError,
+} from "./restore-runtime-sqlite-witness.js";
 import {
 	createInitialRestoreRuntimeRecord,
 	parseRestoreRuntimeRecord,
@@ -765,6 +768,7 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 	} catch (error) {
 		failure =
 			error instanceof SqliteDockerMountRequiredError ||
+			error instanceof SqliteStorageWitnessUnavailableError ||
 			(error instanceof RuntimeSchemaStartupError && error.category === "commit-unknown")
 				? error
 				: new RuntimeSchemaStartupError(
