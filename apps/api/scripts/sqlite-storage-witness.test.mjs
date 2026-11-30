@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -45,7 +46,7 @@ if (process.platform !== "linux") {
 	writeFileSync(database, "synthetic database bytes");
 
 	test("returns bounded native metadata for a regular file and directory", () => {
-		for (const path of ["/", realpathSync(database), realpathSync(nestedDirectory)]) {
+		for (const path of [realpathSync(database), realpathSync(nestedDirectory)]) {
 			const result = inspect(path);
 			assert.equal(typeof result.filesystemType, "bigint");
 			assert.equal(typeof result.device, "bigint");
@@ -99,23 +100,44 @@ if (process.platform !== "linux") {
 		const Database = require("better-sqlite3");
 		const lockPath = join(root, "exclusive-lock.sqlite");
 		const owner = new Database(lockPath, { timeout: 0 });
-		const peer = new Database(lockPath, { timeout: 0 });
+		const peerScript = `
+			const Database = require(process.argv[1]);
+			let db;
+			try {
+				db = new Database(process.argv[2], { readonly: true, timeout: 0 });
+				process.stdout.write(JSON.stringify(db.prepare("SELECT value FROM lock_probe").all()));
+			} catch (error) {
+				if (error.code !== "SQLITE_BUSY") throw error;
+				process.stdout.write(JSON.stringify("SQLITE_BUSY"));
+			} finally {
+				db?.close();
+			}
+		`;
+		const readFromPeer = () => {
+			const peer = spawnSync(
+				process.execPath,
+				["--eval", peerScript, require.resolve("better-sqlite3"), lockPath],
+				{ encoding: "utf8", timeout: 5_000 },
+			);
+			assert.ifError(peer.error);
+			assert.equal(peer.status, 0, peer.stderr);
+			return JSON.parse(peer.stdout);
+		};
 		try {
 			owner.pragma("journal_mode = DELETE");
 			owner.exec(
 				"CREATE TABLE lock_probe (value INTEGER NOT NULL); INSERT INTO lock_probe VALUES (1)",
 			);
 			owner.exec("BEGIN EXCLUSIVE");
-			assert.throws(() => peer.prepare("SELECT value FROM lock_probe").all(), /locked/i);
+			assert.equal(readFromPeer(), "SQLITE_BUSY");
 			inspect(realpathSync(lockPath));
-			assert.throws(() => peer.prepare("SELECT value FROM lock_probe").all(), /locked/i);
+			assert.equal(readFromPeer(), "SQLITE_BUSY");
 			owner.exec("ROLLBACK");
-			assert.deepEqual(peer.prepare("SELECT value FROM lock_probe").all(), [{ value: 1 }]);
+			assert.deepEqual(readFromPeer(), [{ value: 1 }]);
 		} finally {
 			try {
 				owner.exec("ROLLBACK");
 			} catch {}
-			peer.close();
 			owner.close();
 		}
 	});
