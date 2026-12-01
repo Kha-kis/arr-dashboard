@@ -61,7 +61,10 @@ vi.mock("../auto-import-handler.js", async (importOriginal) => {
 	};
 });
 
+import { NotFoundError } from "../../arr/client-factory.js";
 import { importCommandFingerprint } from "../../arr/manual-import-command.js";
+import { RestoreRuntimeAdmissionError } from "../../backup/restore-runtime-admission.js";
+import { loggers } from "../../logger.js";
 import { executeEnhancedPreview, executeQueueCleaner } from "../cleaner-executor.js";
 import { importConnectionFingerprint, queueDownloadKey } from "../import-receipt.js";
 import * as lastSeedGate from "../last-seed-gate.js";
@@ -1100,6 +1103,177 @@ describe("executeQueueCleaner — integration", () => {
 		expect(result.status).toBe("partial");
 		expect(result.message).toContain("deferred");
 		expect(del).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["connection", "restore-admission-unavailable"],
+		["queue-observation", "provider-not-found"],
+		["import-receipts", "unavailable"],
+	] as const)(
+		"attributes unavailable %s evidence without changing deferral",
+		async (stage, category) => {
+			const records = [STALLED_ITEM, { ...STALLED_ITEM, id: 43, downloadId: "dl-43" }];
+			const queue = vi.fn().mockResolvedValue({ records });
+			const del = vi.fn();
+			const app = makeApp({ get: queue, del });
+			if (stage === "connection") {
+				vi.mocked(app.prisma.serviceInstance.findUnique).mockRejectedValue(
+					new RestoreRuntimeAdmissionError(),
+				);
+			} else if (stage === "queue-observation") {
+				queue
+					.mockReset()
+					.mockResolvedValueOnce({ records })
+					.mockResolvedValueOnce({ records })
+					.mockRejectedValue(new NotFoundError("synthetic private provider detail"));
+			} else {
+				Object.assign(app.prisma.queueCleanerImportReceipt, {
+					findMany: vi.fn(async (query: { where?: { downloadKey?: unknown } }) => {
+						if (typeof query.where?.downloadKey === "string")
+							throw new Error("synthetic private receipt detail");
+						return [];
+					}),
+				});
+			}
+			const warn = vi.spyOn(loggers.queueCleaner, "warn").mockImplementation(() => undefined);
+			try {
+				const result = await executeQueueCleaner(app, makeInstance(), makeConfig());
+				expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+				expect(result.skippedItems).toHaveLength(2);
+				expect(
+					result.skippedItems.every(
+						(item) =>
+							item.reason ===
+							"Queue target identity or safety evidence is unavailable; action deferred.",
+					),
+				).toBe(true);
+				expect(del).not.toHaveBeenCalled();
+				expect(warn).toHaveBeenCalledTimes(1);
+				expect(warn).toHaveBeenCalledWith(
+					{ operation: "target-revalidation", service: "SONARR", stage, category },
+					"Queue Cleaner target revalidation unavailable; action deferred",
+				);
+			} finally {
+				warn.mockRestore();
+			}
+		},
+	);
+
+	it.each(["file-policy", "rule-and-safety"] as const)(
+		"reports %s dependency deferrals during revalidation without raw error details",
+		async (stage) => {
+			const hash = "a".repeat(40);
+			const del = vi.fn();
+			const app = makeApp({
+				get: async () => ({ records: [{ ...STALLED_ITEM, downloadId: hash }] }),
+				del,
+			});
+			const policy = stage === "file-policy";
+			const lookup = vi.spyOn(lastSeedGate, "resolveLibraryReferencedItemIds");
+			const warn = vi.spyOn(loggers.queueCleaner, "warn").mockImplementation(() => undefined);
+			const itemLogger = vi.spyOn(app.log, "warn");
+			try {
+				if (policy) {
+					quiMocks.listQuiInstances.mockResolvedValue([
+						{ id: "qui-fixture", userId: "user-1", service: "QUI", enabled: true },
+					]);
+					quiMocks.createQuiClient.mockReturnValue({
+						getTorrentByHash: vi.fn().mockResolvedValue({ hash, instanceId: 1 }),
+						getTorrentFiles: vi
+							.fn()
+							.mockResolvedValueOnce([{ name: "synthetic.mkv" }])
+							.mockRejectedValue(new Error("synthetic private manifest detail")),
+					});
+				} else {
+					lookup
+						.mockResolvedValueOnce(new Set())
+						.mockRejectedValue(new Error("synthetic private reference detail"));
+				}
+				const result = await executeQueueCleaner(
+					app,
+					makeInstance(),
+					makeConfig({
+						fileExtensionAllowlistEnabled: policy,
+						allowedFileExtensions: '["mkv"]',
+						lastSeedProtection: !policy,
+					}),
+				);
+
+				expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+				expect(result.skippedItems).toHaveLength(1);
+				expect(del).not.toHaveBeenCalled();
+				expect(itemLogger).not.toHaveBeenCalled();
+				expect(warn.mock.calls).toEqual([
+					[
+						{ operation: "target-revalidation", service: "SONARR", stage, category: "unavailable" },
+						"Queue Cleaner target revalidation unavailable; action deferred",
+					],
+				]);
+			} finally {
+				lookup.mockRestore();
+				warn.mockRestore();
+				itemLogger.mockRestore();
+				quiMocks.listQuiInstances.mockReset();
+				quiMocks.createQuiClient.mockReset();
+			}
+		},
+	);
+
+	it("reports distinct revalidation failures in the same run", async () => {
+		const records = [STALLED_ITEM, { ...STALLED_ITEM, id: 43, downloadId: "dl-43" }];
+		const get = vi
+			.fn()
+			.mockResolvedValueOnce({ records })
+			.mockResolvedValueOnce({ records })
+			.mockRejectedValue(new NotFoundError("synthetic provider reply"));
+		const del = vi.fn();
+		const app = makeApp({ get, del });
+		vi.mocked(app.prisma.serviceInstance.findUnique)
+			.mockRejectedValueOnce(new RestoreRuntimeAdmissionError())
+			.mockResolvedValue(makeInstance());
+		const warn = vi.spyOn(loggers.queueCleaner, "warn").mockImplementation(() => undefined);
+		try {
+			const result = await executeQueueCleaner(app, makeInstance(), makeConfig());
+			expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+			expect(result.skippedItems).toHaveLength(2);
+			expect(del).not.toHaveBeenCalled();
+			expect(warn.mock.calls.map(([fields]) => fields)).toEqual([
+				{
+					operation: "target-revalidation",
+					service: "SONARR",
+					stage: "connection",
+					category: "restore-admission-unavailable",
+				},
+				{
+					operation: "target-revalidation",
+					service: "SONARR",
+					stage: "queue-observation",
+					category: "provider-not-found",
+				},
+			]);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it("preserves a fail-closed deferral when revalidation logging fails", async () => {
+		const del = vi.fn();
+		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+		vi.mocked(app.prisma.serviceInstance.findUnique).mockRejectedValue(
+			new RestoreRuntimeAdmissionError(),
+		);
+		const warn = vi.spyOn(loggers.queueCleaner, "warn").mockImplementation(() => {
+			throw new Error("synthetic unavailable log transport");
+		});
+		try {
+			const result = await executeQueueCleaner(app, makeInstance(), makeConfig());
+			expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+			expect(result.skippedItems).toHaveLength(1);
+			expect(del).not.toHaveBeenCalled();
+			expect(warn).toHaveBeenCalledTimes(1);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("distinguishes a reference lookup outage from a verified library reference", async () => {

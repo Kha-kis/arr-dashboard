@@ -9,9 +9,10 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import type { QueueCapableClient } from "../arr/client-factory.js";
+import { isArrError, isNotFoundError, type QueueCapableClient } from "../arr/client-factory.js";
 import { findImportSourceProtection } from "../arr/import-operations/repository.js";
 import { readImportCommandOutcome } from "../arr/manual-import-command.js";
+import { RestoreRuntimeAdmissionError } from "../backup/restore-runtime-admission.js";
 import {
 	CleanupMaintenanceConflictError,
 	withIndependentCleanupOperationGuard,
@@ -70,6 +71,24 @@ import {
 } from "./torrent-file-policy.js";
 
 const log = loggers.queueCleaner;
+
+type RevalidationStage =
+	| "connection"
+	| "queue-observation"
+	| "import-receipts"
+	| "file-policy"
+	| "rule-and-safety";
+
+function revalidationFailureCategory(error: unknown) {
+	try {
+		if (error instanceof RestoreRuntimeAdmissionError) return "restore-admission-unavailable";
+		if (isNotFoundError(error)) return "provider-not-found";
+		if (isArrError(error)) return "provider-unavailable";
+	} catch {
+		// An opaque error may not support inspection. Keep the same deferral.
+	}
+	return "unavailable";
+}
 
 const IMPORT_PREVIEW_DETAIL =
 	"Would attempt import after current candidate, file and safety verification; source retained. " +
@@ -147,6 +166,7 @@ async function evaluateFilePolicyForEligibleItems(
 	now: Date,
 	whitelistPatterns: WhitelistPattern[],
 	allowedExtensions: string[],
+	logDependencyFailures = true,
 ): Promise<Map<RawQueueItem, TorrentFilePolicyResult>> {
 	const resultsByItem = new Map<RawQueueItem, TorrentFilePolicyResult>();
 	if (!config.fileExtensionAllowlistEnabled) return resultsByItem;
@@ -158,16 +178,20 @@ async function evaluateFilePolicyForEligibleItems(
 	if (eligible.length === 0) return resultsByItem;
 
 	try {
-		const evaluator = createTorrentFilePolicyEvaluator(app, instance.userId, allowedExtensions);
+		const evaluator = createTorrentFilePolicyEvaluator(app, instance.userId, allowedExtensions, {
+			logDependencyFailures,
+		});
 		const results = await evaluator.evaluateMany(eligible);
 		for (let index = 0; index < eligible.length; index++) {
 			resultsByItem.set(eligible[index]!, results[index]!);
 		}
 	} catch (error) {
-		log.warn(
-			{ err: error, instanceId: instance.id },
-			"Queue cleaner file policy evaluation failed unexpectedly; deferring all checks",
-		);
+		if (logDependencyFailures) {
+			log.warn(
+				{ err: error, instanceId: instance.id },
+				"Queue cleaner file policy evaluation failed unexpectedly; deferring all checks",
+			);
+		}
 		for (const item of eligible) {
 			resultsByItem.set(item, {
 				status: "deferred",
@@ -187,6 +211,7 @@ async function resolveSafetyGateReasons(
 	now: Date,
 	whitelistPatterns: WhitelistPattern[],
 	preparedOperationId?: string,
+	onUnavailable?: (error?: unknown) => void,
 ): Promise<Map<string, string>> {
 	const reasons = new Map<string, string>();
 	const sourceItemIds = new Map<string, string[]>();
@@ -271,11 +296,14 @@ async function resolveSafetyGateReasons(
 				}
 			}
 		}
-	} catch {
-		log.warn(
-			{ category: "import-protection-unavailable", sourceCount: sourceKeys.length },
-			"Import protection lookup unavailable; cleanup deferred",
-		);
+	} catch (error) {
+		if (onUnavailable) onUnavailable(error);
+		else {
+			log.warn(
+				{ category: "import-protection-unavailable", sourceCount: sourceKeys.length },
+				"Import protection lookup unavailable; cleanup deferred",
+			);
+		}
 		for (const ids of sourceItemIds.values()) {
 			for (const id of ids)
 				reasons.set(
@@ -312,6 +340,7 @@ async function resolveSafetyGateReasons(
 				hashByItemId,
 			);
 			for (const [id, reason] of gateReasons) {
+				if (reason === "evidence_unavailable") onUnavailable?.();
 				reasons.set(
 					id,
 					reason === "evidence_unavailable"
@@ -320,10 +349,13 @@ async function resolveSafetyGateReasons(
 				);
 			}
 		} catch (error) {
-			log.warn(
-				{ err: error, instanceId: instance.id },
-				"qui-aware preview lookup failed; preview is failing closed for correlated torrents",
-			);
+			if (onUnavailable) onUnavailable(error);
+			else {
+				log.warn(
+					{ err: error, instanceId: instance.id },
+					"qui-aware preview lookup failed; preview is failing closed for correlated torrents",
+				);
+			}
 			for (const id of hashByItemId.keys()) {
 				reasons.set(id, "qui-aware: qUI evidence is unavailable or stale");
 			}
@@ -344,10 +376,13 @@ async function resolveSafetyGateReasons(
 				},
 			);
 			if (unavailable) {
-				log.warn(
-					{ instanceId: instance.id, category: "reference-evidence-unavailable" },
-					"Last-seed reference lookup unavailable; cleanup deferred",
-				);
+				if (onUnavailable) onUnavailable();
+				else {
+					log.warn(
+						{ instanceId: instance.id, category: "reference-evidence-unavailable" },
+						"Last-seed reference lookup unavailable; cleanup deferred",
+					);
+				}
 			}
 			for (const id of protectedIds) {
 				if (!reasons.has(id)) {
@@ -360,10 +395,13 @@ async function resolveSafetyGateReasons(
 				}
 			}
 		} catch (error) {
-			log.warn(
-				{ err: error, instanceId: instance.id },
-				"last-seed reference lookup failed; cleanup is deferred for safety",
-			);
+			if (onUnavailable) onUnavailable(error);
+			else {
+				log.warn(
+					{ err: error, instanceId: instance.id },
+					"last-seed reference lookup failed; cleanup is deferred for safety",
+				);
+			}
 			for (const id of hashByItemId.keys()) {
 				reasons.set(id, "last-seed protection: reference evidence is unavailable");
 			}
@@ -806,6 +844,21 @@ async function executeQueueCleanerWithGuard(
 	matched.push(...ungated);
 
 	const queueItemMap = new Map(queueRecords.map((item) => [Number(item.id), item]));
+	const reportedRevalidationFailures = new Set<string>();
+	const reportRevalidationFailure = (stage: RevalidationStage, error?: unknown) => {
+		const category = revalidationFailureCategory(error);
+		const key = `${stage}:${category}`;
+		if (reportedRevalidationFailures.has(key)) return;
+		reportedRevalidationFailures.add(key);
+		try {
+			log.warn(
+				{ operation: "target-revalidation", service: instance.service, stage, category },
+				"Queue Cleaner target revalidation unavailable; action deferred",
+			);
+		} catch {
+			// A diagnostic failure must not interrupt the deferral.
+		}
+	};
 	const revalidate = async (
 		candidate: CleanerResultItem,
 		preparedOperationId?: string,
@@ -814,6 +867,7 @@ async function executeQueueCleanerWithGuard(
 			safetyDeferrals++;
 			return null;
 		};
+		let stage: RevalidationStage = "connection";
 		try {
 			const currentInstance = await app.prisma.serviceInstance.findUnique({
 				where: { id: instance.id, userId: instance.userId, enabled: true },
@@ -828,6 +882,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "queue-observation";
 			const observed = queueItemMap.get(candidate.id);
 			const current = await readCurrentQueueItem(client, instance.service, candidate.id);
 			if (
@@ -842,6 +897,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "import-receipts";
 			const currentTime = new Date();
 			const downloadKey = queueDownloadKey(current);
 			const receipts = await app.prisma.queueCleanerImportReceipt.findMany({
@@ -859,6 +915,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			stage = "file-policy";
 			if (!isEligibleForFilePolicy(current, config, currentTime, isSonarr, whitelistPatterns)) {
 				skipped.push({
 					...candidate,
@@ -874,8 +931,11 @@ async function executeQueueCleanerWithGuard(
 				currentTime,
 				whitelistPatterns,
 				allowedFileExtensions,
+				false,
 			);
 			const policy = policies.get(current);
+			if (policy?.status === "deferred") reportRevalidationFailure("file-policy");
+			stage = "rule-and-safety";
 			const currentRule =
 				policy?.status === "violation"
 					? "disallowed_file_extension"
@@ -888,6 +948,7 @@ async function executeQueueCleanerWithGuard(
 				currentTime,
 				whitelistPatterns,
 				preparedOperationId,
+				(error) => reportRevalidationFailure("rule-and-safety", error),
 			);
 			const reason = reasons.get(String(candidate.id));
 			if (policy?.status === "deferred" || currentRule !== candidate.rule || reason) {
@@ -898,7 +959,8 @@ async function executeQueueCleanerWithGuard(
 				return defer();
 			}
 			return current;
-		} catch {
+		} catch (error) {
+			reportRevalidationFailure(stage, error);
 			skipped.push({
 				...candidate,
 				reason: "Queue target identity or safety evidence is unavailable; action deferred.",

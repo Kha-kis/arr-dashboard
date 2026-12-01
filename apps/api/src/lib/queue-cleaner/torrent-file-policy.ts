@@ -170,7 +170,10 @@ export function createTorrentFilePolicyEvaluator(
 	app: FastifyInstance,
 	userId: string,
 	allowedExtensions: readonly string[],
+	options: { logDependencyFailures?: boolean } = {},
 ): TorrentFilePolicyEvaluator {
+	const warn: typeof app.log.warn =
+		options.logDependencyFailures === false ? () => undefined : app.log.warn.bind(app.log);
 	const allowed = new Set(allowedExtensions);
 	type ClientEntry = {
 		instanceId: string;
@@ -193,7 +196,7 @@ export function createTorrentFilePolicyEvaluator(
 							searchUnavailable: false,
 						});
 					} catch (error) {
-						app.log.warn(
+						warn(
 							{ err: error, quiInstanceId: instance.id },
 							"Queue cleaner could not initialize qui for file policy",
 						);
@@ -210,7 +213,7 @@ export function createTorrentFilePolicyEvaluator(
 		try {
 			clients = await getClients();
 		} catch (error) {
-			app.log.warn({ err: error }, "Queue cleaner could not list qui instances for file policy");
+			warn({ err: error }, "Queue cleaner could not list qui instances for file policy");
 			return {
 				status: "deferred",
 				reason: "File allowlist check deferred because configured qui instances are unavailable",
@@ -237,7 +240,7 @@ export function createTorrentFilePolicyEvaluator(
 				const shouldLog = !entry.searchUnavailable;
 				entry.searchUnavailable = true;
 				if (shouldLog) {
-					app.log.warn(
+					warn(
 						{ err: error, quiInstanceId: entry.instanceId },
 						"Queue cleaner disabled an unavailable qui search for the remainder of this run",
 					);
@@ -248,7 +251,7 @@ export function createTorrentFilePolicyEvaluator(
 			if (!torrent) continue;
 			foundTorrent = true;
 			if (torrent.instanceId == null) {
-				app.log.warn(
+				warn(
 					{ quiInstanceId: entry.instanceId },
 					"Queue cleaner file policy received a torrent without a qBittorrent instance id",
 				);
@@ -266,12 +269,12 @@ export function createTorrentFilePolicyEvaluator(
 				);
 			} catch (error) {
 				if (manifestErrorLogCount < 10) {
-					app.log.warn(
+					warn(
 						{ err: error, quiInstanceId: entry.instanceId },
 						"Queue cleaner could not inspect a torrent manifest for file policy",
 					);
 				} else if (manifestErrorLogCount === 10) {
-					app.log.warn("Queue cleaner suppressed additional torrent manifest errors for this run");
+					warn("Queue cleaner suppressed additional torrent manifest errors for this run");
 				}
 				manifestErrorLogCount++;
 			}
