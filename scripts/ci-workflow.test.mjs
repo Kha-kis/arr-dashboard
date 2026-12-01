@@ -37,6 +37,13 @@ const expectedActions = new Set([
 	"docker/build-push-action",
 ]);
 
+test("Turbo cache steps target the default local cache directory", () => {
+	for (const job of ["quality", "e2e"]) {
+		const archive = step(job, "Cache Turbo build");
+		assert.equal(archive.with.path, ".turbo/cache", job);
+	}
+});
+
 test("only main pushes and existing eligible PR bases select qualification", () => {
 	assert.deepEqual(workflow.on.push.branches, ["main"]);
 	assert.deepEqual(workflow.on.pull_request, { branches: ["main", "release/**", "fix/**"] });
