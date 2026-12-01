@@ -39,13 +39,22 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
 
+      - name: Identify Turbo cache inputs
+        id: turbo_cache_identity
+        shell: bash
+        run: |
+          source_tree=$(git rev-parse --verify HEAD^{tree})
+          node_version=$(node --version)
+          pnpm_version=$(pnpm --version)
+          printf 'source=%s\nnode=%s\npnpm=%s\n' "$source_tree" "$node_version" "$pnpm_version" >> "$GITHUB_OUTPUT"
+
       - name: Cache Turbo build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .turbo/cache
-          key: turbo-lint-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: turbo-lint-v2-${{ github.event_name == 'push' && 'trusted' || 'pull-request' }}-${{ runner.os }}-${{ runner.arch }}-node${{ steps.turbo_cache_identity.outputs.node }}-pnpm${{ steps.turbo_cache_identity.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ steps.turbo_cache_identity.outputs.source }}
           restore-keys: |
-            turbo-lint-${{ runner.os }}-
+            turbo-lint-v2-${{ github.event_name == 'push' && 'trusted' || 'pull-request' }}-${{ runner.os }}-${{ runner.arch }}-node${{ steps.turbo_cache_identity.outputs.node }}-pnpm${{ steps.turbo_cache_identity.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -405,13 +414,22 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
 
+      - name: Identify Turbo cache inputs
+        id: turbo_cache_identity
+        shell: bash
+        run: |
+          source_tree=$(git rev-parse --verify HEAD^{tree})
+          node_version=$(node --version)
+          pnpm_version=$(pnpm --version)
+          printf 'source=%s\nnode=%s\npnpm=%s\n' "$source_tree" "$node_version" "$pnpm_version" >> "$GITHUB_OUTPUT"
+
       - name: Cache Turbo build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .turbo/cache
-          key: turbo-e2e-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: turbo-e2e-v2-${{ github.event_name == 'push' && 'trusted' || 'pull-request' }}-${{ runner.os }}-${{ runner.arch }}-node${{ steps.turbo_cache_identity.outputs.node }}-pnpm${{ steps.turbo_cache_identity.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ steps.turbo_cache_identity.outputs.source }}
           restore-keys: |
-            turbo-e2e-${{ runner.os }}-
+            turbo-e2e-v2-${{ github.event_name == 'push' && 'trusted' || 'pull-request' }}-${{ runner.os }}-${{ runner.arch }}-node${{ steps.turbo_cache_identity.outputs.node }}-pnpm${{ steps.turbo_cache_identity.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

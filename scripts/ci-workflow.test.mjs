@@ -37,10 +37,26 @@ const expectedActions = new Set([
 	"docker/build-push-action",
 ]);
 
-test("Turbo cache steps target the default local cache directory", () => {
-	for (const job of ["quality", "e2e"]) {
+test("Turbo caches are source keyed and isolated by trust and runtime", () => {
+	const trust = "${{ github.event_name == 'push' && 'trusted' || 'pull-request' }}";
+	const runtime = "${{ runner.os }}-${{ runner.arch }}-node${{ steps.turbo_cache_identity.outputs.node }}-pnpm${{ steps.turbo_cache_identity.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}";
+	const source = "${{ steps.turbo_cache_identity.outputs.source }}";
+
+	for (const [job, prefix] of [["quality", "turbo-lint-v2"], ["e2e", "turbo-e2e-v2"]]) {
+		const identity = step(job, "Identify Turbo cache inputs");
+		assert.equal(identity.id, "turbo_cache_identity", job);
+		assert.equal(identity.shell, "bash", job);
+		assert.match(identity.run, /git rev-parse --verify HEAD\^\{tree\}/, job);
+		assert.match(identity.run, /node --version/, job);
+		assert.match(identity.run, /pnpm --version/, job);
 		const archive = step(job, "Cache Turbo build");
 		assert.equal(archive.with.path, ".turbo/cache", job);
+		assert.equal(archive.with.key, `${prefix}-${trust}-${runtime}-${source}`, job);
+		assert.equal(
+			archive.with["restore-keys"],
+			`${prefix}-${trust}-${runtime}-\n`,
+			job,
+		);
 	}
 });
 
