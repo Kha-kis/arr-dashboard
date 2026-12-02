@@ -1269,9 +1269,11 @@ async function executeQueueCleanerWithGuard(
 		}
 	}
 
-	const strikesForAutoImport = await app.prisma.queueCleanerStrike.findMany({
-		where: { instanceId: instance.id },
-	});
+	const strikesForAutoImport = cappedToRemove.length
+		? await app.prisma.queueCleanerStrike.findMany({
+				where: { instanceId: instance.id },
+			})
+		: [];
 	const strikeMapForAutoImport = new Map(strikesForAutoImport.map((s) => [s.downloadId, s]));
 
 	let autoImportAttemptsThisRun = 0;
