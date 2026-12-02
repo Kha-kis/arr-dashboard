@@ -1089,9 +1089,13 @@ describe("fair owner-scoped History collector", () => {
 						connectionGeneration: 3,
 					},
 				});
+			const [fixtureTime] = await prisma.$queryRaw<Array<{ eventDate: string }>>`
+				SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour') AS eventDate
+			`;
+			if (!fixtureTime?.eventDate) throw new Error("database fixture timestamp unavailable");
 			const rows = Array.from({ length: 100 }, (_, index) => ({
 				id: index + 1,
-				date: "2026-09-03T17:34:56.000Z",
+				date: fixtureTime.eventDate,
 				eventType: "Downloaded",
 				title: `synthetic-${index + 1}`,
 			}));
