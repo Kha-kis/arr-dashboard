@@ -180,7 +180,7 @@ test("quality and partition jobs retain every baseline test family", () => {
 	}
 	assert.equal(
 		api.scripts["test:sqlite"],
-		"pnpm --filter @arr/shared build && node scripts/run-api-tests.mjs --phase=sqlite",
+		"pnpm --filter @arr/shared build && pnpm run build:sqlite-storage-witness && node scripts/run-api-tests.mjs --phase=sqlite",
 	);
 	assert.equal(
 		api.scripts["test:postgres"],

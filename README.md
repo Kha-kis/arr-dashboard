@@ -336,7 +336,7 @@ The `/config` volume contains critical data that must be preserved:
 >
 > **PUID/PGID (default):** Set `PUID` and `PGID` to match the owner of your config directory. The container starts as root, sets up permissions, then drops privileges. This follows the [LinuxServer.io](https://docs.linuxserver.io/general/understanding-puid-and-pgid) convention.
 >
-> **Rootless (`--user`):** Run the container directly as a non-root user with `--user UID:GID` or `user: "UID:GID"` in Compose. No root required — ideal for Kubernetes and security-hardened deployments. Ensure `/config` is writable by the specified user. PUID/PGID env vars are ignored in this mode.
+> **Direct non-root process:** Run the container directly as a non-root user with `--user UID:GID` or `user: "UID:GID"` in Compose. This sets the application process identity. Docker daemon mode is configured separately. Ensure `/config` is writable by the specified user. PUID/PGID env vars are ignored in this mode.
 
 ### Passkeys on a public domain
 
@@ -481,7 +481,7 @@ docker run -d \
   khak1s/arr-dashboard:latest
 ```
 
-Using rootless mode (no root required):
+Running the application process directly as a non-root user:
 ```bash
 docker run -d \
   --name arr-dashboard \
@@ -491,7 +491,7 @@ docker run -d \
   -v /path/to/config:/config \
   khak1s/arr-dashboard:latest
 ```
-> Ensure `/path/to/config` is owned by UID:GID `1000:1000` when using rootless mode.
+> Ensure `/path/to/config` is writable by the effective identity of the process. See [SQLite storage qualification](docs/SQLITE-STORAGE.md#zfs-qualification).
 
 ### Reverse Proxy Example (nginx)
 

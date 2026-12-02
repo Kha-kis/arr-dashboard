@@ -88,6 +88,9 @@ type SafeFailure = Readonly<{
 				| "device-mismatch"
 				| "inode-mismatch"
 				| "device-and-inode-mismatch"
+				| "lineage-mismatch"
+				| "handle-mismatch"
+				| "lineage-and-handle-mismatch"
 				| "missing"
 				| "invalid"
 				| "unknown";
@@ -127,6 +130,9 @@ function safeStorageBinding(error: unknown): SafeFailure["storageBinding"] | und
 			"device-mismatch",
 			"inode-mismatch",
 			"device-and-inode-mismatch",
+			"lineage-mismatch",
+			"handle-mismatch",
+			"lineage-and-handle-mismatch",
 			"missing",
 			"invalid",
 			"unknown",

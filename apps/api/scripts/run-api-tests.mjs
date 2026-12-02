@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
-import { createRequire } from "node:module";
 import { writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { selectApiTestPhases } from "./api-test-phases.mjs";
-import { prepareNativeTestActors } from "./native-test-actors.mjs";
 import { prepareNativePostgresFixture } from "./native-postgres-test-fixture.mjs";
+import { prepareNativeTestActors } from "./native-test-actors.mjs";
 
 const apiRoot = fileURLToPath(new URL("..", import.meta.url));
 const require = createRequire(join(apiRoot, "package.json"));
@@ -61,6 +61,7 @@ const pgOnlySuites = [
 // These use node:test and already run in the API package's Node test phase.
 // Vitest must not import them again as application suites.
 const nodeOnlySuites = [
+	"scripts/sqlite-storage-witness.test.mjs",
 	"scripts/native-test-actors.test.mjs",
 	"scripts/native-postgres-test-fixture.test.mjs",
 	"scripts/api-test-phases.test.mjs",

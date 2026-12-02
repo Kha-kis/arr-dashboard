@@ -1,4 +1,12 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	openSync,
+	realpathSync,
+	statfsSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { SqliteDateCompatibilityError } from "../sqlite-datetime.js";
@@ -20,6 +28,10 @@ import {
 	type SqliteRestoreStorage,
 	sqliteOpenedDescriptors,
 } from "./restore-runtime-sqlite-storage.js";
+import {
+	inspectSqliteNativeWitness,
+	SqliteStorageWitnessUnavailableError,
+} from "./restore-runtime-sqlite-witness.js";
 import {
 	createInitialRestoreRuntimeRecord,
 	parseRestoreRuntimeRecord,
@@ -65,12 +77,34 @@ const COLUMNS = [
 	"operationsInode",
 ] as const;
 type Binding = Record<(typeof COLUMNS)[number], string | number>;
+type BindingVersion = 1 | 2;
+
+// Other qualified local filesystems keep their existing protocol. A protocol 2
+// row on any other filesystem is refused, regardless of its device or inode.
+const ZFS_MAGIC = 0x2fc12fc1n;
+
+function bindingVersionForEnrollment(storage: SqliteRestoreStorage): BindingVersion {
+	if (statfsSync(storage.directoryPath, { bigint: true }).type !== ZFS_MAGIC) return 1;
+	// Check the filesystem can supply native evidence before creating a cold
+	// enrollment intent. The full five-object proof is still required later.
+	const witness = inspectSqliteNativeWitness(storage.directoryPath);
+	if (
+		witness.filesystemType !== ZFS_MAGIC ||
+		!validLineage(witness.lineage) ||
+		!validHandle(witness.handle)
+	)
+		throw new SqliteRestoreRuntimeEnrollmentError();
+	return 2;
+}
 type SqliteStorageObject = "database" | "directory" | "coordination" | "owner" | "operations";
 type SqliteStorageClassification =
 	| "match"
 	| "device-mismatch"
 	| "inode-mismatch"
 	| "device-and-inode-mismatch"
+	| "lineage-mismatch"
+	| "handle-mismatch"
+	| "lineage-and-handle-mismatch"
 	| "missing"
 	| "invalid"
 	| "unknown";
@@ -177,7 +211,7 @@ export function parseSqliteRestoreRuntimeRecord(
 }
 
 function bindingHeaderIsValid(binding: Binding): boolean {
-	return binding.id === 1 && binding.protocolVersion === 1;
+	return binding.id === 1 && (binding.protocolVersion === 1 || binding.protocolVersion === 2);
 }
 
 export function classifySqliteBindingObject(
@@ -198,12 +232,35 @@ export function classifySqliteBindingObject(
 	return "match";
 }
 
+function validLineage(value: unknown): value is string {
+	return typeof value === "string" && /^[0-9a-f]{16}$/.test(value) && value !== "0000000000000000";
+}
+
+function validHandle(value: unknown): value is string {
+	return typeof value === "string" && /^[1-9][0-9]{0,9}:(?:[0-9a-f]{2}){1,128}$/.test(value);
+}
+
+function classifyNativeBinding(
+	storedLineage: unknown,
+	storedHandle: unknown,
+	currentLineage: unknown,
+	currentHandle: unknown,
+): SqliteStorageClassification {
+	if (!validLineage(storedLineage) || !validHandle(storedHandle)) return "invalid";
+	if (!validLineage(currentLineage) || !validHandle(currentHandle)) return "unknown";
+	if (storedLineage !== currentLineage)
+		return storedHandle === currentHandle ? "lineage-mismatch" : "lineage-and-handle-mismatch";
+	return storedHandle === currentHandle ? "match" : "handle-mismatch";
+}
+
 function compareBinding(binding: Binding, current: Binding): SqliteStorageBindingDiagnostic {
 	return {
 		header: bindingHeaderIsValid(binding) ? "valid" : "invalid",
 		objects: STORAGE_OBJECTS.map(({ object, device, inode }) => ({
 			object,
-			classification: classifySqliteBindingObject(
+			classification: (binding.protocolVersion === 2
+				? classifyNativeBinding
+				: classifySqliteBindingObject)(
 				binding[device],
 				binding[inode],
 				current[device],
@@ -222,9 +279,15 @@ export function classifySqliteUnavailableStorageObject(
 	return "unknown";
 }
 
-function captureBinding(storage: SqliteRestoreStorage, diagnosticBinding?: Binding): Binding {
+function captureBinding(
+	storage: SqliteRestoreStorage,
+	version: BindingVersion,
+	diagnosticBinding?: Binding,
+): Binding {
 	storage.assertUnchanged();
-	const result: Binding = { id: 1, protocolVersion: 1 } as Binding;
+	const result: Binding = { id: 1, protocolVersion: version } as Binding;
+	let filesystem: { lineage: string; mountId: number; device: bigint } | undefined;
+	const handles = new Set<string>();
 	const paths = [
 		["database", storage.databasePath],
 		["directory", storage.directoryPath],
@@ -235,8 +298,41 @@ function captureBinding(storage: SqliteRestoreStorage, diagnosticBinding?: Bindi
 	for (const [prefix, path] of paths) {
 		try {
 			const stat = lstatSync(path, { bigint: true });
-			result[`${prefix}Device`] = String(stat.dev);
-			result[`${prefix}Inode`] = String(stat.ino);
+			if (version === 1) {
+				result[`${prefix}Device`] = String(stat.dev);
+				result[`${prefix}Inode`] = String(stat.ino);
+				continue;
+			}
+			if (
+				prefix === "directory" || prefix === "coordination"
+					? !stat.isDirectory()
+					: !stat.isFile() || stat.nlink !== 1n
+			) {
+				throw new SqliteRestoreRuntimeEnrollmentError();
+			}
+			const native = inspectSqliteNativeWitness(path);
+			if (
+				native.filesystemType !== ZFS_MAGIC ||
+				stat.dev !== native.device ||
+				stat.ino !== native.inode ||
+				!validLineage(native.lineage) ||
+				!validHandle(native.handle) ||
+				!Number.isSafeInteger(native.mountId) ||
+				native.mountId <= 0 ||
+				handles.has(native.handle) ||
+				(filesystem &&
+					(filesystem.lineage !== native.lineage ||
+						filesystem.device !== native.device ||
+						filesystem.mountId !== native.mountId))
+			) {
+				throw new SqliteRestoreRuntimeEnrollmentError();
+			}
+			filesystem ??= native;
+			handles.add(native.handle);
+			// The legacy TEXT columns are fixed-width slots of the versioned
+			// record. V2 assigns each pair a lineage and opaque handle.
+			result[`${prefix}Device`] = native.lineage;
+			result[`${prefix}Inode`] = native.handle;
 		} catch (error) {
 			if (diagnosticBinding && typeof error === "object" && error !== null) {
 				const code = Object.getOwnPropertyDescriptor(error, "code");
@@ -268,8 +364,15 @@ function assertBinding(
 	binding: Binding,
 	includeDiagnostic = false,
 ): void {
-	const current = captureBinding(storage, includeDiagnostic ? binding : undefined);
-	if (COLUMNS.some((field) => binding[field] !== current[field])) {
+	const current = captureBinding(
+		storage,
+		binding.protocolVersion === 2 ? 2 : 1,
+		includeDiagnostic ? binding : undefined,
+	);
+	if (
+		!bindingHeaderIsValid(binding) ||
+		COLUMNS.some((field) => binding[field] !== current[field])
+	) {
 		throw new SqliteRestoreRuntimeEnrollmentError(
 			includeDiagnostic ? compareBinding(binding, current) : undefined,
 		);
@@ -281,13 +384,9 @@ export function assertSqliteRestoreRuntimeBindingRecord(
 	storage: SqliteRestoreStorage,
 	value: Record<string, unknown>,
 ): void {
-	const current = captureBinding(storage);
-	if (
-		Reflect.ownKeys(value).length !== COLUMNS.length ||
-		COLUMNS.some((field) => value[field] !== current[field])
-	) {
+	if (Reflect.ownKeys(value).length !== COLUMNS.length)
 		throw new SqliteRestoreRuntimeEnrollmentError();
-	}
+	assertBinding(storage, value as Binding);
 }
 
 /** The actual control connection must still hold native participation. */
@@ -351,10 +450,11 @@ export async function enrollSqliteRestoreRuntimeStorage(
 			// Only new durable enrollment can require one newly observed handle.
 			if (requireCompleted || descriptor === undefined)
 				throw new SqliteRestoreRuntimeEnrollmentError();
+			const version = bindingVersionForEnrollment(storage);
 			writer.exec("ROLLBACK");
 			writer.exec("BEGIN EXCLUSIVE");
 			enrollment = prepareSqliteEnrollment(writer, storage, fence, false);
-			binding = captureBinding(storage);
+			binding = captureBinding(storage, version);
 		} else {
 			if (rows.length !== 1) throw new SqliteRestoreRuntimeEnrollmentError();
 			binding = rows[0]!;
@@ -556,10 +656,11 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 		let binding: Binding;
 		let enrollment: ReturnType<typeof prepareSqliteEnrollment> | undefined;
 		if (cold) {
+			const version = bindingVersionForEnrollment(storage);
 			enrollment = timeSqliteStartupPhase("cold-enrollment-check", () =>
 				prepareSqliteEnrollment(writer, storage, fence, true),
 			);
-			binding = captureBinding(storage);
+			binding = captureBinding(storage, version);
 		} else {
 			if (hasSqliteEnrollmentIntent(writer)) throw new RuntimeSchemaStartupError();
 			binding = timeSqliteStartupPhase("storage-binding-validation", () => {
@@ -598,6 +699,10 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 			retireSqliteEnrollment(writer, enrollment);
 			plan = operation.preflight(writer);
 		}
+		const successor =
+			!cold && binding.protocolVersion === 1 && bindingVersionForEnrollment(storage) === 2
+				? captureBinding(storage, 2)
+				: undefined;
 		await operation.apply(writer, plan, assertOwned);
 		await assertOwned();
 		if (enrollment) {
@@ -608,6 +713,26 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 				.run(binding);
 		}
 		writeStartingJournal(writer, initial, cold);
+		if (successor) {
+			await assertOwned();
+			assertBinding(storage, successor);
+			// Both native locks and the exclusive main transaction remain
+			// held. Publish the row and startup journal in the same commit.
+			const prior = Object.fromEntries(
+				COLUMNS.map((column) => [`prior_${column}`, binding[column]]),
+			);
+			const updated = writer
+				.prepare(
+					`UPDATE SqliteRestoreStorageBinding
+					SET ${COLUMNS.slice(1)
+						.map((column) => `${column} = @${column}`)
+						.join(", ")}
+					WHERE ${COLUMNS.map((column) => `${column} IS @prior_${column}`).join(" AND ")}`,
+				)
+				.run({ ...successor, ...prior });
+			if (updated.changes !== 1) throw new SqliteRestoreRuntimeEnrollmentError();
+			binding = successor;
+		}
 		assertSqliteRestoreRuntimeStorageBinding(writer, storage);
 		const after = writer
 			.prepare(`SELECT ${RUNTIME_COLUMNS.join(", ")} FROM RestoreRuntimeControl LIMIT 2`)
@@ -643,6 +768,7 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 	} catch (error) {
 		failure =
 			error instanceof SqliteDockerMountRequiredError ||
+			error instanceof SqliteStorageWitnessUnavailableError ||
 			(error instanceof RuntimeSchemaStartupError && error.category === "commit-unknown")
 				? error
 				: new RuntimeSchemaStartupError(

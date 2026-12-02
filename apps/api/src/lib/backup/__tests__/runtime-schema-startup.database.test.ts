@@ -557,7 +557,7 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 			await synchronize();
 			database((db) =>
 				db.exec(
-					"UPDATE SqliteRestoreStorageBinding SET protocolVersion=2, databaseInode='private-binding-value'",
+					"UPDATE SqliteRestoreStorageBinding SET protocolVersion=3, databaseInode='private-binding-value'",
 				),
 			);
 			const before = readFileSync(path);
@@ -585,6 +585,36 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 					],
 				},
 			});
+			expect(readFileSync(path)).toEqual(before);
+		},
+		startupCliTestTimeoutMs,
+	);
+	it(
+		"refuses a ZFS binding on non-ZFS storage without enrolling or changing bytes",
+		async () => {
+			await synchronize();
+			database((db) =>
+				db.exec(
+					"UPDATE SqliteRestoreStorageBinding SET protocolVersion=2, databaseDevice='1234567890abcdef', databaseInode='1:0011aabb'",
+				),
+			);
+			const before = readFileSync(path);
+
+			const result = await runStartupCli(url);
+
+			expect(result).toMatchObject({ code: 1, signal: null, stdout: "" });
+			const logText = result.stderr.slice(0, -cliUnavailable.stderr.length);
+			expect(logText).not.toContain("1234567890abcdef");
+			expect(logText).not.toContain("1:0011aabb");
+			const events = logText
+				.trimEnd()
+				.split("\n")
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+			expect(events.at(-2)).toMatchObject({
+				phase: "storage-binding-validation",
+				outcome: "failed",
+			});
+			expect(events.some((event) => event.phase === "schema-apply")).toBe(false);
 			expect(readFileSync(path)).toEqual(before);
 		},
 		startupCliTestTimeoutMs,
