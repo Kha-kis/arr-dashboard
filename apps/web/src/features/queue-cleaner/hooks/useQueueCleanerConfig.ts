@@ -60,7 +60,33 @@ export function useUpdateQueueCleanerConfig() {
 	const updateMutation = useMutation({
 		mutationFn: ({ instanceId, data }: { instanceId: string; data: QueueCleanerConfigUpdate }) =>
 			updateConfig(instanceId, data),
-		onSuccess: () => {
+		onMutate: ({ instanceId }) =>
+			queryClient
+				.getQueryData<ConfigsResponse>(queueCleanerKeys.configs)
+				?.configs.find((config) => config?.instanceId === instanceId),
+		onSuccess: (saved, _variables, beforeSave) => {
+			// Reset reads these lists from the configs query while its refresh is pending.
+			queryClient.setQueryData<ConfigsResponse>(queueCleanerKeys.configs, (current) => {
+				if (!current) return current;
+				return {
+					...current,
+					configs: current.configs.map((config) => {
+						if (config?.instanceId !== saved.instanceId) return config;
+						const cachedTime = Date.parse(config.updatedAt);
+						const savedTime = Date.parse(saved.updatedAt);
+						if (cachedTime > savedTime) return config;
+
+						const next = { ...config };
+						for (const field of ["autoImportCustomPatterns", "autoImportNeverPatterns"] as const) {
+							// At equal timestamps keep each list changed by an intervening read.
+							if (cachedTime < savedTime || config[field] === beforeSave?.[field]) {
+								next[field] = saved[field];
+							}
+						}
+						return next;
+					}),
+				};
+			});
 			void queryClient.invalidateQueries({ queryKey: queueCleanerKeys.all });
 		},
 	});
