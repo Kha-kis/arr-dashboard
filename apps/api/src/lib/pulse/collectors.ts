@@ -40,6 +40,7 @@ import {
 	withIsolatedRuntimePrismaReadClient,
 } from "../backup/restore-runtime-client.js";
 import { QuiApiError, QuiInstanceUnreachableError } from "../errors.js";
+import { getHuntingSearchPauseReason } from "../hunting/command-pause.js";
 import type { JellyfinCacheHealthInstance } from "../jellyfin/jellyfin-cache-health.js";
 import {
 	DEFAULT_JELLYFIN_CACHE_HEALTH_MAX_AGE_MS,
@@ -1542,13 +1543,8 @@ const collectTrashSyncFailures: Collector = async (app, userId) => {
 // Surfaces background jobs that genuinely need operator attention.
 //
 // Two rules:
-//   - `disabled: true` with a non-empty `disabledReason` → warning. Today the
-//     registry only receives `markDisabled(...)` from real failure paths
-//     (`runSchedulerInit` prefix "Init failed: ..." or legacy plugin catches),
-//     so a disabled job is always an actionable problem. If future code ever
-//     introduces an intentional-opt-out `markDisabled`, this rule needs to
-//     learn to distinguish intent — today it cannot, and pretending otherwise
-//     would overclaim.
+//   - `disabled: true` with a non-empty `disabledReason` → warning for failures.
+//     An intentional Hunting pause is informational and has no Enable action.
 //   - `consecutiveFailures >= 2` → warning. A single failure may be a
 //     transient blip (network hiccup, momentary ARR restart); two in a row
 //     is a pattern worth surfacing.
@@ -1556,9 +1552,8 @@ const collectTrashSyncFailures: Collector = async (app, userId) => {
 // When a job is both disabled and failing, we emit only the disabled item —
 // it's the root cause; showing both would be duplicate noise.
 //
-// Healthy / idle jobs emit nothing. Severity stays at `warning`: the registry
-// does not track whether a job is operationally critical vs nice-to-have, so
-// escalating to `critical` would invent intent the data cannot support.
+// Healthy / idle jobs emit nothing. Failure severity stays at `warning`
+// because the registry does not track whether a job is operationally critical.
 
 const FAILING_THRESHOLD = 2;
 const DETAIL_MAX_LENGTH = 140;
@@ -1619,18 +1614,14 @@ const collectSchedulerHealth: Collector = async (app) => {
 		if (job.disabled) {
 			if (!job.disabledReason) continue; // Defensive: no reason → nothing actionable to say.
 			const id = `scheduler-disabled-${job.id}`;
-			// Inline re-enable action — only for schedulers the dispatcher
-			// supports. Today `markDisabled` is only called from init/failure
-			// paths (see comment above), so a disabled hunting/queue-cleaner
-			// job is always auto-suspended and safely re-enableable. Other
-			// job ids emit the warning without an action so we don't ship a
-			// button the backend can't fulfil.
-			const action = actionForDisabledScheduler(job.id);
+			const huntingPause = job.id === "hunting" ? getHuntingSearchPauseReason() : null;
+			const intentionallyPaused = job.disabledReason === huntingPause;
+			const action = huntingPause ? undefined : actionForDisabledScheduler(job.id);
 			items.push({
 				id,
-				severity: "warning",
+				severity: intentionallyPaused ? "info" : "warning",
 				category: "operations",
-				title: `${job.label} is disabled`,
+				title: intentionallyPaused ? "Hunting searches are paused" : `${job.label} is disabled`,
 				detail: truncate(job.disabledReason),
 				// /settings has no scheduler surface. Deep-link to /pulse with
 				// the item id as a hash so the operator lands directly on the

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { toServiceLabel } from "../lib/arr/client-helpers.js";
 import { requireEnabledInstance, requireInstance } from "../lib/arr/instance-helpers.js";
 import { createArrServiceFingerprint } from "../lib/arr/service-fingerprint.js";
+import { getHuntingSearchPauseReason } from "../lib/hunting/command-pause.js";
 import {
 	MAX_BATCH_SIZE,
 	MAX_HOURLY_API_CAP,
@@ -161,6 +162,7 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		return reply.send({
 			schedulerRunning: scheduler.isRunning(),
+			searchPauseReason: getHuntingSearchPauseReason() ?? undefined,
 			instances: instanceStatuses,
 			recentActivityCount,
 		});
@@ -345,6 +347,8 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 		// }
 
 		const scheduler = getHuntingScheduler();
+		const pauseReason = getHuntingSearchPauseReason();
+		if (pauseReason) return reply.status(503).send({ message: pauseReason, running: false });
 		const wasRunning = scheduler.isRunning();
 
 		if (wasRunning) {
@@ -368,6 +372,9 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 		if (!instance.huntConfig) {
 			return reply.status(404).send({ error: "Hunt config not found for this instance" });
 		}
+
+		const pauseReason = getHuntingSearchPauseReason();
+		if (pauseReason) return reply.status(503).send({ message: pauseReason, queued: false });
 
 		const body = (request.body || {}) as Record<string, unknown>;
 		const huntType = body.type === "upgrade" ? "upgrade" : "missing";

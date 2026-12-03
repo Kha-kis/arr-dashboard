@@ -307,3 +307,6 @@ describe("executeHuntWithSdk — queue threshold (issue #438)", () => {
 		expect(result.message).toMatch(/^Queue \(30\) exceeds threshold \(25\)$/);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

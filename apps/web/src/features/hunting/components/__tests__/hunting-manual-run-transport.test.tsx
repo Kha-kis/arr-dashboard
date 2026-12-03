@@ -167,9 +167,11 @@ const baseConfig: HuntConfigWithInstance = {
 
 let responseMode: "success" | "cooldown" | "refused";
 let gate: ReturnType<typeof hold> | null;
+let searchPauseReason: string | undefined;
 beforeEach(() => {
 	responseMode = "success";
 	gate = null;
+	searchPauseReason = undefined;
 	respond = async ({ url, method }) => {
 		if (method === "GET" && url === "/api/hunting/configs")
 			return json({
@@ -180,7 +182,12 @@ beforeEach(() => {
 				],
 			});
 		if (method === "GET" && url === "/api/hunting/status")
-			return json({ schedulerRunning: true, instances: [], recentActivityCount: 0 });
+			return json({
+				schedulerRunning: !searchPauseReason,
+				searchPauseReason,
+				instances: [],
+				recentActivityCount: 0,
+			});
 		if (method === "GET" && url === "/api/hunting/filter-options/source-b")
 			return json({ service: "radarr", tags: [], qualityProfiles: [], statuses: [] });
 		if (method === "POST" && url === "/api/hunting/trigger/source-b") {
@@ -193,6 +200,22 @@ beforeEach(() => {
 	};
 });
 describe("H2 maintained Hunting manual transport", () => {
+	it("explains the server pause and keeps the saved settings and controls in place", async () => {
+		searchPauseReason = "Hunting searches are paused in this release.";
+		show(<HuntingConfig />);
+		await screen.findByText(searchPauseReason);
+		const controls = [
+			screen.getByRole("button", { name: "Start Automation" }),
+			screen.getByRole("button", { name: "Run Missing Hunt" }),
+			screen.getByRole("button", { name: "Run Upgrade Hunt" }),
+		];
+		for (const control of controls) {
+			expect(control).toBeDisabled();
+			fireEvent.click(control);
+		}
+		expect(screen.getByText("Synthetic B")).toBeInTheDocument();
+		expect(writes()).toEqual([]);
+	});
 	it.each([
 		{ label: "Run Missing Hunt", type: "missing" },
 		{ label: "Run Upgrade Hunt", type: "upgrade" },

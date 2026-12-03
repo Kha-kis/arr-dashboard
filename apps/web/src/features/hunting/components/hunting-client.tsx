@@ -97,6 +97,11 @@ export const HuntingClient = () => {
 				}
 			/>
 
+			{status?.searchPauseReason && (
+				<Alert variant="warning" role="status">
+					<AlertDescription>{status.searchPauseReason}</AlertDescription>
+				</Alert>
+			)}
 			{/* Premium Tab Navigation */}
 			<div
 				className="animate-in fade-in slide-in-from-bottom-4 duration-500"

@@ -15,6 +15,7 @@
 
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getHuntingSearchPauseReason } from "../../lib/hunting/command-pause.js";
 import type { JobStatus } from "../../lib/scheduler-registry/scheduler-registry.js";
 
 // Swap the collectors module to expose ONLY the real collectSchedulerHealth
@@ -133,6 +134,7 @@ describe("GET /pulse — scheduler health signals", () => {
 		expect(item.category).toBe("operations");
 		expect(item.title).toBe("Hunting is disabled");
 		expect(item.detail).toContain("Init failed");
+		expect(item.action).toBeUndefined();
 		expect(item.source).toBe("system");
 		// Deep-link includes the item id as a hash so /pulse can scroll + highlight
 		// the matching row for operators arriving from the Needs Attention panel.
@@ -169,27 +171,30 @@ describe("GET /pulse — scheduler health signals", () => {
 		expect(body.summary.warning).toBeGreaterThanOrEqual(1);
 	});
 
-	it("emits a scheduler.enable action on a disabled hunting scheduler", async () => {
+	it("shows the intentional Hunting pause without offering an Enable action", async () => {
+		const pauseReason = getHuntingSearchPauseReason();
+		expect(pauseReason).toBeTruthy();
 		jobs = [
 			makeJob({
 				id: "hunting",
 				label: "Hunting",
 				state: "disabled",
 				disabled: true,
-				disabledReason: "Init failed: cannot reach hunting config table",
+				disabledReason: pauseReason,
 			}),
 		];
 
 		const res = await injectAuthenticated("GET", "/pulse");
+		expect(res.statusCode).toBe(200);
 		const body = JSON.parse(res.payload);
 		const item = body.items.find((i: { id: string }) => i.id === "scheduler-disabled-hunting");
 
-		expect(item.action).toEqual({
-			kind: "scheduler.enable",
-			target: { jobId: "hunting" },
-			label: "Enable",
-			destructive: false,
+		expect(item).toMatchObject({
+			severity: "info",
+			title: "Hunting searches are paused",
+			detail: pauseReason,
 		});
+		expect(item.action).toBeUndefined();
 	});
 
 	it("emits a scheduler.enable action on a disabled queue-cleaner scheduler", async () => {
@@ -209,8 +214,12 @@ describe("GET /pulse — scheduler health signals", () => {
 			(i: { id: string }) => i.id === "scheduler-disabled-queue-cleaner",
 		);
 
-		expect(item.action?.kind).toBe("scheduler.enable");
-		expect(item.action?.target.jobId).toBe("queue-cleaner");
+		expect(item.action).toEqual({
+			kind: "scheduler.enable",
+			target: { jobId: "queue-cleaner" },
+			label: "Enable",
+			destructive: false,
+		});
 	});
 
 	it("does NOT emit an action for a disabled scheduler the dispatcher cannot handle", async () => {

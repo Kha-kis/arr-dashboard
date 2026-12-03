@@ -5,8 +5,8 @@
  * "1m" } }`, which @fastify/rate-limit applies as a per-route override
  * on top of whatever global limit is registered. This test boots a
  * minimal Fastify app with the plugin registered (matching the
- * production topology), sends 11 successful requests against the route,
- * and asserts the 11th is rejected with 429.
+ * production topology), checks ten successful requests against the route,
+ * and asserts the 11th is rejected with 429 before dispatch.
  *
  * Why this matters: without this guard, a runaway script (or an
  * overeager operator mashing "Refresh now") can hammer upstream
@@ -19,23 +19,13 @@ import fastifyRateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Scheduler getters + refreshers — stubbed so the dispatcher short-circuits
-// to scheduler.start (always ok) without touching anything real. We're
-// testing the route's rate limiter, not any of the dispatch branches.
-const huntingScheduler = {
-	isRunning: vi.fn<() => boolean>().mockReturnValue(false),
+// Keep Queue Cleaner stopped so each admitted request can independently start it.
+const queueCleanerScheduler = {
+	isRunning: () => false,
 	start: vi.fn(),
-	stop: vi.fn(),
 };
-vi.mock("../../lib/hunting/scheduler.js", () => ({
-	getHuntingScheduler: () => huntingScheduler,
-}));
 vi.mock("../../lib/queue-cleaner/scheduler.js", () => ({
-	getQueueCleanerScheduler: () => ({
-		isRunning: () => false,
-		start: vi.fn(),
-		stop: vi.fn(),
-	}),
+	getQueueCleanerScheduler: () => queueCleanerScheduler,
 }));
 vi.mock("../../lib/plex/plex-cache-refresher.js", () => ({
 	createOwnedPlexPublicationSnapshot: (_encryptor: unknown, instance: unknown) => instance,
@@ -86,7 +76,7 @@ async function injectAction() {
 		},
 		payload: JSON.stringify({
 			kind: "scheduler.enable",
-			target: { jobId: "hunting" },
+			target: { jobId: "queue-cleaner" },
 			label: "Enable",
 			destructive: false,
 		}),
@@ -94,8 +84,7 @@ async function injectAction() {
 }
 
 beforeEach(async () => {
-	huntingScheduler.isRunning.mockReturnValue(false);
-	huntingScheduler.start.mockReset();
+	queueCleanerScheduler.start.mockReset();
 
 	app = Fastify({ logger: false, trustProxy: true });
 	setupAuthGate(app);
@@ -122,12 +111,7 @@ describe("POST /pulse/:id/action — rate limit", () => {
 			codes.push(res.statusCode);
 		}
 
-		// First 10 succeed (409 would also be acceptable if the scheduler
-		// had already been started, but we re-stub isRunning=false each
-		// call so every request reaches dispatch).
-		expect(codes.slice(0, 10).every((c) => c === 200)).toBe(true);
-
-		// 11th request tripped the per-route limit.
-		expect(codes[10]).toBe(429);
+		expect(codes).toEqual([...Array(10).fill(200), 429]);
+		expect(queueCleanerScheduler.start).toHaveBeenCalledTimes(10);
 	});
 });

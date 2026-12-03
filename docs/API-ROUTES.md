@@ -956,6 +956,11 @@ acknowledgement or positive rejection, a permitted connection deletion preserves
 recorded Grab outcome history. A concurrent connection conflict requires reviewing
 current state; it never authorizes an automatic provider retry.
 
+In releases with a Hunting search pause, `GET /api/hunting/status` supplies
+`searchPauseReason`. The manual trigger and scheduler toggle return HTTP 503.
+The pause covers scheduled and manual searches for every Hunting provider.
+Saved settings, search history and read-only Wanted coverage remain available.
+
 Hunting wanted reads require valid, stable provider totals on every page. A
 malformed response, inconsistent total, premature empty page, or exhausted
 20-page read budget produces an error before searches are submitted. A provider

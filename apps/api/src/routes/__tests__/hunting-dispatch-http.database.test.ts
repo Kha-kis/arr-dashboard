@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ArrClientFactory } from "../../lib/arr/client-factory.js";
 import { Encryptor } from "../../lib/auth/encryption.js";
 import { openRestoreRuntime } from "../../lib/backup/restore-runtime-admission.js";
@@ -437,3 +437,6 @@ describe("Hunting native installed-SDK dispatch", () => {
 		observations.push({ service: "RADARR", refused: true, wire });
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../../lib/hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

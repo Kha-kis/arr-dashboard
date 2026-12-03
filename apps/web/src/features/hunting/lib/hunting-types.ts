@@ -4,6 +4,7 @@
 
 export interface HuntingStatus {
 	schedulerRunning: boolean;
+	searchPauseReason?: string;
 	instances: InstanceHuntStatus[];
 	recentActivityCount: number;
 }
