@@ -296,6 +296,56 @@ describe("maintained Queue Cleaner configuration action recovery", () => {
 		expect(reloaded.never.getByText("newer blocked fixture")).toBeInTheDocument();
 	});
 
+	it.each([
+		{
+			section: /^Safe Patterns/,
+			edited: "autoImportCustomPatterns",
+			untouched: "autoImportNeverPatterns",
+			initial: "sample file",
+		},
+		{
+			section: /^Never Import/,
+			edited: "autoImportNeverPatterns",
+			untouched: "autoImportCustomPatterns",
+			initial: "blocked fixture",
+		},
+	] as const)(
+		"preserves a refetched $untouched when only $edited changes",
+		async ({ section, edited, untouched, initial }) => {
+			const original = {
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["sample file"]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			};
+			configs = [original];
+			await show();
+			await screen.findByRole("heading", { name: original.instanceName, level: 4 });
+
+			configs = [
+				{ ...original, instanceName: "Refetched fixture", [untouched]: '["newer fixture"]' },
+			];
+			fireEvent.click(screen.getByRole("button", { name: "Toggle" }));
+			await screen.findByRole("heading", { name: "Refetched fixture", level: 4 });
+
+			const button = screen.getByRole("button", { name: section });
+			fireEvent.click(button);
+			const input = within(button.parentElement!).getByRole("textbox");
+			fireEvent.change(input, { target: { value: "local addition" } });
+			fireEvent.keyDown(input, { key: "Enter" });
+			fireEvent.click(screen.getByRole("button", { name: "Save" }));
+			await screen.findByText(/Config updated for/);
+
+			const patches = writes().filter(({ method }) => method === "PATCH");
+			expect(patches).toHaveLength(1);
+			expect(patches[0]!.url).toBe("/api/queue-cleaner/configs/source-b");
+			expect(patches[0]!.body).toHaveProperty(edited, JSON.stringify([initial, "local addition"]));
+			expect(patches[0]!.body).not.toHaveProperty(untouched);
+			expect(configs[0]![untouched]).toBe('["newer fixture"]');
+		},
+	);
+
 	it("clears the last never-import entry without resubmitting a malformed saved safe list", async () => {
 		configs = [
 			{
