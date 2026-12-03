@@ -20,7 +20,6 @@ const SYNTHETIC_CREDENTIAL = "encrypted-looking-history-credential";
 const SYNTHETIC_URL = "http://history-five-provider.invalid";
 const PRIVATE_SENTINEL = "private-provider-error-sentinel";
 const PRIVATE_PAYLOAD = "raw-private-provider-payload-sentinel";
-const EVENT_DATE = "2026-09-03T12:34:56-05:00";
 const SONARR_ID = "history-five-sonarr";
 
 const SERVICES = [
@@ -33,10 +32,14 @@ const SERVICES = [
 
 type ServiceFixture = (typeof SERVICES)[number];
 
-function rawRecord(fixture: ServiceFixture, providerEventId: number): Record<string, unknown> {
+function rawRecord(
+	fixture: ServiceFixture,
+	providerEventId: number,
+	eventDate: string,
+): Record<string, unknown> {
 	const common = {
 		id: providerEventId,
-		date: EVENT_DATE,
+		date: eventDate,
 		eventType: "Downloaded",
 		title: `Synthetic ${fixture.service} observation`,
 		sourceTitle: `Synthetic ${fixture.service} source`,
@@ -163,6 +166,12 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 		const failedService = SERVICES[1]!;
 		try {
 			process.env.DATABASE_URL = `file:${join(directory, "history.db")}`;
+			// Keep the provider's explicit -05:00 offset for an event one hour before SQLite now.
+			const [fixtureTime] = await database.$queryRaw<Array<{ eventDate: string }>>`
+				SELECT strftime('%Y-%m-%dT%H:%M:%S-05:00', 'now', '-1 hour', '-5 hours') AS eventDate
+			`;
+			const eventDate = fixtureTime?.eventDate;
+			if (!eventDate) throw new Error("database fixture timestamp unavailable");
 			await database.user.create({
 				data: { id: OWNER_ID, username: OWNER_ID, hashedPassword: "synthetic-password" },
 			});
@@ -189,9 +198,9 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					get.mockRejectedValue(new Error(PRIVATE_SENTINEL));
 				} else if (fixture.id === SONARR_ID) {
 					const firstPage = Array.from({ length: 100 }, (_, offset) =>
-						rawRecord(fixture, 100 + offset),
+						rawRecord(fixture, 100 + offset, eventDate),
 					);
-					const secondPage = [firstPage[0]!, rawRecord(fixture, 200)];
+					const secondPage = [firstPage[0]!, rawRecord(fixture, 200, eventDate)];
 					get.mockImplementation(async (options?: { page?: number }) =>
 						options?.page === 1
 							? { records: firstPage, totalRecords: 102 }
@@ -199,7 +208,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					);
 				} else {
 					get.mockResolvedValue({
-						records: [rawRecord(fixture, index + 1)],
+						records: [rawRecord(fixture, index + 1, eventDate)],
 						totalRecords: 1,
 					} as never);
 				}
@@ -368,7 +377,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			});
 			expect(allPersistedRows).toHaveLength(104);
 
-			const lateRaw = rawRecord(SERVICES[4]!, 999);
+			const lateRaw = rawRecord(SERVICES[4]!, 999, eventDate);
 			const lateNormalized = normalizeHistoryObservation(lateRaw, "sonarr");
 			if (!lateNormalized.ok) throw new Error("late synthetic row did not normalize");
 			const nowRows = await database.$queryRawUnsafe<Array<{ now: string }>>(
@@ -384,7 +393,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					instanceId: SERVICES[4]!.id,
 					connectionGeneration: 1,
 					providerEventId: 999,
-					eventAt: new Date(EVENT_DATE),
+					eventAt: new Date(eventDate),
 					eventTypeKey: lateNormalized.observation.payload.eventType,
 					searchText: lateNormalized.observation.searchText,
 					normalizedPayload: lateNormalized.observation.normalizedPayload,
