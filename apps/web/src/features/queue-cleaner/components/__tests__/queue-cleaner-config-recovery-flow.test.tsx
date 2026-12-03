@@ -79,6 +79,8 @@ let configs: QueueCleanerConfigWithInstance[];
 let requests: Request[];
 let clients: QueryClient[];
 let gate: ReturnType<typeof deferred> | null;
+let configReadGate: ReturnType<typeof deferred> | null;
+let saveAckGate: ReturnType<typeof deferred> | null;
 let saveRefused: boolean;
 let schedulerRefused: boolean;
 let schedulerRunning: boolean;
@@ -99,6 +101,8 @@ beforeEach(() => {
 	clients = [];
 	active = new Set();
 	gate = null;
+	configReadGate = null;
+	saveAckGate = null;
 	saveRefused = false;
 	schedulerRefused = false;
 	schedulerRunning = true;
@@ -132,8 +136,10 @@ beforeEach(() => {
 							hasConfig: configs.some((config) => config.instanceId === instance.id),
 						})),
 					});
-				if (url === "/api/queue-cleaner/configs" && request.method === "GET")
+				if (url === "/api/queue-cleaner/configs" && request.method === "GET") {
+					if (configReadGate) await configReadGate.promise;
 					return json({ configs, instances });
+				}
 				if (url === "/api/queue-cleaner/configs" && request.method === "POST") {
 					const instanceId = (request.body as { instanceId: string }).instanceId;
 					const created = fixture(instanceId);
@@ -142,12 +148,15 @@ beforeEach(() => {
 				}
 				if (url === "/api/queue-cleaner/configs/source-b" && request.method === "PATCH") {
 					if (saveRefused) return json({ error: "Synthetic save refused" }, 503);
+					const current = configs.find((config) => config.instanceId === "source-b");
+					if (!current) return json({ error: "Unknown synthetic instance" }, 404);
 					const updated = {
-						...fixture("source-b"),
+						...current,
 						...(request.body as object),
 						updatedAt: "2026-10-25T12:01:00Z",
 					};
 					configs = configs.map((config) => (config.instanceId === "source-b" ? updated : config));
+					if (saveAckGate) await saveAckGate.promise;
 					return json(updated);
 				}
 				if (url === "/api/queue-cleaner/configs/source-b" && request.method === "DELETE") {
@@ -176,6 +185,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
 	gate?.release();
+	configReadGate?.release();
+	saveAckGate?.release();
 	await act(async () => {
 		await Promise.allSettled([...active]);
 	});
@@ -235,6 +246,259 @@ const limit = (card: HTMLElement) =>
 	card.querySelector('input[id="config-input-max-removals-per-run"]') as HTMLInputElement;
 
 describe("maintained Queue Cleaner configuration action recovery", () => {
+	it("loads separate auto-import lists from saved settings and preserves them through reset and save", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["sample file"]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			},
+		];
+		const view = await show();
+		async function openPatternLists() {
+			const safe = await screen.findByRole("button", { name: /^Safe Patterns/ });
+			const never = screen.getByRole("button", { name: /^Never Import/ });
+			fireEvent.click(safe);
+			fireEvent.click(never);
+			return { safe: within(safe.parentElement!), never: within(never.parentElement!) };
+		}
+
+		const lists = await openPatternLists();
+		expect.soft(lists.safe.queryByText("sample file")).toBeInTheDocument();
+		expect.soft(lists.never.queryByText("blocked fixture")).toBeInTheDocument();
+		const input = lists.safe.getByPlaceholderText("Add custom pattern...");
+		const addSafePattern = () => {
+			fireEvent.change(input, { target: { value: " extra fixture " } });
+			fireEvent.keyDown(input, { key: "Enter" });
+		};
+		addSafePattern();
+		expect(lists.safe.getByText("extra fixture")).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+		expect(lists.safe.queryByText("extra fixture")).not.toBeInTheDocument();
+		expect.soft(lists.safe.queryByText("sample file")).toBeInTheDocument();
+		expect.soft(lists.never.queryByText("blocked fixture")).toBeInTheDocument();
+		expect(writes()).toHaveLength(0);
+
+		// A second operator updates the untouched list after this form loaded.
+		configs[0]!.autoImportNeverPatterns = '["newer blocked fixture"]';
+		addSafePattern();
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()).toEqual([
+			{
+				method: "PATCH",
+				url: "/api/queue-cleaner/configs/source-b",
+				body: expect.objectContaining({
+					autoImportCustomPatterns: '["sample file","extra fixture"]',
+				}),
+			},
+		]);
+		expect(writes()[0]!.body).not.toHaveProperty("autoImportNeverPatterns");
+
+		view.unmount();
+		await show();
+		const reloaded = await openPatternLists();
+		expect(reloaded.safe.getByText("sample file")).toBeInTheDocument();
+		expect(reloaded.safe.getByText("extra fixture")).toBeInTheDocument();
+		expect(reloaded.never.getByText("newer blocked fixture")).toBeInTheDocument();
+	});
+
+	it.each([
+		{
+			section: /^Safe Patterns/,
+			edited: "autoImportCustomPatterns",
+			untouched: "autoImportNeverPatterns",
+			initial: "sample file",
+		},
+		{
+			section: /^Never Import/,
+			edited: "autoImportNeverPatterns",
+			untouched: "autoImportCustomPatterns",
+			initial: "blocked fixture",
+		},
+	] as const)(
+		"preserves a refetched $untouched when only $edited changes",
+		async ({ section, edited, untouched, initial }) => {
+			const original = {
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["sample file"]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			};
+			configs = [original];
+			await show();
+			await screen.findByRole("heading", { name: original.instanceName, level: 4 });
+
+			configs = [
+				{ ...original, instanceName: "Refetched fixture", [untouched]: '["newer fixture"]' },
+			];
+			fireEvent.click(screen.getByRole("button", { name: "Toggle" }));
+			await screen.findByRole("heading", { name: "Refetched fixture", level: 4 });
+
+			const button = screen.getByRole("button", { name: section });
+			fireEvent.click(button);
+			const input = within(button.parentElement!).getByRole("textbox");
+			fireEvent.change(input, { target: { value: "local addition" } });
+			fireEvent.keyDown(input, { key: "Enter" });
+			fireEvent.click(screen.getByRole("button", { name: "Save" }));
+			await screen.findByText(/Config updated for/);
+
+			const patches = writes().filter(({ method }) => method === "PATCH");
+			expect(patches).toHaveLength(1);
+			expect(patches[0]!.url).toBe("/api/queue-cleaner/configs/source-b");
+			expect(patches[0]!.body).toHaveProperty(edited, JSON.stringify([initial, "local addition"]));
+			expect(patches[0]!.body).not.toHaveProperty(untouched);
+			expect(configs[0]![untouched]).toBe('["newer fixture"]');
+		},
+	);
+
+	it("resets to the acknowledged save during its pending refresh and adopts later same-key data", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				// Match the PATCH fixture so the later GET updates the mounted card.
+				updatedAt: "2026-10-25T12:01:00Z",
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["original"]',
+				autoImportNeverPatterns: '["untouched"]',
+			},
+		];
+		await show();
+		const addSafe = async (value: string) => {
+			const toggle = await screen.findByRole("button", { name: /^Safe Patterns/ });
+			const list = within(toggle.parentElement!);
+			if (!list.queryByPlaceholderText("Add custom pattern...")) fireEvent.click(toggle);
+			const input = list.getByPlaceholderText("Add custom pattern...");
+			fireEvent.change(input, { target: { value } });
+			fireEvent.keyDown(input, { key: "Enter" });
+		};
+		const save = () => screen.getByRole("button", { name: "Save" });
+		const reset = () => screen.getByRole("button", { name: "Reset" });
+		await addSafe("first save");
+		configReadGate = deferred();
+		fireEvent.click(save());
+		await screen.findByText(/Config updated for/);
+		await waitFor(() =>
+			expect(
+				requests.filter((r) => r.url === "/api/queue-cleaner/configs" && r.method === "GET"),
+			).toHaveLength(2),
+		);
+		expect(reset()).toBeDisabled();
+		await addSafe("discard this");
+		fireEvent.click(reset());
+		expect.soft(screen.queryByText("first save")).toBeInTheDocument();
+		expect(screen.queryByText("discard this")).not.toBeInTheDocument();
+		await addSafe("second save");
+		fireEvent.click(save());
+		await waitFor(() => expect(writes()).toHaveLength(2));
+		expect(writes()[1]!.body).toHaveProperty(
+			"autoImportCustomPatterns",
+			'["original","first save","second save"]',
+		);
+		expect(writes()[1]!.body).not.toHaveProperty("autoImportNeverPatterns");
+		expect(configs[0]!.autoImportCustomPatterns).toBe('["original","first save","second save"]');
+
+		await waitFor(() => expect(save()).toBeDisabled());
+		await addSafe("discard again");
+		configs = [
+			{
+				...configs[0]!,
+				instanceName: "Latest response",
+				autoImportCustomPatterns: '["remote entry"]',
+			},
+		];
+		configReadGate.release();
+		await screen.findByRole("heading", { name: "Latest response", level: 4 });
+		expect(screen.getByText("discard again")).toBeInTheDocument();
+		fireEvent.click(reset());
+		expect(screen.getByText("remote entry")).toBeInTheDocument();
+		expect(screen.queryByText("discard again")).not.toBeInTheDocument();
+		expect(writes()).toHaveLength(2);
+	});
+
+	it.each(["2026-10-25T12:01:00Z", "2026-10-25T12:02:00Z"])(
+		"retains an intervening GET at %s when a save acknowledgment arrives late",
+		async (updatedAt) => {
+			configs = [
+				{
+					...fixture("source-b"),
+					importPendingEnabled: true,
+					autoImportEnabled: true,
+					autoImportCustomPatterns: '["original"]',
+					updatedAt: "2026-10-25T12:01:00Z",
+				},
+			];
+			await show();
+			await waitFor(() => expect(cards()).toHaveLength(1));
+			fireEvent.click(screen.getByRole("button", { name: /^Never Import/ }));
+			const neverInput = screen.getByPlaceholderText("Add pattern to block...");
+			fireEvent.change(neverInput, { target: { value: "saved block" } });
+			fireEvent.keyDown(neverInput, { key: "Enter" });
+			saveAckGate = deferred();
+			fireEvent.click(screen.getByRole("button", { name: "Save" }));
+			await waitFor(() => expect(configs[0]!.autoImportNeverPatterns).toBe('["saved block"]'));
+			const sameTimestamp = updatedAt === configs[0]!.updatedAt;
+			configs = [
+				{
+					...configs[0]!,
+					instanceName: "Newer revision",
+					updatedAt,
+					autoImportCustomPatterns: '["newer value"]',
+					autoImportNeverPatterns: sameTimestamp ? null : '["newer block"]',
+				},
+			];
+			fireEvent.click(screen.getByRole("button", { name: "Toggle" }));
+			const heading = await screen.findByRole("heading", { name: "Newer revision", level: 4 });
+			const card = heading.closest<HTMLElement>('[class~="group/config"]')!;
+			configReadGate = deferred();
+			saveAckGate.release();
+			await screen.findByText(/Config updated for/);
+			await waitFor(() =>
+				expect(
+					requests.filter((r) => r.url === "/api/queue-cleaner/configs" && r.method === "GET"),
+				).toHaveLength(3),
+			);
+			fireEvent.change(interval(card), { target: { value: "20" } });
+			fireEvent.click(within(card).getByRole("button", { name: "Reset" }));
+			fireEvent.click(within(card).getByRole("button", { name: /^Safe Patterns/ }));
+			expect(within(card).getByText("newer value")).toBeInTheDocument();
+			expect(within(card).queryByText("original")).not.toBeInTheDocument();
+			if (!within(card).queryByPlaceholderText("Add pattern to block...")) {
+				fireEvent.click(within(card).getByRole("button", { name: /^Never Import/ }));
+			}
+			expect(
+				within(card).getByText(sameTimestamp ? "saved block" : "newer block"),
+			).toBeInTheDocument();
+		},
+	);
+
+	it("clears the last never-import entry without resubmitting a malformed saved safe list", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '[{"pattern":"legacy object"}]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			},
+		];
+		await show();
+		fireEvent.click(await screen.findByRole("button", { name: /^Safe Patterns/ }));
+		expect(screen.getByText(/This saved list could not be read/)).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: /^Never Import/ }));
+		fireEvent.click(within(screen.getByText("blocked fixture")).getByRole("button"));
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]!.body).toHaveProperty("autoImportNeverPatterns", null);
+		expect(writes()[0]!.body).not.toHaveProperty("autoImportCustomPatterns");
+		expect(configs[0]!.autoImportCustomPatterns).toBe('[{"pattern":"legacy object"}]');
+	});
+
 	// Catches wrong same-named source creation and duplicate held create submissions.
 	it("M1 creates only the chosen unconfigured source and reads the returned config without a duplicate", async () => {
 		configs = [fixture("source-a")];

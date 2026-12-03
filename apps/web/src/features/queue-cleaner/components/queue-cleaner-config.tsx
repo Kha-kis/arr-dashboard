@@ -389,6 +389,8 @@ function configToFormData(config: QueueCleanerConfigWithInstance): QueueCleanerC
 		autoImportMaxAttempts: config.autoImportMaxAttempts,
 		autoImportCooldownMins: config.autoImportCooldownMins,
 		autoImportSafeOnly: config.autoImportSafeOnly,
+		autoImportCustomPatterns: config.autoImportCustomPatterns,
+		autoImportNeverPatterns: config.autoImportNeverPatterns,
 		skipFutureEpisodes: config.skipFutureEpisodes,
 		whitelistEnabled: config.whitelistEnabled,
 		whitelistPatterns: config.whitelistPatterns,
@@ -419,6 +421,7 @@ const InstanceConfigCard = ({
 	const [formData, setFormData] = useState<QueueCleanerConfigUpdate>(() =>
 		configToFormData(config),
 	);
+	const patternBaseline = useRef(config);
 	const [isDirty, setIsDirty] = useState(false);
 	const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -432,7 +435,16 @@ const InstanceConfigCard = ({
 
 	const handleSave = async () => {
 		try {
-			const updatedConfig = await updateConfig(config.instanceId, formData);
+			// A refetch can change config while the form still holds its original values.
+			const changes = { ...formData };
+			if (changes.autoImportCustomPatterns === patternBaseline.current.autoImportCustomPatterns) {
+				delete changes.autoImportCustomPatterns;
+			}
+			if (changes.autoImportNeverPatterns === patternBaseline.current.autoImportNeverPatterns) {
+				delete changes.autoImportNeverPatterns;
+			}
+			const updatedConfig = await updateConfig(config.instanceId, changes);
+			patternBaseline.current = updatedConfig;
 			setFormData(configToFormData(updatedConfig));
 			setIsDirty(false);
 			toast.success(
@@ -444,6 +456,7 @@ const InstanceConfigCard = ({
 	};
 
 	const handleReset = () => {
+		patternBaseline.current = config;
 		setFormData(configToFormData(config));
 		setIsDirty(false);
 	};
