@@ -63,13 +63,13 @@
 		"@typescript-eslint/eslint-plugin": "^8.64.0",
 		"@typescript-eslint/parser": "^8.64.0",
 		"@vitejs/plugin-react": "^5.2.0",
-		"eslint": "^10.7.0",
+		"eslint": "^10.15.0",
 		"eslint-plugin-react": "^7.37.5",
 		"eslint-plugin-react-hooks": "^7.1.1",
-		"globals": "^17.7.0",
+		"globals": "^17.14.0",
 		"jsdom": "^29.1.1",
-		"postcss": "^8.5.23",
-		"tailwindcss": "^4.3.3",
+		"postcss": "^8.5.33",
+		"tailwindcss": "^4.3.5",
 		"typescript": "^6.0.3",
 		"vitest": "4.1.11"
 	}
