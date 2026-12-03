@@ -1,0 +1,250 @@
+name: Chromium shard 1 browser process comparison
+
+on:
+  push:
+    branches: [diagnostic/playwright-browser-6a76faab-20261203]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI: "true"
+  PLAYWRIGHT_HTML_OPEN: never
+  BROWSER_IMAGE: mcr.microsoft.com/playwright@sha256:e12c0e7ccbb1ab2193f58fa419b5554ba6ea0ed32ca00ccec12fdd703ee6c8cc
+
+jobs:
+  ubuntu:
+    name: Ubuntu host
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: &comparison
+      - name: Check out product source
+        id: product
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6a76faab4ce6f784576d454386f13692b8e56189
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+        with:
+          cache: false
+
+      - name: Record build prerequisites and permissions
+        run: |
+          test "${{ steps.product.outputs.commit }}" = "6a76faab4ce6f784576d454386f13692b8e56189"
+          echo '{"status":"not-started","cases":[]}' > shard-cases.json
+          id
+          uname -m
+          echo "Hosted image: ${ImageOS:?} ${ImageVersion:?}"
+          cat /etc/os-release
+          node --version
+          pnpm --version
+          sha256sum pnpm-lock.yaml
+          command -v cc || echo "cc missing"
+          node - <<'NODE'
+          const { existsSync } = require('node:fs');
+          const { dirname, resolve } = require('node:path');
+          for (const dir of [process.env.NODE_INCLUDE_DIR, '/usr/include/node', '/usr/local/include/node', resolve(dirname(process.execPath), '../include/node')].filter(Boolean)) {
+            console.log(dir, 'node_api.h', existsSync(resolve(dir, 'node_api.h')));
+          }
+          NODE
+          for dir in "$GITHUB_WORKSPACE" "$HOME" "$RUNNER_TEMP"; do
+            if test -w "$dir"; then echo "writable: $dir"; else echo "read-only: $dir"; fi
+          done
+
+      - name: Frozen install into empty store
+        run: |
+          store="$RUNNER_TEMP/shard-pnpm-store"
+          test ! -e "$store"
+          test ! -e .turbo/cache
+          pnpm install --frozen-lockfile --store-dir "$store"
+
+      - name: Generate Prisma client
+        working-directory: apps/api
+        run: pnpm exec prisma generate
+
+      - name: Production build
+        run: pnpm run build
+
+      - name: Install Chromium and system libraries on host
+        if: github.job == 'ubuntu'
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/shard-browsers" >> "$GITHUB_ENV"
+          test ! -e "$RUNNER_TEMP/shard-browsers"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/shard-browsers" pnpm exec playwright install --with-deps chromium
+
+      - name: Pull official browser image
+        if: github.job == 'remote'
+        run: |
+          if docker image inspect "$BROWSER_IMAGE" >/dev/null 2>&1; then
+            echo "Expected a cold image pull"; exit 1
+          fi
+          docker pull --platform linux/amd64 "$BROWSER_IMAGE"
+          docker image inspect --format '{{.Os}}/{{.Architecture}} {{json .RepoDigests}}' "$BROWSER_IMAGE"
+
+      - name: Start isolated Playwright server
+        if: github.job == 'remote'
+        run: |
+          core=$(realpath node_modules/.pnpm/playwright-core@1.61.1/node_modules/playwright-core)
+          client=$(node -p "require('@playwright/test/package.json').version")
+          server=$(node -p 'require(process.argv[1]).version' "$core/package.json")
+          echo "Playwright client=$client server=$server"
+          test "$client" = 1.61.1
+          test "$server" = "$client"
+          test -z "$(ss -Hln 'sport = :41763')"
+          docker run -d --name arr-shard-browser --init --platform linux/amd64 \
+            --network host --user pwuser --cap-drop ALL --security-opt no-new-privileges \
+            --shm-size 1g --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
+            --env HOME=/tmp --mount "type=bind,src=$core,dst=/opt/pw-core,readonly" \
+            "$BROWSER_IMAGE" node /opt/pw-core/cli.js run-server --host 127.0.0.1 --port 41763
+          for i in {1..50}; do
+            listener=$(ss -Hltn 'sport = :41763' | awk '{print $4}')
+            [[ "$listener" == '127.0.0.1:41763' ]] && break
+            sleep 0.2
+          done
+          test "$listener" = '127.0.0.1:41763'
+          echo "Browser server listener: $listener"
+          docker inspect --format 'network={{.HostConfig.NetworkMode}} user={{.Config.User}} mounts={{range .Mounts}}{{.Destination}}:rw={{.RW}} {{end}}' arr-shard-browser
+          test ! -e "$RUNNER_TEMP/shard-no-local-browsers"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/shard-no-local-browsers" >> "$GITHUB_ENV"
+          echo 'PW_TEST_CONNECT_WS_ENDPOINT=ws://127.0.0.1:41763/' >> "$GITHUB_ENV"
+
+      - name: Set up SQLite
+        working-directory: apps/api
+        env:
+          DATABASE_URL: file:./test.db
+        run: pnpm exec prisma db push
+
+      - name: Start local production services and run shard
+        id: shard
+        env:
+          NODE_ENV: production
+        run: |
+          receipt="$GITHUB_WORKSPACE/shard-cases.json"
+          export SHARD_RECEIPT="$receipt"
+          export SHARD_PROGRESS="$RUNNER_TEMP/shard-progress.jsonl"
+          touch "$SHARD_PROGRESS"
+          tail -n +1 -f "$SHARD_PROGRESS" &
+          progress_pid=$!
+          cat > "$RUNNER_TEMP/shard-reporter.cjs" <<'REPORTER'
+          const fs = require('node:fs');
+          module.exports = class {
+            onBegin(config, suite) {
+              this.rows = suite.allTests().map(test => ({
+                project: test.parent.project().name, id: test.id,
+                authenticate: test.parent.project().name === 'setup' && test.title === 'authenticate',
+                expected: test.expectedStatus, attempts: [], outcome: 'unreported'
+              })).sort((a, b) => a.project.localeCompare(b.project) || a.id.localeCompare(b.id));
+              this.byId = new Map(this.rows.map(row => [row.id, row]));
+              this.save('running');
+            }
+            onTestEnd(test, result) {
+              const row = this.byId.get(test.id);
+              row.expected = test.expectedStatus;
+              row.attempts.push({retry: result.retry, status: result.status, ms: result.duration});
+              row.outcome = test.outcome();
+              fs.appendFileSync(process.env.SHARD_PROGRESS, JSON.stringify(row) + '\n');
+              this.save('running');
+            }
+            onEnd(result) { this.save(result.status); }
+            save(status) {
+              const path = process.env.SHARD_RECEIPT;
+              fs.writeFileSync(path + '.tmp', JSON.stringify({status, cases: this.rows}));
+              fs.renameSync(path + '.tmp', path);
+            }
+          };
+          REPORTER
+          (cd apps/api && DATABASE_URL=file:./test.db API_HOST=127.0.0.1 API_RATE_LIMIT_MAX=10000 LOG_LEVEL=warn exec setsid node dist/index.js) > "$RUNNER_TEMP/shard-api.log" 2>&1 &
+          api_pid=$!
+          (cd apps/web && exec setsid node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3000) > "$RUNNER_TEMP/shard-web.log" 2>&1 &
+          web_pid=$!
+          cleanup() {
+            kill -- "-$api_pid" "-$web_pid" 2>/dev/null || true
+            kill "$progress_pid" 2>/dev/null || true
+            if [[ -n "${observer_pid:-}" ]]; then kill "$observer_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          ready=false
+          for i in {1..30}; do
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3001/health || true)
+            web=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000 || true)
+            if [[ "$api" == 200 && "$web" =~ ^[23][0-9]{2}$ ]]; then ready=true; break; fi
+            sleep 1
+          done
+          echo "Readiness after $i probes: API=$api web=$web"
+          test "$ready" = true
+          if [[ -n "${PW_TEST_CONNECT_WS_ENDPOINT:-}" ]]; then
+            (
+              while true; do
+                sockets=$(ss -Htn state established 'sport = :41763')
+                processes=$(docker top arr-shard-browser -eo args)
+                if [[ -n "$sockets" && "$processes" =~ /ms-playwright/chromium[^[:space:]]+/(chrome|headless_shell) ]]; then
+                  echo "Observed a connected client and an image Chromium process during the shard"
+                  touch "$RUNNER_TEMP/shard-remote-observed"
+                  break
+                fi
+                sleep 1
+              done
+            ) &
+            observer_pid=$!
+          fi
+          started=$SECONDS
+          test_rc=0
+          pnpm exec playwright test --project=chromium --shard=1/3 --reporter="list,html,$RUNNER_TEMP/shard-reporter.cjs" > "$RUNNER_TEMP/shard-run.log" 2>&1 || test_rc=$?
+          echo "Shard client ran for $((SECONDS - started))s and exited $test_rc"
+          exit "$test_rc"
+
+      - name: Check browser routing and settle processes
+        if: always()
+        run: |
+          route_ok=true
+          if [[ "${{ github.job }}" == remote ]]; then
+            if [[ ! -f "$RUNNER_TEMP/shard-remote-observed" ]]; then route_ok=false; fi
+            if docker container inspect arr-shard-browser >/dev/null 2>&1; then
+              docker stop --time 4 arr-shard-browser >/dev/null
+              docker rm arr-shard-browser >/dev/null
+            fi
+              test -z "$(docker ps -aq --filter name=arr-shard-browser)"
+          fi
+          for i in {1..20}; do
+            listeners=$(ss -Hltn '( sport = :3000 or sport = :3001 or sport = :41763 )')
+            [[ -z "$listeners" ]] && break
+            sleep 0.25
+          done
+          test -z "$listeners"
+          echo "Settled: ARR and browser-control listeners closed"
+          test "$route_ok" = true
+
+      - name: Verify completed reporter receipt
+        if: always() && steps.shard.outcome == 'success'
+        run: |
+          node - <<'NODE'
+          const { status, cases } = require('./shard-cases.json');
+          if (status !== 'passed' || !cases.length || !cases.some(c => c.authenticate && c.attempts.some(a => a.status === 'passed'))) process.exit(1);
+          NODE
+
+      - name: Retain case outcomes
+        if: always() && hashFiles('shard-cases.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shard-cases-${{ github.job }}
+          path: shard-cases.json
+          if-no-files-found: error
+          retention-days: 7
+
+  remote:
+    name: Ubuntu with image Chromium
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: *comparison
