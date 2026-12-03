@@ -1,0 +1,169 @@
+name: Chromium shard 1 cold environment comparison
+
+on:
+  push:
+    branches: [diagnostic/playwright-shard1-6a76faab-20261203]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI: "true"
+  PLAYWRIGHT_HTML_OPEN: never
+
+jobs:
+  ubuntu:
+    name: Ubuntu host
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps: &comparison
+      - name: Check out product source
+        id: product
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6a76faab4ce6f784576d454386f13692b8e56189
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Set up pinned pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+        with:
+          cache: false
+
+      - name: Record build prerequisites and permissions
+        run: |
+          test "${{ steps.product.outputs.commit }}" = "6a76faab4ce6f784576d454386f13692b8e56189"
+          echo '{"status":"not-started","cases":[]}' > shard-cases.json
+          id
+          uname -m
+          cat /etc/os-release
+          node --version
+          pnpm --version
+          sha256sum pnpm-lock.yaml
+          command -v cc || echo "cc missing"
+          node - <<'NODE'
+          const { existsSync } = require('node:fs');
+          const { dirname, resolve } = require('node:path');
+          for (const dir of [process.env.NODE_INCLUDE_DIR, '/usr/include/node', '/usr/local/include/node', resolve(dirname(process.execPath), '../include/node')].filter(Boolean)) {
+            console.log(dir, 'node_api.h', existsSync(resolve(dir, 'node_api.h')));
+          }
+          NODE
+          for dir in "$GITHUB_WORKSPACE" "$HOME" "$RUNNER_TEMP"; do
+            if test -w "$dir"; then echo "writable: $dir"; else echo "read-only: $dir"; fi
+          done
+
+      - name: Frozen install into empty store
+        run: |
+          store="$RUNNER_TEMP/shard-pnpm-store"
+          test ! -e "$store"
+          test ! -e .turbo/cache
+          pnpm install --frozen-lockfile --store-dir "$store"
+
+      - name: Generate Prisma client
+        working-directory: apps/api
+        run: pnpm exec prisma generate
+
+      - name: Production build
+        run: pnpm run build
+
+      - name: Install Chromium and system libraries on host
+        if: github.job == 'ubuntu'
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/shard-browsers" >> "$GITHUB_ENV"
+          test ! -e "$RUNNER_TEMP/shard-browsers"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/shard-browsers" pnpm exec playwright install --with-deps chromium
+
+      - name: Set up SQLite
+        working-directory: apps/api
+        env:
+          DATABASE_URL: file:./test.db
+        run: pnpm exec prisma db push
+
+      - name: Start local production services and run shard
+        id: shard
+        env:
+          NODE_ENV: production
+        run: |
+          receipt="$GITHUB_WORKSPACE/shard-cases.json"
+          export SHARD_RECEIPT="$receipt"
+          export SHARD_PROGRESS="$RUNNER_TEMP/shard-progress.jsonl"
+          touch "$SHARD_PROGRESS"
+          tail -n +1 -f "$SHARD_PROGRESS" &
+          progress_pid=$!
+          cat > "$RUNNER_TEMP/shard-reporter.cjs" <<'REPORTER'
+          const fs = require('node:fs');
+          module.exports = class {
+            onBegin(config, suite) {
+              this.rows = suite.allTests().map(test => ({
+                project: test.parent.project().name, id: test.id,
+                authenticate: test.parent.project().name === 'setup' && test.title === 'authenticate',
+                expected: test.expectedStatus, attempts: [], outcome: 'unreported'
+              })).sort((a, b) => a.project.localeCompare(b.project) || a.id.localeCompare(b.id));
+              this.byId = new Map(this.rows.map(row => [row.id, row]));
+              this.save('running');
+            }
+            onTestEnd(test, result) {
+              const row = this.byId.get(test.id);
+              row.expected = test.expectedStatus;
+              row.attempts.push({retry: result.retry, status: result.status, ms: result.duration});
+              row.outcome = test.outcome();
+              fs.appendFileSync(process.env.SHARD_PROGRESS, JSON.stringify(row) + '\n');
+              this.save('running');
+            }
+            onEnd(result) { this.save(result.status); }
+            save(status) {
+              const path = process.env.SHARD_RECEIPT;
+              fs.writeFileSync(path + '.tmp', JSON.stringify({status, cases: this.rows}));
+              fs.renameSync(path + '.tmp', path);
+            }
+          };
+          REPORTER
+          (cd apps/api && DATABASE_URL=file:./test.db API_RATE_LIMIT_MAX=10000 LOG_LEVEL=warn exec node dist/index.js) > "$RUNNER_TEMP/shard-api.log" 2>&1 &
+          api_pid=$!
+          (cd apps/web && exec pnpm exec next start -p 3000) > "$RUNNER_TEMP/shard-web.log" 2>&1 &
+          web_pid=$!
+          trap 'kill "$api_pid" "$web_pid" "$progress_pid" 2>/dev/null || true' EXIT
+          ready=false
+          for i in {1..30}; do
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3001/health || true)
+            web=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000 || true)
+            if [[ "$api" == 200 && "$web" =~ ^[23][0-9]{2}$ ]]; then ready=true; break; fi
+            sleep 1
+          done
+          echo "Readiness after $i probes: API=$api web=$web"
+          test "$ready" = true
+          pnpm exec playwright test --project=chromium --shard=1/3 --reporter="list,html,$RUNNER_TEMP/shard-reporter.cjs" > "$RUNNER_TEMP/shard-run.log" 2>&1
+
+      - name: Verify completed reporter receipt
+        if: always() && steps.shard.outcome == 'success'
+        run: |
+          node - <<'NODE'
+          const { status, cases } = require('./shard-cases.json');
+          if (status !== 'passed' || !cases.length || !cases.some(c => c.authenticate && c.attempts.some(a => a.status === 'passed'))) process.exit(1);
+          NODE
+
+      - name: Retain case outcomes
+        if: always() && hashFiles('shard-cases.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: shard-cases-${{ github.job }}
+          path: shard-cases.json
+          if-no-files-found: error
+          retention-days: 7
+
+  resolute:
+    name: Playwright Resolute container
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: mcr.microsoft.com/playwright@sha256:e12c0e7ccbb1ab2193f58fa419b5554ba6ea0ed32ca00ccec12fdd703ee6c8cc
+    steps: *comparison
