@@ -389,6 +389,8 @@ function configToFormData(config: QueueCleanerConfigWithInstance): QueueCleanerC
 		autoImportMaxAttempts: config.autoImportMaxAttempts,
 		autoImportCooldownMins: config.autoImportCooldownMins,
 		autoImportSafeOnly: config.autoImportSafeOnly,
+		autoImportCustomPatterns: config.autoImportCustomPatterns,
+		autoImportNeverPatterns: config.autoImportNeverPatterns,
 		skipFutureEpisodes: config.skipFutureEpisodes,
 		whitelistEnabled: config.whitelistEnabled,
 		whitelistPatterns: config.whitelistPatterns,
@@ -432,7 +434,15 @@ const InstanceConfigCard = ({
 
 	const handleSave = async () => {
 		try {
-			const updatedConfig = await updateConfig(config.instanceId, formData);
+			// A stale form must not replace another operator's untouched pattern list.
+			const changes = { ...formData };
+			if (changes.autoImportCustomPatterns === config.autoImportCustomPatterns) {
+				delete changes.autoImportCustomPatterns;
+			}
+			if (changes.autoImportNeverPatterns === config.autoImportNeverPatterns) {
+				delete changes.autoImportNeverPatterns;
+			}
+			const updatedConfig = await updateConfig(config.instanceId, changes);
 			setFormData(configToFormData(updatedConfig));
 			setIsDirty(false);
 			toast.success(

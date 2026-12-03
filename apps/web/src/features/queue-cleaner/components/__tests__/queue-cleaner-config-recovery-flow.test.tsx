@@ -142,8 +142,10 @@ beforeEach(() => {
 				}
 				if (url === "/api/queue-cleaner/configs/source-b" && request.method === "PATCH") {
 					if (saveRefused) return json({ error: "Synthetic save refused" }, 503);
+					const current = configs.find((config) => config.instanceId === "source-b");
+					if (!current) return json({ error: "Unknown synthetic instance" }, 404);
 					const updated = {
-						...fixture("source-b"),
+						...current,
 						...(request.body as object),
 						updatedAt: "2026-10-25T12:01:00Z",
 					};
@@ -235,6 +237,88 @@ const limit = (card: HTMLElement) =>
 	card.querySelector('input[id="config-input-max-removals-per-run"]') as HTMLInputElement;
 
 describe("maintained Queue Cleaner configuration action recovery", () => {
+	it("loads separate auto-import lists from saved settings and preserves them through reset and save", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["sample file"]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			},
+		];
+		const view = await show();
+		async function openPatternLists() {
+			const safe = await screen.findByRole("button", { name: /^Safe Patterns/ });
+			const never = screen.getByRole("button", { name: /^Never Import/ });
+			fireEvent.click(safe);
+			fireEvent.click(never);
+			return { safe: within(safe.parentElement!), never: within(never.parentElement!) };
+		}
+
+		const lists = await openPatternLists();
+		expect.soft(lists.safe.queryByText("sample file")).toBeInTheDocument();
+		expect.soft(lists.never.queryByText("blocked fixture")).toBeInTheDocument();
+		const input = lists.safe.getByPlaceholderText("Add custom pattern...");
+		const addSafePattern = () => {
+			fireEvent.change(input, { target: { value: " extra fixture " } });
+			fireEvent.keyDown(input, { key: "Enter" });
+		};
+		addSafePattern();
+		expect(lists.safe.getByText("extra fixture")).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+		expect(lists.safe.queryByText("extra fixture")).not.toBeInTheDocument();
+		expect.soft(lists.safe.queryByText("sample file")).toBeInTheDocument();
+		expect.soft(lists.never.queryByText("blocked fixture")).toBeInTheDocument();
+		expect(writes()).toHaveLength(0);
+
+		// A second operator updates the untouched list after this form loaded.
+		configs[0]!.autoImportNeverPatterns = '["newer blocked fixture"]';
+		addSafePattern();
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()).toEqual([
+			{
+				method: "PATCH",
+				url: "/api/queue-cleaner/configs/source-b",
+				body: expect.objectContaining({
+					autoImportCustomPatterns: '["sample file","extra fixture"]',
+				}),
+			},
+		]);
+		expect(writes()[0]!.body).not.toHaveProperty("autoImportNeverPatterns");
+
+		view.unmount();
+		await show();
+		const reloaded = await openPatternLists();
+		expect(reloaded.safe.getByText("sample file")).toBeInTheDocument();
+		expect(reloaded.safe.getByText("extra fixture")).toBeInTheDocument();
+		expect(reloaded.never.getByText("newer blocked fixture")).toBeInTheDocument();
+	});
+
+	it("clears the last never-import entry without resubmitting a malformed saved safe list", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '[{"pattern":"legacy object"}]',
+				autoImportNeverPatterns: '["blocked fixture"]',
+			},
+		];
+		await show();
+		fireEvent.click(await screen.findByRole("button", { name: /^Safe Patterns/ }));
+		expect(screen.getByText(/This saved list could not be read/)).toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: /^Never Import/ }));
+		fireEvent.click(within(screen.getByText("blocked fixture")).getByRole("button"));
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]!.body).toHaveProperty("autoImportNeverPatterns", null);
+		expect(writes()[0]!.body).not.toHaveProperty("autoImportCustomPatterns");
+		expect(configs[0]!.autoImportCustomPatterns).toBe('[{"pattern":"legacy object"}]');
+	});
+
 	// Catches wrong same-named source creation and duplicate held create submissions.
 	it("M1 creates only the chosen unconfigured source and reads the returned config without a duplicate", async () => {
 		configs = [fixture("source-a")];

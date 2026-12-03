@@ -31,6 +31,18 @@ import {
 import type { QueueCleanerConfigUpdate } from "../lib/queue-cleaner-types";
 import { ConfigInput, ToggleRow } from "./queue-cleaner-config-ui";
 
+function readPatternList(json: string | null | undefined): string[] | null {
+	if (!json) return [];
+	try {
+		const entries: unknown = JSON.parse(json);
+		return Array.isArray(entries) && entries.every((entry) => typeof entry === "string")
+			? entries
+			: null;
+	} catch {
+		return null;
+	}
+}
+
 export const AutoImportSection = ({
 	formData,
 	updateField,
@@ -44,29 +56,10 @@ export const AutoImportSection = ({
 	const [showSafePatterns, setShowSafePatterns] = useState(false);
 	const [showNeverPatterns, setShowNeverPatterns] = useState(false);
 
-	// Parse custom safe patterns from JSON
-	const customSafePatterns: string[] = (() => {
-		const json = formData.autoImportCustomPatterns;
-		if (!json) return [];
-		try {
-			const parsed = JSON.parse(json);
-			return Array.isArray(parsed) ? parsed : [];
-		} catch {
-			return [];
-		}
-	})();
-
-	// Parse custom never patterns from JSON
-	const customNeverPatterns: string[] = (() => {
-		const json = formData.autoImportNeverPatterns;
-		if (!json) return [];
-		try {
-			const parsed = JSON.parse(json);
-			return Array.isArray(parsed) ? parsed : [];
-		} catch {
-			return [];
-		}
-	})();
+	const savedSafePatterns = readPatternList(formData.autoImportCustomPatterns);
+	const savedNeverPatterns = readPatternList(formData.autoImportNeverPatterns);
+	const customSafePatterns = savedSafePatterns ?? [];
+	const customNeverPatterns = savedNeverPatterns ?? [];
 
 	const updateCustomSafePatterns = (patterns: string[]) => {
 		updateField("autoImportCustomPatterns", patterns.length > 0 ? JSON.stringify(patterns) : null);
@@ -207,7 +200,9 @@ export const AutoImportSection = ({
 										</div>
 									) : (
 										<p className="text-[10px] text-muted-foreground/50 italic">
-											No custom patterns added
+											{savedSafePatterns === null
+												? "This saved list could not be read. Adding a pattern will replace it when you save."
+												: "No custom patterns added"}
 										</p>
 									)}
 
@@ -315,7 +310,9 @@ export const AutoImportSection = ({
 										</div>
 									) : (
 										<p className="text-[10px] text-muted-foreground/50 italic">
-											No custom patterns added
+											{savedNeverPatterns === null
+												? "This saved list could not be read. Adding a pattern will replace it when you save."
+												: "No custom patterns added"}
 										</p>
 									)}
 
