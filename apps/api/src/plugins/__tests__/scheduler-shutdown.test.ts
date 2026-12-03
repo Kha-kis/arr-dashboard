@@ -439,3 +439,6 @@ describe("queue cleaner read-only work at shutdown", () => {
 		},
 	);
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../../lib/hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

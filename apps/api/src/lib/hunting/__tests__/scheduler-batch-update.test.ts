@@ -6,8 +6,8 @@
  * long downtime gracefully.
  */
 
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getHuntingScheduler } from "../scheduler.js";
 
@@ -168,3 +168,6 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		expect(callOrder).toEqual(["findExpired", "findEnabled"]);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

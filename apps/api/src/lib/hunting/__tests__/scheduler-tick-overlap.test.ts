@@ -284,3 +284,6 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 		expect(scheduler.skippedTicksWhileBusy).toBe(0);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
+import { getHuntingSearchPauseReason } from "../lib/hunting/command-pause.js";
 import { getHuntingScheduler } from "../lib/hunting/scheduler.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { getErrorMessage } from "../lib/utils/error-message.js";
@@ -29,6 +30,14 @@ const huntingSchedulerPlugin = fastifyPlugin(
 				scheduler.setTrackTick((fn) => app.schedulerRegistry.track(JOB_ID.hunting, fn));
 				// Retain result handoff before the first lookup, for timer and manual entry points.
 				scheduler.setTrackHunt((fn) => app.notificationService.runProducer(fn));
+
+				const pauseReason = getHuntingSearchPauseReason();
+				if (pauseReason) {
+					app.schedulerRegistry.markDisabled(JOB_ID.hunting, pauseReason);
+					app.log.info({ reason: pauseReason }, "Hunting search commands paused");
+					app.huntingSchedulerEnabled = true;
+					return;
+				}
 
 				// Check if any instances have hunting enabled
 				const enabledCount = await app.prisma.huntConfig.count({

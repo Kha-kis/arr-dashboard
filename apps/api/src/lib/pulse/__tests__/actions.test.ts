@@ -741,3 +741,6 @@ describe("dispatchPulseAction — queue.retry", () => {
 		});
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../../hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

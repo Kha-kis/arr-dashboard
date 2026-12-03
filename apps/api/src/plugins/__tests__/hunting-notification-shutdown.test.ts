@@ -1267,3 +1267,6 @@ describe("Hunting accepted notification handoff", () => {
 		expect(f.state.afterTeardown).toBe(0);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../../lib/hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

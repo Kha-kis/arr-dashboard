@@ -100,6 +100,7 @@ export const HuntingConfig = () => {
 	};
 
 	const schedulerRunning = status?.schedulerRunning ?? false;
+	const searchesPaused = Boolean(status?.searchPauseReason);
 
 	// Loading state
 	if (isLoading) {
@@ -180,13 +181,14 @@ export const HuntingConfig = () => {
 								<div className="flex items-center gap-2">
 									<h3 className="font-semibold text-lg">Automation</h3>
 									<StatusBadge status={schedulerRunning ? "success" : "default"}>
-										{schedulerRunning ? "Running" : "Stopped"}
+										{searchesPaused ? "Paused" : schedulerRunning ? "Running" : "Stopped"}
 									</StatusBadge>
 								</div>
 								<p className="text-sm text-muted-foreground">
-									{schedulerRunning
-										? "Hunting runs automatically based on each instance's schedule"
-										: "Automatic hunting is paused - use 'Run Now' for manual hunts"}
+									{status?.searchPauseReason ??
+										(schedulerRunning
+											? "Hunting runs automatically based on each instance's schedule"
+											: "Automatic hunting is stopped. Use Run Now for manual hunts.")}
 								</p>
 							</div>
 						</div>
@@ -194,7 +196,7 @@ export const HuntingConfig = () => {
 						<Button
 							variant={schedulerRunning ? "danger" : "primary"}
 							onClick={() => void handleToggleScheduler()}
-							disabled={isToggling}
+							disabled={isToggling || searchesPaused}
 							className="gap-2"
 						>
 							{isToggling ? (
@@ -220,6 +222,7 @@ export const HuntingConfig = () => {
 									<InstanceConfigCard
 										key={config.instanceId}
 										config={config}
+										searchesPaused={searchesPaused}
 										onSaved={refetch}
 										animationDelay={150 + index * 50}
 									/>
@@ -233,7 +236,7 @@ export const HuntingConfig = () => {
 			{unconfiguredInstances.length > 0 && (
 				<PremiumSection
 					title="Available Instances"
-					description="Click to enable hunting on these instances"
+					description="Configure Hunting settings for these instances."
 					animationDelay={200}
 				>
 					<div className="grid gap-4 md:grid-cols-2">
@@ -277,11 +280,17 @@ export const HuntingConfig = () => {
 
 interface InstanceConfigCardProps {
 	config: HuntConfigWithInstance;
+	searchesPaused: boolean;
 	onSaved: () => void;
 	animationDelay?: number;
 }
 
-const InstanceConfigCard = ({ config, onSaved, animationDelay = 0 }: InstanceConfigCardProps) => {
+const InstanceConfigCard = ({
+	config,
+	searchesPaused,
+	onSaved,
+	animationDelay = 0,
+}: InstanceConfigCardProps) => {
 	const [incognitoMode] = useIncognitoMode();
 	const { gradient: themeGradient } = useThemeGradient();
 
@@ -580,7 +589,7 @@ const InstanceConfigCard = ({ config, onSaved, animationDelay = 0 }: InstanceCon
 								variant="secondary"
 								size="sm"
 								onClick={() => void handleRunNow("missing")}
-								disabled={isTriggering}
+								disabled={isTriggering || searchesPaused}
 								className="gap-2 border-border/50 bg-card/50"
 							>
 								{isTriggering ? (
@@ -596,7 +605,7 @@ const InstanceConfigCard = ({ config, onSaved, animationDelay = 0 }: InstanceCon
 								variant="secondary"
 								size="sm"
 								onClick={() => void handleRunNow("upgrade")}
-								disabled={isTriggering}
+								disabled={isTriggering || searchesPaused}
 								className="gap-2 border-border/50 bg-card/50"
 							>
 								{isTriggering ? (
@@ -777,7 +786,9 @@ const UnconfiguredInstanceCard = ({
 							</span>
 							<ServiceBadge service={service} />
 						</div>
-						<p className="text-[11px] text-muted-foreground/40 mt-0.5">Click to enable hunting</p>
+						<p className="text-[11px] text-muted-foreground/40 mt-0.5">
+							Click to configure Hunting
+						</p>
 					</div>
 				</div>
 				<Button

@@ -18,6 +18,7 @@ import type { ArrClientFactory, QueueCapableClient } from "../arr/client-factory
 import { streamLibraryItems } from "../arr/library-stream.js";
 import { delay } from "../utils/delay.js";
 import { getErrorMessage } from "../utils/error-message.js";
+import { getHuntingSearchPauseReason } from "./command-pause.js";
 import { SEARCH_DELAY_MS, SEASON_SEARCH_THRESHOLD } from "./constants.js";
 import {
 	detectGrabbedItemsFromHistoryWithSdk,
@@ -317,8 +318,13 @@ export function projectBook(raw: Record<string, unknown>): SlimBook | null {
 // SDK-based implementations (arr-sdk 0.3.0)
 // ============================================================================
 
+function requireHuntingSearchAvailable(): void {
+	const pauseReason = getHuntingSearchPauseReason();
+	if (pauseReason) throw new Error(pauseReason);
+}
+
 /**
- * Orchestrates a hunt run against a Sonarr or Radarr instance using the SDK.
+ * Orchestrates a hunt run against a supported instance using the SDK.
  */
 export async function executeHuntWithSdk(
 	app: FastifyInstance,
@@ -326,6 +332,18 @@ export async function executeHuntWithSdk(
 	config: HuntConfig,
 	type: "missing" | "upgrade",
 ): Promise<HuntResult> {
+	const pauseReason = getHuntingSearchPauseReason();
+	if (pauseReason) {
+		return {
+			itemsSearched: 0,
+			itemsGrabbed: 0,
+			searchedItems: [],
+			grabbedItems: [],
+			message: pauseReason,
+			status: "skipped",
+			apiCallsMade: 0,
+		};
+	}
 	const logger = app.log.child({
 		huntConfigId: config.id,
 		instanceId: instance.id,
@@ -878,6 +896,7 @@ async function executeSonarrHuntWithSdk(
 			}
 			commandIndex++;
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({
@@ -899,6 +918,7 @@ async function executeSonarrHuntWithSdk(
 			}
 			commandIndex++;
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({
@@ -924,6 +944,7 @@ async function executeSonarrHuntWithSdk(
 			}
 			commandIndex++;
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({
@@ -1157,6 +1178,7 @@ async function executeRadarrHuntWithSdk(
 				await delay(SEARCH_DELAY_MS);
 			}
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({
@@ -1408,6 +1430,7 @@ async function executeLidarrHuntWithSdk(
 				await delay(SEARCH_DELAY_MS);
 			}
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({
@@ -1654,6 +1677,7 @@ async function executeReadarrHuntWithSdk(
 				await delay(SEARCH_DELAY_MS);
 			}
 
+			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
 				await client.command.execute({

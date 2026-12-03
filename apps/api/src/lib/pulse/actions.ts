@@ -26,6 +26,7 @@ import {
 import { requireEnabledInstance } from "../arr/instance-helpers.js";
 import { parseQueueId } from "../dashboard/queue-utils.js";
 import { AppValidationError, ConflictError, InstanceNotFoundError } from "../errors.js";
+import { getHuntingSearchPauseReason } from "../hunting/command-pause.js";
 import { getHuntingScheduler } from "../hunting/scheduler.js";
 import { refreshOwnedJellyfinCacheWithAttempt } from "../jellyfin/jellyfin-cache-refresher.js";
 import { runJellyfinCacheRefreshSingleFlightWithAttempt } from "../jellyfin/jellyfin-cache-singleflight.js";
@@ -109,6 +110,9 @@ async function dispatchSchedulerEnable(
 	jobId: SchedulerJobId,
 	log: FastifyBaseLogger,
 ): Promise<PulseActionResult> {
+	const pauseReason = jobId === "hunting" ? getHuntingSearchPauseReason() : null;
+	if (pauseReason) throw new ConflictError(pauseReason);
+
 	const scheduler = jobId === "hunting" ? getHuntingScheduler() : getQueueCleanerScheduler();
 
 	if (scheduler.isRunning()) {

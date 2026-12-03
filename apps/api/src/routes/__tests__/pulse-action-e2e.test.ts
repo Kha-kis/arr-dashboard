@@ -224,3 +224,6 @@ describe("Pulse actionability — end-to-end (PR 1 + PR 2)", () => {
 		expect(huntingScheduler.start).toHaveBeenCalledTimes(1);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../../lib/hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

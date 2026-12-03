@@ -366,3 +366,6 @@ it("routes an unconfirmed usage warning only to the owner's SYSTEM_ERROR subscri
 		await native.close();
 	}
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

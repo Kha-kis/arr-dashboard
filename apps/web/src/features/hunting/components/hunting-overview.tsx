@@ -1,21 +1,20 @@
 "use client";
 
-import { useState } from "react";
 import {
-	Play,
-	Search,
-	ArrowUpCircle,
-	Clock,
-	CheckCircle2,
 	AlertCircle,
+	ArrowUpCircle,
+	CheckCircle2,
+	ChevronDown,
+	Clock,
+	Download,
 	Gauge,
 	Loader2,
-	ChevronDown,
+	Play,
+	Search,
 	Target,
-	Download,
 	Zap,
 } from "lucide-react";
-import { Button, toast } from "../../../components/ui";
+import { useState } from "react";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -23,19 +22,20 @@ import {
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
-	StatCard,
-	PremiumEmptyState,
-	PremiumSection,
 	InstanceCard,
-	StatusBadge,
+	PremiumEmptyState,
 	PremiumProgress,
+	PremiumSection,
+	StatCard,
+	StatusBadge,
 } from "../../../components/layout";
-import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { Button, toast } from "../../../components/ui";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
-import type { HuntingStatus, InstanceHuntStatus } from "../lib/hunting-types";
-import { API_USAGE_WARNING_THRESHOLD, API_USAGE_DANGER_THRESHOLD } from "../lib/constants";
-import { useManualHunt } from "../hooks/useManualHunt";
 import { getErrorMessage } from "../../../lib/error-utils";
+import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { useManualHunt } from "../hooks/useManualHunt";
+import { API_USAGE_DANGER_THRESHOLD, API_USAGE_WARNING_THRESHOLD } from "../lib/constants";
+import type { HuntingStatus, InstanceHuntStatus } from "../lib/hunting-types";
 
 interface HuntingOverviewProps {
 	status: HuntingStatus | null;
@@ -57,7 +57,7 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 			<PremiumEmptyState
 				icon={Search}
 				title="No instances configured for hunting"
-				description="Configure hunting for your Sonarr, Radarr, Lidarr, and Readarr instances to start finding missing and upgrade content."
+				description="Configure Hunting settings for your Sonarr, Radarr, Lidarr, and Readarr instances."
 				action={
 					onConfigure ? (
 						<Button
@@ -86,7 +86,7 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 				<StatCard
 					icon={Target}
 					value={activeInstances.length}
-					label="Active Instances"
+					label={status.searchPauseReason ? "Instances With Hunting Enabled" : "Active Instances"}
 					description={`of ${status.instances.length} configured`}
 					animationDelay={0}
 				/>
@@ -106,7 +106,9 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 				/>
 				<StatCard
 					icon={Zap}
-					value={status.schedulerRunning ? "Running" : "Stopped"}
+					value={
+						status.searchPauseReason ? "Paused" : status.schedulerRunning ? "Running" : "Stopped"
+					}
 					label="Scheduler Status"
 					description={status.schedulerRunning ? "Auto-hunting active" : "Hunting paused"}
 					gradient={status.schedulerRunning ? SEMANTIC_COLORS.success : undefined}
@@ -126,6 +128,7 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 						<InstanceStatusCard
 							key={instance.instanceId}
 							instance={instance}
+							searchesPaused={Boolean(status.searchPauseReason)}
 							onRefresh={onRefresh}
 							animationDelay={250 + index * 50}
 						/>
@@ -228,12 +231,14 @@ const HuntDropdown = ({ instance, isTriggering, onTrigger }: HuntDropdownProps) 
 
 interface InstanceStatusCardProps {
 	instance: InstanceHuntStatus;
+	searchesPaused: boolean;
 	onRefresh: () => void;
 	animationDelay?: number;
 }
 
 const InstanceStatusCard = ({
 	instance,
+	searchesPaused,
 	onRefresh,
 	animationDelay = 0,
 }: InstanceStatusCardProps) => {
@@ -267,7 +272,11 @@ const InstanceStatusCard = ({
 			animationDelay={animationDelay}
 			status={
 				<div className="flex items-center gap-2 text-sm">
-					{isActive ? (
+					{searchesPaused ? (
+						<StatusBadge status="default" icon={AlertCircle}>
+							Paused
+						</StatusBadge>
+					) : isActive ? (
 						<StatusBadge status="success" icon={CheckCircle2}>
 							Active
 						</StatusBadge>
@@ -279,7 +288,8 @@ const InstanceStatusCard = ({
 				</div>
 			}
 			actions={
-				isActive && (
+				isActive &&
+				!searchesPaused && (
 					<HuntDropdown
 						instance={instance}
 						isTriggering={isCurrentlyTriggering}

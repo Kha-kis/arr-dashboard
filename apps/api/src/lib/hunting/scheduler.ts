@@ -7,6 +7,7 @@ import {
 } from "../scheduler-registry/scheduler-registry.js";
 import { withTimeout } from "../utils/delay.js";
 import { getErrorMessage } from "../utils/error-message.js";
+import { getHuntingSearchPauseReason } from "./command-pause.js";
 import {
 	MAX_HUNT_DURATION_MS,
 	MIN_INSTANCE_COOLDOWN_MINS,
@@ -120,7 +121,7 @@ class HuntingScheduler {
 	 * Start the hunting scheduler (automatic/scheduled hunts)
 	 */
 	start(app: FastifyInstance): void {
-		if (this.running || this.shuttingDown) {
+		if (this.running || this.shuttingDown || getHuntingSearchPauseReason()) {
 			return;
 		}
 
@@ -239,6 +240,8 @@ class HuntingScheduler {
 		instanceId: string,
 		type: "missing" | "upgrade",
 	): { queued: boolean; message: string } {
+		const pauseReason = getHuntingSearchPauseReason();
+		if (pauseReason) return { queued: false, message: pauseReason };
 		if (this.shuttingDown) {
 			return { queued: false, message: "Hunting scheduler is shutting down" };
 		}
@@ -351,7 +354,7 @@ class HuntingScheduler {
 	 * Check and process scheduled hunts
 	 */
 	private async processScheduledHunts(): Promise<void> {
-		if (!this.app || this.shuttingDown) return;
+		if (!this.app || this.shuttingDown || getHuntingSearchPauseReason()) return;
 
 		const now = new Date();
 		const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -435,7 +438,7 @@ class HuntingScheduler {
 		type: "missing" | "upgrade",
 		isManual = false,
 	): Promise<void> {
-		if (this.shuttingDown) return Promise.resolve();
+		if (this.shuttingDown || getHuntingSearchPauseReason()) return Promise.resolve();
 		return this.trackWork(this.trackHunt(() => this.runHuntWork(instanceId, type, isManual)));
 	}
 

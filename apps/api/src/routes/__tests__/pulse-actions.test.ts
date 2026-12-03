@@ -28,6 +28,7 @@ const huntingScheduler = {
 	start: vi.fn(),
 	stop: vi.fn(),
 };
+const markSchedulerEnabled = vi.fn();
 const queueCleanerScheduler = {
 	isRunning: vi.fn<() => boolean>(),
 	start: vi.fn(),
@@ -154,6 +155,7 @@ beforeEach(async () => {
 	huntingScheduler.start.mockReset();
 	queueCleanerScheduler.isRunning.mockReset();
 	queueCleanerScheduler.start.mockReset();
+	markSchedulerEnabled.mockReset();
 	refreshOwnedPlexCache.mockReset();
 	refreshOwnedTautulliCache.mockReset();
 	refreshOwnedJellyfinCache.mockReset();
@@ -191,11 +193,10 @@ beforeEach(async () => {
 		logController: new LogController({ disableRequestLogging: true }),
 	});
 	setupAuthGate(app);
-	// Stubs for the write-through surfaces the dispatcher touches post-PR.
-	// Not the focus of this file (see pulse-action-e2e.test.ts for the
-	// behavioral assertions) — we only need them to exist so the dispatcher
-	// doesn't throw on .markEnabled / .cacheRefreshStatus.upsert.
-	app.decorate("schedulerRegistry", { list: () => [], markEnabled: () => {} } as unknown as never);
+	app.decorate("schedulerRegistry", {
+		list: () => [],
+		markEnabled: markSchedulerEnabled,
+	} as unknown as never);
 	app.decorate("prisma", {
 		serviceInstance: { findFirst: findPlexInstance },
 		cacheRefreshStatus: { upsert: cacheStatusUpsert },
@@ -246,29 +247,53 @@ describe("POST /pulse/:id/action — auth", () => {
 describe("POST /pulse/:id/action — scheduler.enable", () => {
 	const body = {
 		kind: "scheduler.enable",
-		target: { jobId: "hunting" },
+		target: { jobId: "queue-cleaner" },
 		label: "Enable scheduler",
 		destructive: false,
 	};
 
-	it("200 + starts the scheduler when it is not running", async () => {
-		huntingScheduler.isRunning.mockReturnValue(false);
+	it("200 + starts Queue Cleaner when it is not running", async () => {
+		queueCleanerScheduler.isRunning.mockReturnValue(false);
 
 		const res = await inject("POST", "/pulse/signal-1/action", { body });
 
 		expect(res.statusCode).toBe(200);
 		expect(JSON.parse(res.payload)).toEqual({ status: "ok" });
-		expect(huntingScheduler.start).toHaveBeenCalledTimes(1);
+		expect(queueCleanerScheduler.start).toHaveBeenCalledTimes(1);
+		expect(markSchedulerEnabled).toHaveBeenCalledExactlyOnceWith("queue-cleaner");
 	});
 
-	it("409 when the scheduler is already running", async () => {
-		huntingScheduler.isRunning.mockReturnValue(true);
+	it("409 when Queue Cleaner is already running", async () => {
+		queueCleanerScheduler.isRunning.mockReturnValue(true);
 
 		const res = await inject("POST", "/pulse/signal-1/action", { body });
 
 		expect(res.statusCode).toBe(409);
-		expect(JSON.parse(res.payload).error).toBe("ConflictError");
+		expect(JSON.parse(res.payload)).toMatchObject({
+			error: "ConflictError",
+			message: 'Scheduler "queue-cleaner" is already running',
+		});
+		expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
+		expect(markSchedulerEnabled).not.toHaveBeenCalled();
+	});
+
+	it("409 when a direct request tries to enable paused Hunting", async () => {
+		huntingScheduler.isRunning.mockReturnValue(false);
+
+		const res = await inject("POST", "/pulse/signal-1/action", {
+			body: { ...body, target: { jobId: "hunting" } },
+		});
+
+		expect(res.statusCode).toBe(409);
+		expect(JSON.parse(res.payload)).toMatchObject({
+			error: "ConflictError",
+			message:
+				"Hunting searches are paused in this release. Use your provider directly to start a search.",
+		});
+		expect(huntingScheduler.isRunning).not.toHaveBeenCalled();
 		expect(huntingScheduler.start).not.toHaveBeenCalled();
+		expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
+		expect(markSchedulerEnabled).not.toHaveBeenCalled();
 	});
 
 	it("400 when the payload fails Zod validation (unknown jobId)", async () => {
@@ -278,6 +303,8 @@ describe("POST /pulse/:id/action — scheduler.enable", () => {
 
 		expect(res.statusCode).toBe(400);
 		expect(huntingScheduler.start).not.toHaveBeenCalled();
+		expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
+		expect(markSchedulerEnabled).not.toHaveBeenCalled();
 	});
 });
 

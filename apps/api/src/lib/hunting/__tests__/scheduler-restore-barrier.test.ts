@@ -191,3 +191,6 @@ describe("hunting background restore barrier", () => {
 		).toBe(false);
 	});
 });
+
+// Exercise the existing execution behavior with the release pause lifted.
+vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));
