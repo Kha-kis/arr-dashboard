@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster, toast } from "../../../../components/ui/toast";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
+import { huntingKeys } from "../../../../lib/query-keys";
 import { ColorThemeProvider } from "../../../../providers/color-theme-provider";
 import type { HuntConfigWithInstance } from "../../lib/hunting-types";
 import { HuntingConfig } from "../hunting-config";
@@ -208,6 +209,144 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
+	it("disables Save when pristine or reverted and follows a fresh config while pristine", async () => {
+		configs = [structuredClone(baseConfig)];
+		const { client } = show(<HuntingConfig />);
+		const save = await screen.findByRole("button", { name: "Save Changes" });
+		const batch = screen.getAllByRole("spinbutton")[0]!;
+		expect(save).toBeDisabled();
+		fireEvent.click(save);
+		expect(writes()).toHaveLength(0);
+
+		fireEvent.change(batch, { target: { value: "7" } });
+		expect(save).toBeEnabled();
+		fireEvent.change(batch, { target: { value: "5" } });
+		expect(save).toBeDisabled();
+		expect(writes()).toHaveLength(0);
+
+		configs = [{ ...baseConfig, missingBatchSize: 6 }];
+		await act(async () => {
+			await client.refetchQueries({ queryKey: huntingKeys.configs });
+		});
+		await waitFor(() => expect(batch).toHaveValue(6));
+		expect(save).toBeDisabled();
+		expect(writes()).toHaveLength(0);
+	});
+	it("keeps a newer edit made while a save is pending", async () => {
+		configs = [structuredClone(baseConfig)];
+		show(<HuntingConfig />);
+		const save = await screen.findByRole("button", { name: "Save Changes" });
+		const batch = screen.getAllByRole("spinbutton")[0]!;
+		fireEvent.change(batch, { target: { value: "7" } });
+		gate = hold();
+		fireEvent.click(save);
+		await waitFor(() => expect(writes()).toHaveLength(1));
+		expect(save).toBeDisabled();
+		fireEvent.change(batch, { target: { value: "5" } });
+		await act(async () => {
+			gate!.release();
+		});
+		gate = null;
+		await screen.findByText("Settings saved");
+		await settled();
+
+		expect(configs[0]?.missingBatchSize).toBe(7);
+		expect(batch).toHaveValue(5);
+		expect(save).toBeEnabled();
+		expect(writes()).toHaveLength(1);
+	});
+	it("settles Save after the config refresh while an unrelated status read is still held", async () => {
+		configs = [structuredClone(baseConfig)];
+		const previous = respond;
+		const statusRead = hold();
+		let holdStatus = false;
+		let statusReadPending = false;
+		respond = async (request) => {
+			if (holdStatus && request.method === "GET" && request.url === "/api/hunting/status") {
+				statusReadPending = true;
+				await statusRead.promise;
+				statusReadPending = false;
+			}
+			const response = await previous(request);
+			if (request.method === "PATCH" && response.ok) holdStatus = true;
+			return response;
+		};
+
+		show(<HuntingConfig />);
+		fireEvent.change((await screen.findAllByRole("spinbutton"))[0]!, {
+			target: { value: "7" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+		await waitFor(() => expect(statusReadPending).toBe(true));
+		await screen.findByText("Settings saved");
+		expect(statusReadPending).toBe(true);
+		expect(screen.getByRole("button", { name: "Save Changes" })).toBeDisabled();
+		expect(writes()).toHaveLength(1);
+	});
+	it("keeps a confirmed save through a failed refresh without repeating the PATCH", async () => {
+		configs = [structuredClone(baseConfig)];
+		const previous = respond;
+		let refreshRefused = false;
+		respond = async (request) => {
+			if (refreshRefused && request.method === "GET" && request.url === "/api/hunting/configs") {
+				return json({ error: "Synthetic refresh refused" }, 503);
+			}
+			const response = await previous(request);
+			if (request.method === "PATCH" && response.ok) refreshRefused = true;
+			return response;
+		};
+
+		const { client } = show(<HuntingConfig />);
+		fireEvent.change((await screen.findAllByRole("spinbutton"))[0]!, {
+			target: { value: "7" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+		await screen.findByText("Failed to load configuration");
+		await screen.findByText("Settings saved");
+		expect(configs[0]?.missingBatchSize).toBe(7);
+		expect(writes()).toHaveLength(1);
+
+		refreshRefused = false;
+		await act(async () => {
+			await client.refetchQueries({ queryKey: huntingKeys.configs });
+		});
+		expect(await screen.findByRole("button", { name: "Save Changes" })).toBeDisabled();
+		expect(screen.getAllByRole("spinbutton")[0]).toHaveValue(7);
+		expect(writes()).toHaveLength(1);
+	});
+	it("explains the scoped history reset without lifting the search pause", async () => {
+		configs = [structuredClone(baseConfig)];
+		const previous = respond;
+		respond = (request) =>
+			request.method === "GET" && request.url === "/api/hunting/status"
+				? Promise.resolve(
+						json({
+							schedulerRunning: false,
+							searchPauseReason: "Hunting searches are paused",
+							instances: [],
+							recentActivityCount: 0,
+						}),
+					)
+				: previous(request);
+		show(<HuntingConfig />);
+		await screen.findByText("Hunting searches are paused");
+		const manual = screen.getByRole("button", { name: "Run Missing Hunt" });
+		expect(manual).toBeDisabled();
+
+		fireEvent.click(screen.getByRole("button", { name: "Reset History" }));
+		const dialog = screen.getByRole("dialog");
+		expect(within(dialog).getByText(/clears the search history for this instance/i)).toBeVisible();
+		expect(within(dialog).getByText(/Hunting searches will remain paused/i)).toBeVisible();
+		expect(within(dialog).queryByText(/page 1/i)).toBeNull();
+		fireEvent.click(within(dialog).getByRole("button", { name: "Reset History" }));
+
+		await screen.findByText("Removed 4 search history entries for this instance.");
+		expect(manual).toBeDisabled();
+		expect(writes()).toEqual([
+			{ url: "/api/hunting/history/source-b", method: "DELETE", body: null },
+		]);
+	});
+
 	it("enables only selected B, retains refused draft, explicitly saves complete settings and reads them back", async () => {
 		const view = show(<HuntingConfig />);
 		const configure = (await screen.findAllByRole("button", { name: "Configure" }))[1]!;
@@ -223,19 +362,28 @@ describe("H1 maintained Hunting config transport", () => {
 			gate!.release();
 		});
 		gate = null;
-		await screen.findByRole("button", { name: "Save Changes" });
+		const save = await screen.findByRole("button", { name: "Save Changes" });
 		const batch = screen.getAllByRole("spinbutton")[0]!;
+		expect(save).toBeDisabled();
 		fireEvent.change(batch, { target: { value: "7" } });
+		expect(save).toBeEnabled();
 		refused = true;
 		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 		await screen.findByText("Synthetic mutation refused");
 		await settled();
 		expect(batch).toHaveValue(7);
+		expect(save).toBeEnabled();
 		expect(writes()).toHaveLength(2);
+		await act(async () => {
+			await view.client.refetchQueries({ queryKey: huntingKeys.configs });
+		});
+		expect(batch).toHaveValue(7);
+		expect(save).toBeEnabled();
 		refused = false;
 		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 		await screen.findByText("Settings saved");
 		await settled();
+		await waitFor(() => expect(save).toBeDisabled());
 		expect(writes()[2]).toEqual({
 			url: "/api/hunting/configs/source-b",
 			method: "PATCH",
@@ -265,7 +413,7 @@ describe("H1 maintained Hunting config transport", () => {
 		});
 		view.unmount();
 		show(<HuntingConfig />);
-		await screen.findByRole("button", { name: "Save Changes" });
+		expect(await screen.findByRole("button", { name: "Save Changes" })).toBeDisabled();
 		expect(screen.getAllByRole("spinbutton")[0]).toHaveValue(7);
 		expect(
 			requests.filter((r) => r.method === "GET" && r.url === "/api/hunting/configs").length,

@@ -104,7 +104,12 @@ export function useUpdateHuntConfig() {
 		mutationFn: ({ instanceId, data }: { instanceId: string; data: HuntConfigUpdate }) =>
 			updateHuntConfig(instanceId, data),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: huntingKeys.all });
+			const configRefresh = queryClient.invalidateQueries({ queryKey: huntingKeys.configs });
+			void queryClient.invalidateQueries({
+				queryKey: huntingKeys.all,
+				predicate: ({ queryKey }) => queryKey[1] !== huntingKeys.configs[1],
+			});
+			return configRefresh;
 		},
 	});
 
@@ -151,7 +156,7 @@ export function useToggleScheduler() {
 }
 
 /**
- * Clear the search history for an instance to reset the pagination offset.
+ * Clear the stored search history for an instance.
  *
  * @param instanceId - The instance whose search history will be cleared
  * @param huntType - Optional filter to clear only "missing" or "upgrade" history
@@ -171,7 +176,7 @@ async function clearSearchHistory(
 /**
  * Provides a mutation hook to clear the search history for a hunting configuration.
  *
- * This resets the pagination offset so the next hunt starts from page 1 again.
+ * The saved records are used to decide which items may be searched again.
  *
  * @returns An object with:
  * - `clearHistory(instanceId, huntType?)` — clears search history for the instance

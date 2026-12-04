@@ -278,26 +278,10 @@ export const HuntingConfig = () => {
    Premium configuration card for each instance
    ============================================================================= */
 
-interface InstanceConfigCardProps {
-	config: HuntConfigWithInstance;
-	searchesPaused: boolean;
-	onSaved: () => void;
-	animationDelay?: number;
-}
+type HuntConfigFormState = Required<HuntConfigUpdate>;
 
-const InstanceConfigCard = ({
-	config,
-	searchesPaused,
-	onSaved,
-	animationDelay = 0,
-}: InstanceConfigCardProps) => {
-	const [incognitoMode] = useIncognitoMode();
-	const { gradient: themeGradient } = useThemeGradient();
-
-	// Confirmation dialog state
-	const [showResetConfirm, setShowResetConfirm] = useState(false);
-
-	const [formState, setFormState] = useState<HuntConfigUpdate>({
+function configToFormState(config: HuntConfigWithInstance): HuntConfigFormState {
+	return {
 		huntMissingEnabled: config.huntMissingEnabled,
 		huntUpgradesEnabled: config.huntUpgradesEnabled,
 		missingBatchSize: config.missingBatchSize,
@@ -319,17 +303,56 @@ const InstanceConfigCard = ({
 		ageThresholdDays: config.ageThresholdDays,
 		preferSeasonPacks: config.preferSeasonPacks,
 		upgradeSearchAll: config.upgradeSearchAll,
-	});
+	};
+}
+
+function hasSameSettings(left: HuntConfigFormState, right: HuntConfigFormState): boolean {
+	const fields = Object.keys(right) as (keyof HuntConfigFormState)[];
+	return fields.every((field) => left[field] === right[field]);
+}
+
+interface InstanceConfigCardProps {
+	config: HuntConfigWithInstance;
+	searchesPaused: boolean;
+	onSaved: () => void;
+	animationDelay?: number;
+}
+
+const InstanceConfigCard = ({
+	config,
+	searchesPaused,
+	onSaved,
+	animationDelay = 0,
+}: InstanceConfigCardProps) => {
+	const [incognitoMode] = useIncognitoMode();
+	const { gradient: themeGradient } = useThemeGradient();
+
+	// Confirmation dialog state
+	const [showResetConfirm, setShowResetConfirm] = useState(false);
+
+	const savedState = configToFormState(config);
+	const [draft, setDraft] = useState<HuntConfigFormState | null>(null);
+	const formState = draft ?? savedState;
+	const hasChanges = !hasSameSettings(formState, savedState);
 
 	const { updateConfig, isUpdating, error } = useUpdateHuntConfig();
 	const { triggerHunt, isTriggering, isCooldownError } = useManualHunt();
 	const { clearHistory, isClearing } = useClearSearchHistory();
 
+	const setFormState = (update: (previous: HuntConfigFormState) => HuntConfigFormState) => {
+		setDraft((current) => {
+			const next = update(current ?? savedState);
+			return !isUpdating && hasSameSettings(next, savedState) ? null : next;
+		});
+	};
+
 	const handleSave = async () => {
+		if (!hasChanges || isUpdating) return;
+
 		try {
 			await updateConfig(config.instanceId, formState);
+			setDraft((current) => (current === formState ? null : current));
 			toast.success("Settings saved");
-			onSaved();
 		} catch (err) {
 			const message = getErrorMessage(err, "An unexpected error occurred");
 			toast.error("Failed to save settings", { description: message });
@@ -357,7 +380,7 @@ const InstanceConfigCard = ({
 			const result = await clearHistory(config.instanceId);
 			setShowResetConfirm(false);
 			toast.success("Search history cleared", {
-				description: `${result.deleted} records removed. Next hunt will start from page 1.`,
+				description: `Removed ${result.deleted} search history ${result.deleted === 1 ? "entry" : "entries"} for this instance.`,
 			});
 			onSaved();
 		} catch (err) {
@@ -366,32 +389,6 @@ const InstanceConfigCard = ({
 			toast.error("Failed to clear search history", { description: message });
 		}
 	};
-
-	const hasChanges =
-		JSON.stringify(formState) !==
-		JSON.stringify({
-			huntMissingEnabled: config.huntMissingEnabled,
-			huntUpgradesEnabled: config.huntUpgradesEnabled,
-			missingBatchSize: config.missingBatchSize,
-			missingIntervalMins: config.missingIntervalMins,
-			upgradeBatchSize: config.upgradeBatchSize,
-			upgradeIntervalMins: config.upgradeIntervalMins,
-			hourlyApiCap: config.hourlyApiCap,
-			queueThreshold: config.queueThreshold,
-			filterLogic: config.filterLogic,
-			monitoredOnly: config.monitoredOnly,
-			includeTags: config.includeTags,
-			excludeTags: config.excludeTags,
-			includeQualityProfiles: config.includeQualityProfiles,
-			excludeQualityProfiles: config.excludeQualityProfiles,
-			includeStatuses: config.includeStatuses,
-			yearMin: config.yearMin,
-			yearMax: config.yearMax,
-			ageThresholdDays: config.ageThresholdDays,
-			preferSeasonPacks: config.preferSeasonPacks,
-			upgradeSearchAll: config.upgradeSearchAll,
-			researchAfterDays: config.researchAfterDays,
-		});
 
 	// Get service gradient
 	const serviceGradient = getServiceGradient(config.service);
@@ -625,7 +622,7 @@ const InstanceConfigCard = ({
 							onClick={() => setShowResetConfirm(true)}
 							disabled={isClearing}
 							className="gap-2 text-muted-foreground hover:text-foreground"
-							title="Clear all search history — items will be eligible for searching again"
+							title="Clear this instance's search history"
 						>
 							{isClearing ? (
 								<RotateCcw className="h-4 w-4 animate-spin" />
@@ -655,8 +652,9 @@ const InstanceConfigCard = ({
 								</DialogDescription>
 							</DialogHeader>
 							<div className="rounded-lg border border-border/50 bg-muted/30 p-3 text-sm text-muted-foreground">
-								This will delete all search timestamps, allowing the hunting system to re-search
-								previously searched items. The next hunt will start from page 1.
+								This clears the search history for this instance. Other search eligibility rules
+								still apply.
+								{searchesPaused && " Hunting searches will remain paused."}
 							</div>
 							<DialogFooter>
 								<Button
