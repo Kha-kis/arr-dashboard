@@ -767,15 +767,35 @@ describe("Sonarr shared-source protection", () => {
 		expect(fixture.del).not.toHaveBeenCalled();
 	});
 
-	it("does not act when the stored protection config changes after strike admission", async () => {
+	it.each([
+		{ label: "changed", changed: true },
+		{ label: "stable", changed: false },
+	])("rechecks $label stored settings at the removal threshold", async ({ changed }) => {
 		const row = sonarrRow(42, 201, { tags: [] });
-		const initial = makeConfig("sonarr-a");
-		const changed = { ...initial, excludeTags: "[5]" };
-		const configRead = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(changed);
-		const fixture = await executeFixture([[row], [row], [row]], { configRead });
-		expect(fixture.prisma.queueCleanerConfig.findUnique).toHaveBeenCalled();
+		const initial = makeConfig("sonarr-a", { maxStrikes: 1 });
+		const current = changed ? { ...initial, excludeTags: "[5]" } : initial;
+		const configRead = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(current);
+		const fixture = await executeFixture([[row]], { config: initial, configRead });
+
+		expect(configRead.mock.calls).toEqual([
+			[{ where: { instanceId: fixture.instance.id } }],
+			[{ where: { instanceId: fixture.instance.id } }],
+		]);
 		expectSonarrProtectionReads(fixture.queueGet);
-		expect(fixture.prisma.queueCleanerStrike.create).toHaveBeenCalled();
-		expect(fixture.del).not.toHaveBeenCalled();
+		if (changed) {
+			expect(fixture.del).not.toHaveBeenCalled();
+			expect(fixture.result.status).toBe("partial");
+			expect(fixture.result.skippedItems).toContainEqual(
+				expect.objectContaining({
+					id: 42,
+					reason: "Sonarr settings changed or are unavailable; action deferred.",
+				}),
+			);
+		} else {
+			expect(fixture.result.status).toBe("completed");
+			expect(fixture.result.itemsCleaned).toBe(1);
+			expect(fixture.del).toHaveBeenCalledTimes(1);
+			expect(fixture.del).toHaveBeenCalledWith(42, expect.anything());
+		}
 	});
 });
