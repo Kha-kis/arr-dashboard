@@ -27,6 +27,7 @@ import {
 import { withSqliteTransactionWriteIntent } from "../sqlite-transaction-intent.js";
 import { JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE } from "./jellyfin-cache-refresher.js";
 import type { JellyfinEpisodeCollectedPage } from "./jellyfin-client.js";
+import type { JellyfinEpisodeEvidenceConflict } from "./jellyfin-episode-finalizer-worker-transport.js";
 import {
 	buildJellyfinEpisodeCatalogProvenance,
 	decodeJellyfinEpisodeCatalogProvenance,
@@ -387,6 +388,7 @@ export type PreparedJellyfinEpisodeRun =
 			authority: PreparedRunAuthority;
 			unitFingerprint: string;
 			guardReason: JellyfinEpisodeFinalizerGuardReason;
+			evidenceConflict?: JellyfinEpisodeEvidenceConflict;
 	  }
 	| {
 			kind: "replay-rejected";
@@ -1369,9 +1371,17 @@ async function evaluateJellyfinEpisodeRun(
 				identityGeneration: run.identityGeneration,
 			},
 		});
-		const invalidate = async (guardReason: JellyfinEpisodeFinalizerGuardReason) => {
+		const invalidate = async (
+			guardReason: JellyfinEpisodeFinalizerGuardReason,
+			evidenceConflict?: JellyfinEpisodeEvidenceConflict,
+		) => {
 			if (mode === "prepare")
-				return { kind: "invalid" as const, ...rejectionSnapshot(), guardReason };
+				return {
+					kind: "invalid" as const,
+					...rejectionSnapshot(),
+					guardReason,
+					...(evidenceConflict && { evidenceConflict }),
+				};
 			await tx.jellyfinEpisodeObservationExclusion.deleteMany({ where: { runId: input.runId } });
 			await tx.jellyfinEpisodeObservationStage.deleteMany({ where: { runId: input.runId } });
 			await tx.providerObservationUnit.updateMany({
@@ -1446,7 +1456,10 @@ async function evaluateJellyfinEpisodeRun(
 			return await invalidate("run-authority");
 		const isV2Run = runParentGenerationId.startsWith(JELLYFIN_EPISODE_PARENT_KEY_PREFIX);
 		const isV3Run = runParentGenerationId.startsWith(JELLYFIN_EPISODE_PARENT_V3_KEY_PREFIX);
-		const rejectReplay = async (unitIds: readonly string[]) => {
+		const rejectReplay = async (
+			unitIds: readonly string[],
+			evidenceConflict?: JellyfinEpisodeEvidenceConflict,
+		) => {
 			const selected = run.units
 				.filter(
 					(unit) =>
@@ -1459,7 +1472,8 @@ async function evaluateJellyfinEpisodeRun(
 				.sort(
 					(left, right) => (right.replay?.completedMs ?? 0) - (left.replay?.completedMs ?? 0),
 				)[0];
-			if (!selected) return await invalidate("replay-state");
+			if (!selected)
+				return await invalidate("replay-state", isV3Run ? evidenceConflict : undefined);
 			const rejection = {
 				kind: "replay-rejected" as const,
 				...rejectionSnapshot(),
@@ -1888,11 +1902,10 @@ async function evaluateJellyfinEpisodeRun(
 				const coordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				const prior = sourceCoordinateByItemId.get(row.jellyfinId);
 				if (prior && prior.coordinate !== coordinate)
-					return await rejectReplay([
-						prior.unitId,
-						row.unitId,
-						replayPositiveByItemId.get(row.jellyfinId) ?? "",
-					]);
+					return await rejectReplay(
+						[prior.unitId, row.unitId, replayPositiveByItemId.get(row.jellyfinId) ?? ""],
+						"source-coordinate-conflict",
+					);
 				sourceCoordinateByItemId.set(row.jellyfinId, { coordinate, unitId: row.unitId });
 			}
 		}
@@ -1900,7 +1913,8 @@ async function evaluateJellyfinEpisodeRun(
 			const key = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
 			const coordinate = `${row.userKeyDigest}\u0000${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 			const priorUnitId = itemIds.get(key) ?? coordinates.get(coordinate);
-			if (priorUnitId) return await rejectReplay([priorUnitId, row.unitId]);
+			if (priorUnitId)
+				return await rejectReplay([priorUnitId, row.unitId], "duplicate-publication-candidate");
 			if (!isV3Run) {
 				const sourceCoordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				const prior = sourceCoordinateByItemId.get(row.jellyfinId);
@@ -1921,7 +1935,7 @@ async function evaluateJellyfinEpisodeRun(
 					JSON.stringify(canonicalStageRows(collect, false)) !==
 						JSON.stringify(canonicalStageRows(verify, false))
 		)
-			return await rejectReplay(selectedIds);
+			return await rejectReplay(selectedIds, "collect-verify-disagreement");
 		const mapped = new Map<string, number | null>();
 		const originalBindings = new Map<string, number>();
 		for (const binding of originalCatalog?.bindings ?? []) {

@@ -14,6 +14,7 @@ import {
 import { startFinalizerLoopObservation } from "./finalizer-loop-observation.js";
 import { JELLYFIN_CACHE_PUBLICATION_TRANSACTION_TIMEOUT_MS } from "./jellyfin-cache-refresher.js";
 import type {
+	JellyfinEpisodeEvidenceConflict,
 	JellyfinEpisodeFinalizationWorkerPayload,
 	JellyfinEpisodeFinalizationWorkerResult,
 	JellyfinEpisodeFinalizerFailureCode,
@@ -167,6 +168,7 @@ async function finalizeAdmitted(
 		let nonPublicationReason: "run-not-ready" | "lease-busy" | "lease-lost" | "commit-rejected" =
 			"commit-rejected";
 		let guardReason: JellyfinEpisodeFinalizerGuardReason | undefined;
+		let evidenceConflict: JellyfinEpisodeEvidenceConflict | undefined;
 		const finalizationStartedAt = performance.now();
 		failureStage = "identity-before";
 		const finalized = await withGuardedProviderPublication(
@@ -323,6 +325,7 @@ async function finalizeAdmitted(
 						},
 					);
 					if (!settled) nonPublicationReason = "lease-lost";
+					if (settled && prepared.kind === "invalid") evidenceConflict = prepared.evidenceConflict;
 					return {
 						published: false,
 						itemCount: 0,
@@ -391,6 +394,9 @@ async function finalizeAdmitted(
 				status: "not-published",
 				reason: finalized.invalidated ? "invalidated" : nonPublicationReason,
 				...(guardReason ? { guardReason } : {}),
+				...(finalized.invalidated && guardReason === "replay-state" && evidenceConflict
+					? { evidenceConflict }
+					: {}),
 			};
 		}
 

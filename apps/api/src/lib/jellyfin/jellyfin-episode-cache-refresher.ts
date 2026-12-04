@@ -1717,6 +1717,9 @@ export function createJellyfinEpisodeWorkItemRunner(
 										category: "jellyfin-episode-finalizer-not-published",
 										reason: workerResult.reason ?? "unknown",
 										...(workerResult.guardReason ? { guardReason: workerResult.guardReason } : {}),
+										...(workerResult.evidenceConflict
+											? { evidenceConflict: workerResult.evidenceConflict }
+											: {}),
 										workerWaitMs,
 									},
 									"Jellyfin episode finalizer did not publish",

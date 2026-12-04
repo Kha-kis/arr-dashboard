@@ -1094,6 +1094,58 @@ describe("Jellyfin episode finalizer worker transport", () => {
 		expect(await run).toEqual({ status: "not-published", reason: "commit-rejected" });
 	});
 
+	it.each([
+		"source-coordinate-conflict",
+		"duplicate-publication-candidate",
+		"collect-verify-disagreement",
+	] as const)("passes the bounded %s evidence conflict", async (evidenceConflict) => {
+		const worker = new FakeWorker();
+		const run = runJellyfinEpisodeFinalizerWorker(payload, { createWorker: () => worker as never });
+		setImmediate(() =>
+			worker.emit("message", {
+				status: "not-published",
+				reason: "invalidated",
+				guardReason: "replay-state",
+				evidenceConflict,
+				secret: "private worker detail",
+			}),
+		);
+
+		expect(await run).toEqual({
+			status: "not-published",
+			reason: "invalidated",
+			guardReason: "replay-state",
+			evidenceConflict,
+		});
+	});
+
+	it.each([
+		{
+			reason: "lease-busy",
+			guardReason: "replay-state",
+			evidenceConflict: "source-coordinate-conflict",
+		},
+		{
+			reason: "invalidated",
+			guardReason: "parent-age",
+			evidenceConflict: "source-coordinate-conflict",
+		},
+		{ reason: "invalidated", guardReason: "replay-state" },
+		{ reason: "invalidated", guardReason: "replay-state", evidenceConflict: "private detail" },
+		{ reason: "invalidated", guardReason: "replay-state", evidenceConflict: 3 },
+	] as const)("drops evidence conflicts outside the safe allowlist", async (message) => {
+		const worker = new FakeWorker();
+		const run = runJellyfinEpisodeFinalizerWorker(payload, { createWorker: () => worker as never });
+		setImmediate(() => worker.emit("message", { status: "not-published", ...message }));
+
+		const result = await run;
+		expect(result).toEqual({
+			status: "not-published",
+			reason: message.reason,
+			guardReason: message.guardReason,
+		});
+	});
+
 	it("drops unrecognized non-publication details", async () => {
 		const worker = new FakeWorker();
 		const run = runJellyfinEpisodeFinalizerWorker(payload, { createWorker: () => worker as never });
