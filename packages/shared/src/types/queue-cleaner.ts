@@ -15,6 +15,7 @@ export const cleanerRuleSchema = z.enum([
 	"import_blocked",
 	"disallowed_file_extension",
 	"file_policy_deferred",
+	"source_retained",
 	"whitelisted",
 	"future_episode",
 ]);

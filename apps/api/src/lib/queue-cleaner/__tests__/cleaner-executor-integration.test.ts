@@ -69,7 +69,10 @@ import { NotFoundError } from "../../arr/client-factory.js";
 import { importCommandFingerprint } from "../../arr/manual-import-command.js";
 import { RestoreRuntimeAdmissionError } from "../../backup/restore-runtime-admission.js";
 import { loggers } from "../../logger.js";
-import { executeEnhancedPreview, executeQueueCleaner } from "../cleaner-executor.js";
+import {
+	executeEnhancedPreview,
+	executeQueueCleaner as executeQueueCleanerReal,
+} from "../cleaner-executor.js";
 import { importConnectionFingerprint, queueDownloadKey } from "../import-receipt.js";
 import * as lastSeedGate from "../last-seed-gate.js";
 import { queueItemFingerprint, readCompleteQueue } from "../queue-observation.js";
@@ -96,7 +99,7 @@ function makeInstance(overrides: Partial<ServiceInstance> = {}): ServiceInstance
 function makeConfig(overrides: Partial<QueueCleanerConfig> = {}): QueueCleanerConfig {
 	// Conservative config: only the stalled rule, no strike system, live mode.
 	// This keeps the executor path short and deterministic.
-	return {
+	const config = {
 		id: "cfg-1",
 		instanceId: "inst-1",
 		enabled: true,
@@ -145,6 +148,18 @@ function makeConfig(overrides: Partial<QueueCleanerConfig> = {}): QueueCleanerCo
 		updatedAt: new Date(),
 		...overrides,
 	} as QueueCleanerConfig;
+	return config;
+}
+
+async function executeQueueCleaner(
+	app: FastifyInstance,
+	instance: ServiceInstance,
+	config: QueueCleanerConfig,
+	logId?: string,
+) {
+	const findConfig = app.prisma.queueCleanerConfig.findUnique;
+	if (vi.isMockFunction(findConfig)) findConfig.mockResolvedValue(config);
+	return executeQueueCleanerReal(app, instance, config, logId);
 }
 
 /**
@@ -194,6 +209,7 @@ function makeApp(queueBehavior: {
 			arrImportSourceClaim: { findMany: vi.fn().mockResolvedValue([]) },
 			$transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
 			serviceInstance: { findUnique: vi.fn().mockResolvedValue(makeInstance()) },
+			queueCleanerConfig: { findUnique: vi.fn() },
 			queueCleanerImportReceipt: {
 				findMany: vi.fn().mockResolvedValue([]),
 				findUnique: vi.fn().mockResolvedValue(null),

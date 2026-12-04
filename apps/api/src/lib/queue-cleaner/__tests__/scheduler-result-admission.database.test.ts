@@ -91,6 +91,8 @@ it.each([
 
 			const item = {
 				id: 42,
+				seriesId: 12,
+				episodeId: 13,
 				title: "Fixture.Show.S01E01",
 				added: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
 				size: 1_000_000_000,
@@ -105,6 +107,11 @@ it.each([
 				protocol: "torrent",
 				indexer: "Fixture",
 				errorMessage: "The download is stalled with no connections",
+			};
+			const episode = {
+				id: item.episodeId,
+				seriesId: item.seriesId,
+				airDateUtc: "2020-01-01T00:00:00Z",
 			};
 			let records = [item];
 			const remove = vi.fn(async (_id: number, _options: Record<string, string>) => {
@@ -204,7 +211,10 @@ it.each([
 							page: Number(url.searchParams.get("page") ?? "1"),
 							pageSize: Number(url.searchParams.get("pageSize") ?? "1000"),
 							totalRecords: records.length,
-							records,
+							records:
+								url.searchParams.get("includeEpisode") === "true"
+									? records.map((row) => ({ ...row, episode }))
+									: records,
 						}),
 					);
 					return;

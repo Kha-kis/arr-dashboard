@@ -94,6 +94,8 @@ it.each(["DELETE", "WAL"] as const)(
 			});
 			const item = {
 				id: 42,
+				seriesId: 12,
+				episodeId: 13,
 				title: "Synthetic owned queue item",
 				added: new Date(Date.now() - 3_600_000).toISOString(),
 				size: 1000,
@@ -113,17 +115,41 @@ it.each(["DELETE", "WAL"] as const)(
 			const remove = vi.fn(async () => {
 				records = [];
 			});
-			const get = vi.fn(async () => ({
+			let episodeAvailable = false;
+			const episode = {
+				id: item.episodeId,
+				seriesId: item.seriesId,
+				airDateUtc: "2020-01-01T00:00:00Z",
+			};
+			const get = vi.fn(async (options?: { includeEpisode?: boolean }) => ({
 				page: 1,
 				pageSize: 1000,
 				totalRecords: records.length,
-				records,
+				records:
+					episodeAvailable && options?.includeEpisode
+						? records.map((row) => ({ ...row, episode }))
+						: records,
 			}));
 			const app = {
 				prisma,
 				arrClientFactory: { create: () => ({ queue: { get, delete: remove } }) },
 			} as unknown as FastifyInstance;
 			try {
+				const held = await runtime.runOperation(() => executeQueueCleaner(app, instance, config));
+				expect(held).toMatchObject({
+					status: "partial",
+					itemsCleaned: 0,
+					skippedItems: [
+						{
+							id: item.id,
+							rule: "source_retained",
+							reason: expect.stringContaining("episode air-date"),
+						},
+					],
+				});
+				expect(entered).toBe(0);
+				expect(remove).not.toHaveBeenCalled();
+				episodeAvailable = true;
 				const result = await runtime.runOperation(() => executeQueueCleaner(app, instance, config));
 				expect(entered).toBeGreaterThan(0);
 				if (mode === "DELETE") {
