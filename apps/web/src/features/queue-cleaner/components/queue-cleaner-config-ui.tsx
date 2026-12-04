@@ -155,9 +155,13 @@ export const WhitelistEditor = ({
 	return (
 		<div className="space-y-2">
 			{parsedPatterns.map((p, index) => (
-				// Use pattern's id if available, fallback to content-based key
+				// React stringifies keys, so distinguish numeric IDs from equal-looking string IDs.
 				<div
-					key={typeof p.id === "string" ? p.id : `${p.type}-${p.pattern}-${index}`}
+					key={
+						typeof p.id === "string" || typeof p.id === "number"
+							? `${typeof p.id}:${p.id}`
+							: `${p.type}-${p.pattern}-${index}`
+					}
 					className="flex items-center gap-2"
 				>
 					<select

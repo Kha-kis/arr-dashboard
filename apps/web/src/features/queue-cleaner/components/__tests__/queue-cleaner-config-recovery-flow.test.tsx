@@ -476,6 +476,31 @@ describe("maintained Queue Cleaner configuration action recovery", () => {
 		},
 	);
 
+	it.each([12, "12"])("keeps the whitelist input focused while editing rule ID %j", async (id) => {
+		const rules = [
+			{ id: 12, type: "tracker", pattern: "numeric" },
+			{ id: "12", type: "tracker", pattern: "string" },
+		];
+		configs = [
+			{ ...fixture("source-b"), whitelistEnabled: true, whitelistPatterns: JSON.stringify(rules) },
+		];
+		await show();
+		const initial = typeof id === "number" ? "numeric" : "string";
+		const input = await screen.findByDisplayValue(initial);
+		input.focus();
+		for (const value of [`${initial}a`, `${initial}ab`]) {
+			fireEvent.change(input, { target: { value } });
+			expect(screen.getByDisplayValue(value)).toBe(input);
+			expect(input).toHaveFocus();
+		}
+		expect(writes()).toHaveLength(0);
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(JSON.parse(configs[0]!.whitelistPatterns!)).toEqual(
+			rules.map((rule) => (rule.id === id ? { ...rule, pattern: `${initial}ab` } : rule)),
+		);
+	});
+
 	it("saves an unrelated edit without rewriting a disabled legacy whitelist", async () => {
 		configs = [
 			{ ...fixture("source-b"), whitelistEnabled: false, whitelistPatterns: '["legacy"]' },
