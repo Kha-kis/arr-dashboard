@@ -33,6 +33,14 @@ import {
 	MIN_STRIKE_DECAY_HOURS,
 } from "../lib/queue-cleaner/constants.js";
 import {
+	MAX_PATTERN_COUNT,
+	MAX_PATTERN_ITEM_LENGTH,
+	MAX_PATTERN_JSON_LENGTH,
+	parseCustomPatterns,
+	parseWhitelist,
+	readProtectivePatterns,
+} from "../lib/queue-cleaner/pattern-settings.js";
+import {
 	isUnsafeRetainedTorrentPolicy,
 	RETAINED_TORRENT_BLOCKLIST_ERROR,
 } from "../lib/queue-cleaner/retained-torrent-policy.js";
@@ -55,11 +63,6 @@ const READ_RATE_LIMIT = { max: 60, timeWindow: "1 minute" };
 const WRITE_RATE_LIMIT = { max: 30, timeWindow: "1 minute" };
 
 const instanceIdParams = z.object({ instanceId: z.string().min(1) });
-
-// Pattern validation constants
-const MAX_PATTERN_JSON_LENGTH = 10000;
-const MAX_PATTERN_COUNT = 50;
-const MAX_PATTERN_ITEM_LENGTH = 200;
 
 /**
  * Validate JSON pattern string for safe limits.
@@ -109,6 +112,32 @@ const patternJsonSchema = z
 			});
 		}
 	});
+
+const whitelistJsonSchema = z
+	.string()
+	.refine((value) => parseWhitelist(value) !== null, {
+		message:
+			"Whitelist patterns must be a bounded array of supported rules with nonblank pattern text",
+	})
+	.nullable()
+	.optional();
+
+const customImportJsonSchema = z
+	.string()
+	.transform((value, ctx) => {
+		const patterns = parseCustomPatterns(value);
+		if (patterns === null) {
+			ctx.addIssue({
+				code: "custom",
+				message: "Custom import patterns must be a bounded array of nonblank strings",
+			});
+			return z.NEVER;
+		}
+		return JSON.stringify(patterns);
+	})
+	.pipe(z.string().max(MAX_PATTERN_JSON_LENGTH))
+	.nullable()
+	.optional();
 
 const allowedFileExtensionsSchema = z
 	.string()
@@ -268,15 +297,15 @@ const configUpdateSchema = z.object({
 		.max(MAX_AUTO_IMPORT_COOLDOWN_MINS)
 		.optional(),
 	autoImportSafeOnly: z.boolean().optional(),
-	autoImportCustomPatterns: patternJsonSchema,
-	autoImportNeverPatterns: patternJsonSchema,
+	autoImportCustomPatterns: customImportJsonSchema,
+	autoImportNeverPatterns: customImportJsonSchema,
 
 	// Skip future episodes (Sonarr only)
 	skipFutureEpisodes: z.boolean().optional(),
 
 	// Whitelist
 	whitelistEnabled: z.boolean().optional(),
-	whitelistPatterns: patternJsonSchema,
+	whitelistPatterns: whitelistJsonSchema,
 
 	// Change category (torrent-only option)
 	// Instead of deleting, move torrent to a different category in the client
@@ -457,6 +486,17 @@ const queueCleanerRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		if (!instance.queueCleanerConfig) {
 			return reply.status(404).send({ error: "Queue cleaner config not found for this instance" });
+		}
+
+		const stored = instance.queueCleanerConfig;
+		if (
+			(data.whitelistEnabled && !stored.whitelistEnabled) ||
+			(data.autoImportEnabled && !stored.autoImportEnabled) ||
+			(data.enabled && !stored.enabled) ||
+			(data.dryRunMode === false && stored.dryRunMode)
+		) {
+			const patterns = readProtectivePatterns({ ...stored, ...data });
+			if (!patterns.ok) return reply.status(400).send({ error: patterns.error });
 		}
 
 		const effectiveRetainedTorrentPolicy = {

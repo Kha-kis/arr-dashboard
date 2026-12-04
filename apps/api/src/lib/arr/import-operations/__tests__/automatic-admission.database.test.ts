@@ -360,6 +360,8 @@ describe("automatic import preparation admission", () => {
 			{ kind: "config", data: { autoImportEnabled: false } },
 			{ kind: "config", data: { autoImportNeverPatterns: "{bad-json" } },
 			{ kind: "config", data: { autoImportCustomPatterns: "[1]" } },
+			{ kind: "config", data: { autoImportNeverPatterns: '["   "]' } },
+			{ kind: "config", data: { whitelistEnabled: true, whitelistPatterns: "{}" } },
 		] as const) {
 			const f = await createBinding();
 			if (patch.kind === "instance")

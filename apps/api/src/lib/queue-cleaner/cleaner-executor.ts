@@ -37,6 +37,7 @@ import {
 	queueDownloadKey,
 } from "./import-receipt.js";
 import { resolveLibraryReferencedItemIds } from "./last-seed-gate.js";
+import { readProtectivePatterns, type ValidProtectivePatterns } from "./pattern-settings.js";
 import {
 	checkWhitelist,
 	collectStatusTexts,
@@ -209,7 +210,7 @@ async function resolveSafetyGateReasons(
 	config: QueueCleanerConfig,
 	queueRecords: RawQueueItem[],
 	now: Date,
-	whitelistPatterns: WhitelistPattern[],
+	patterns: ValidProtectivePatterns,
 	preparedOperationId?: string,
 	onUnavailable?: (error?: unknown) => void,
 ): Promise<Map<string, string>> {
@@ -283,6 +284,7 @@ async function resolveSafetyGateReasons(
 								config,
 								strike?.downloadFingerprint === fingerprint ? strike : null,
 								now,
+								patterns,
 							).eligible
 						)
 							continue;
@@ -316,7 +318,7 @@ async function resolveSafetyGateReasons(
 	const isSonarr = instance.service === "SONARR";
 	const hashByItemId = new Map<string, string>();
 	for (const item of queueRecords) {
-		if (!isEligibleForFilePolicy(item, config, now, isSonarr, whitelistPatterns)) continue;
+		if (!isEligibleForFilePolicy(item, config, now, isSonarr, patterns.whitelistPatterns)) continue;
 		if (!queueItemFingerprint(item)) {
 			reasons.set(String(item.id), "Queue download identity is unavailable; action deferred");
 		}
@@ -469,30 +471,23 @@ async function executeQueueCleanerWithGuard(
 	const now = new Date();
 	let allowedFileExtensions: string[] = [];
 
-	// Parse whitelist patterns
-	let whitelistPatterns: WhitelistPattern[] = [];
-	if (config.whitelistEnabled && config.whitelistPatterns) {
-		try {
-			whitelistPatterns = JSON.parse(config.whitelistPatterns);
-		} catch (error) {
-			log.error(
-				{ instanceId: instance.id, err: error },
-				"Invalid whitelist patterns JSON - aborting clean for safety",
-			);
-			return {
-				itemsCleaned: 0,
-				itemsSkipped: 0,
-				itemsWarned: 0,
-				cleanedItems: [],
-				skippedItems: [],
-				warnedItems: [],
-				isDryRun: config.dryRunMode,
-				status: "error",
-				message:
-					"Whitelist configuration is invalid. Please fix whitelist patterns before running.",
-			};
-		}
+	// Invalid active protection must stop the run before strikes, imports, or removal fallback.
+	const patterns = readProtectivePatterns(config);
+	if (!patterns.ok) {
+		log.warn({ instanceId: instance.id }, patterns.error);
+		return {
+			itemsCleaned: 0,
+			itemsSkipped: 0,
+			itemsWarned: 0,
+			cleanedItems: [],
+			skippedItems: [],
+			warnedItems: [],
+			isDryRun: config.dryRunMode,
+			status: "error",
+			message: patterns.error,
+		};
 	}
+	const { whitelistPatterns } = patterns;
 
 	// Validate error patterns upfront
 	if (config.errorPatternsEnabled && config.errorPatterns) {
@@ -830,7 +825,7 @@ async function executeQueueCleanerWithGuard(
 		config,
 		queueRecords,
 		now,
-		whitelistPatterns,
+		patterns,
 	);
 	const ungated: CleanerResultItem[] = [];
 	for (const item of matched) {
@@ -946,7 +941,7 @@ async function executeQueueCleanerWithGuard(
 				config,
 				[current],
 				currentTime,
-				whitelistPatterns,
+				patterns,
 				preparedOperationId,
 				(error) => reportRevalidationFailure("rule-and-safety", error),
 			);
@@ -1185,8 +1180,13 @@ async function executeQueueCleanerWithGuard(
 					(item.rule === "import_pending" || item.rule === "import_blocked") &&
 					typeof source.downloadId === "string" &&
 					!!source.downloadId &&
-					evaluateAutoImportEligibility(collectStatusTexts(source), config, existingStrike, now)
-						.eligible;
+					evaluateAutoImportEligibility(
+						collectStatusTexts(source),
+						config,
+						existingStrike,
+						now,
+						patterns,
+					).eligible;
 				return { ...item, action: wouldImport ? ("import" as const) : ("remove" as const) };
 			}),
 			config,
@@ -1310,6 +1310,7 @@ async function executeQueueCleanerWithGuard(
 					config,
 					existingStrike ?? null,
 					now,
+					patterns,
 				);
 
 				if (eligibility.eligible) {
@@ -1485,48 +1486,41 @@ export async function executeEnhancedPreview(
 		| "lidarr"
 		| "readarr";
 
-	// Parse whitelist patterns
-	let whitelistPatterns: WhitelistPattern[] = [];
-	if (config.whitelistEnabled && config.whitelistPatterns) {
-		try {
-			whitelistPatterns = JSON.parse(config.whitelistPatterns);
-		} catch (error) {
-			log.error(
-				{ instanceId: instance.id, err: error },
-				"Invalid whitelist patterns JSON - preview aborted for safety",
-			);
-			return {
-				instanceId: instance.id,
-				instanceLabel: instance.label,
-				instanceService,
-				instanceReachable: true,
-				errorMessage:
-					"Whitelist configuration is invalid. Please fix whitelist patterns in settings.",
-				queueSummary: {
-					totalItems: 0,
-					downloading: 0,
-					paused: 0,
-					queued: 0,
-					seeding: 0,
-					importPending: 0,
-					failed: 0,
-				},
-				wouldRemove: 0,
-				wouldImport: 0,
-				wouldWarn: 0,
-				wouldSkip: 0,
-				previewItems: [],
-				ruleSummary: {},
-				previewGeneratedAt: now.toISOString(),
-				configSnapshot: {
-					dryRunMode: config.dryRunMode,
-					strikeSystemEnabled: config.strikeSystemEnabled,
-					maxStrikes: config.maxStrikes,
-					maxRemovalsPerRun: config.maxRemovalsPerRun,
-				},
-			};
-		}
+	// Invalid active protection must stop the run before strikes, imports, or removal fallback.
+	const patterns = readProtectivePatterns(config);
+	if (!patterns.ok) {
+		log.warn({ instanceId: instance.id }, patterns.error);
+		return {
+			instanceId: instance.id,
+			instanceLabel: instance.label,
+			instanceService,
+			instanceReachable: true,
+			errorMessage: patterns.error,
+			queueSummary: {
+				totalItems: 0,
+				downloading: 0,
+				paused: 0,
+				queued: 0,
+				seeding: 0,
+				importPending: 0,
+				failed: 0,
+			},
+			wouldRemove: 0,
+			wouldImport: 0,
+			wouldWarn: 0,
+			wouldSkip: 0,
+			previewItems: [],
+			ruleSummary: {},
+			previewGeneratedAt: now.toISOString(),
+			configSnapshot: {
+				dryRunMode: config.dryRunMode,
+				strikeSystemEnabled: config.strikeSystemEnabled,
+				maxStrikes: config.maxStrikes,
+				maxRemovalsPerRun: config.maxRemovalsPerRun,
+			},
+		};
 	}
+	const { whitelistPatterns } = patterns;
 
 	// Validate error patterns upfront
 	if (config.errorPatternsEnabled && config.errorPatterns) {
@@ -1676,7 +1670,7 @@ export async function executeEnhancedPreview(
 		config,
 		queueRecords,
 		now,
-		whitelistPatterns,
+		patterns,
 	);
 
 	const existingStrikes = await app.prisma.queueCleanerStrike.findMany({
@@ -1920,6 +1914,7 @@ export async function executeEnhancedPreview(
 					config,
 					existingStrike ?? null,
 					now,
+					patterns,
 				);
 				autoImportEligible =
 					eligibility.eligible && typeof item.downloadId === "string" && !!item.downloadId;

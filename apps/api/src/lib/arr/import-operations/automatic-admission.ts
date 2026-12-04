@@ -10,6 +10,7 @@ import {
 	importConnectionFingerprint,
 	queueDownloadKey,
 } from "../../queue-cleaner/import-receipt.js";
+import { readProtectivePatterns } from "../../queue-cleaner/pattern-settings.js";
 import { normalizeDownloadId } from "../../queue-cleaner/qui-gate.js";
 
 export interface AutomaticAttemptTracking {
@@ -52,9 +53,6 @@ const MAX_DOWNLOAD_TITLE_LENGTH = 512;
 const MAX_REASON_LENGTH = 512;
 const MAX_STATUS_COUNT = 32;
 const MAX_STATUS_LENGTH = 512;
-const MAX_PATTERN_JSON_LENGTH = 32_768;
-const MAX_PATTERN_COUNT = 100;
-const MAX_PATTERN_LENGTH = 256;
 
 type Tx = Prisma.TransactionClient;
 type OperationRow = Prisma.ArrImportOperationGetPayload<{ include: { files: true } }>;
@@ -91,26 +89,6 @@ function isSupportedService(value: unknown): value is SupportedService {
 
 function isBoundedText(value: unknown, max: number): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= max;
-}
-
-function policyPatternsAreValid(config: QueueCleanerConfig): boolean {
-	for (const value of [config.autoImportNeverPatterns, config.autoImportCustomPatterns]) {
-		if (value === null) continue;
-		if (typeof value !== "string" || value.length > MAX_PATTERN_JSON_LENGTH) return false;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(value);
-		} catch {
-			return false;
-		}
-		if (
-			!Array.isArray(parsed) ||
-			parsed.length > MAX_PATTERN_COUNT ||
-			parsed.some((pattern) => typeof pattern !== "string" || pattern.length > MAX_PATTERN_LENGTH)
-		)
-			return false;
-	}
-	return true;
 }
 
 /** Hash all current policy fields while ignoring only run-observation metadata. */
@@ -241,7 +219,7 @@ async function readCurrentPolicy(
 		!isPositiveSafeInteger(config.autoImportMaxAttempts) ||
 		!isNonNegativeSafeInteger(config.autoImportCooldownMins) ||
 		automaticImportPolicyFingerprint(config) !== tracking.configFingerprint ||
-		!policyPatternsAreValid(config)
+		!readProtectivePatterns(config).ok
 	)
 		return deny();
 	return { config, instance };
