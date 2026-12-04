@@ -1548,6 +1548,39 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		},
 	);
 
+	it("logs a bounded evidence conflict when replay-state invalidates finalization", async () => {
+		const state = ownedFixture("JELLYFIN");
+		configureDurableRun(state);
+		const context = {
+			prisma: state.prisma,
+			encryptor: { decrypt: vi.fn() },
+			instance: state.instance,
+			log,
+			databaseUrl: "file:/config/prod.db",
+		};
+		await refreshOwnedJellyfinEpisodeCache(context);
+		await refreshOwnedJellyfinEpisodeCache(context);
+		finalizerWorker.run.mockResolvedValueOnce({
+			status: "not-published",
+			reason: "invalidated",
+			guardReason: "replay-state",
+			evidenceConflict: "source-coordinate-conflict",
+		});
+
+		const result = await refreshOwnedJellyfinEpisodeCache(context);
+
+		expect(result).toMatchObject({ complete: false, errors: 1, progressed: false });
+		expect(log.warn).toHaveBeenCalledWith(
+			expect.objectContaining({
+				category: "jellyfin-episode-finalizer-not-published",
+				reason: "invalidated",
+				guardReason: "replay-state",
+				evidenceConflict: "source-coordinate-conflict",
+			}),
+			"Jellyfin episode finalizer did not publish",
+		);
+	});
+
 	it.each(["transport", "worker", "snapshot-worker", "throwing-log", "settlement-error"] as const)(
 		"retains staged work when the finalizer %s fails before publication",
 		async (failure) => {

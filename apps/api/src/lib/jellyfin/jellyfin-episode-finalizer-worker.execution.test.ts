@@ -635,6 +635,25 @@ describe("Jellyfin episode finalizer worker execution", () => {
 		expect(mocks.commit).not.toHaveBeenCalled();
 	});
 
+	it("reports the lost settlement guard instead of a prepared evidence conflict", async () => {
+		mocks.prepare.mockResolvedValueOnce({
+			kind: "invalid",
+			guardReason: "replay-state",
+			evidenceConflict: "source-coordinate-conflict",
+		});
+		mocks.settleInvalid.mockImplementationOnce(async (_tx, _input, _prepared, refuse) => {
+			refuse("settlement-run-state");
+			return false;
+		});
+
+		await expect(executeJellyfinEpisodeFinalization(payload)).resolves.toEqual({
+			status: "not-published",
+			reason: "lease-lost",
+			guardReason: "settlement-run-state",
+		});
+		expect(mocks.cleanup).not.toHaveBeenCalled();
+	});
+
 	it("reports bounded preparation and commit timing without private worker data", async () => {
 		mocks.prepare.mockImplementation(async (input) => {
 			input.recordTiming(

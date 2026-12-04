@@ -66,6 +66,14 @@ export type JellyfinEpisodeFinalizerFailureCode =
 	| "SQLITE_BUSY_SNAPSHOT"
 	| "SQLITE_LOCKED";
 
+export const JELLYFIN_EPISODE_EVIDENCE_CONFLICTS = [
+	"source-coordinate-conflict",
+	"duplicate-publication-candidate",
+	"collect-verify-disagreement",
+] as const;
+
+export type JellyfinEpisodeEvidenceConflict = (typeof JELLYFIN_EPISODE_EVIDENCE_CONFLICTS)[number];
+
 export type JellyfinEpisodeFinalizationWorkerResult =
 	| {
 			status: "published";
@@ -90,6 +98,7 @@ export type JellyfinEpisodeFinalizationWorkerResult =
 			status: "not-published";
 			reason?: "run-not-ready" | "lease-busy" | "lease-lost" | "invalidated" | "commit-rejected";
 			guardReason?: JellyfinEpisodeFinalizerGuardReason;
+			evidenceConflict?: JellyfinEpisodeEvidenceConflict;
 	  }
 	| ({
 			status: "failed";
@@ -406,6 +415,14 @@ function sanitizeWorkerResult(value: unknown): JellyfinEpisodeFinalizationWorker
 			case "invalidated":
 			case "commit-rejected": {
 				const guardReason = Object.getOwnPropertyDescriptor(value, "guardReason")?.value;
+				const evidenceConflict = Object.getOwnPropertyDescriptor(value, "evidenceConflict")?.value;
+				const evidenceConflictIsSafe =
+					result.reason === "invalidated" &&
+					guardReason === "replay-state" &&
+					typeof evidenceConflict === "string" &&
+					JELLYFIN_EPISODE_EVIDENCE_CONFLICTS.includes(
+						evidenceConflict as JellyfinEpisodeEvidenceConflict,
+					);
 				const validGuardReasons: readonly JellyfinEpisodeFinalizerGuardReason[] = [
 					"input-binding",
 					"service-identity",
@@ -434,6 +451,9 @@ function sanitizeWorkerResult(value: unknown): JellyfinEpisodeFinalizationWorker
 					...(typeof guardReason === "string" &&
 					validGuardReasons.includes(guardReason as JellyfinEpisodeFinalizerGuardReason)
 						? { guardReason: guardReason as JellyfinEpisodeFinalizerGuardReason }
+						: {}),
+					...(evidenceConflictIsSafe
+						? { evidenceConflict: evidenceConflict as JellyfinEpisodeEvidenceConflict }
 						: {}),
 				};
 			}
