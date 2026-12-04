@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { QueueCapableClient } from "../arr/client-factory.js";
 import { type RawQueueItem, rawQueueItemSchema } from "./queue-item-utils.js";
+import { measureQueuePage } from "./queue-page-metrics.js";
 import { normalizeDownloadId } from "./qui-gate.js";
 
 const PAGE_SIZE = 1000;
@@ -57,13 +58,14 @@ async function visitQueuePass(
 	let expectedTotal: number | undefined;
 	let expectedPageSize: number | undefined;
 	for (let page = 1; page <= MAX_PAGES; page++) {
-		const raw: unknown = await client.queue.get({
+		const options = {
 			page,
 			pageSize: PAGE_SIZE,
 			sortKey: "id",
 			sortDirection: "ascending",
 			...(service === "RADARR" ? { includeUnknownMovieItems: true } : {}),
-		});
+		} as const;
+		const raw = await measureQueuePage<unknown>(() => client.queue.get(options));
 		if (!raw || typeof raw !== "object") throw new Error("Queue pagination is unavailable.");
 		const envelope = raw as Record<string, unknown>;
 		const { totalRecords, pageSize } = envelope;
