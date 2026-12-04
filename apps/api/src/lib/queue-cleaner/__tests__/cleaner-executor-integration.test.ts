@@ -134,6 +134,8 @@ function makeConfig(overrides: Partial<QueueCleanerConfig> = {}): QueueCleanerCo
 		maxStrikes: 3,
 		strikeDecayHours: 24,
 		autoImportEnabled: false,
+		autoImportCustomPatterns: null,
+		autoImportNeverPatterns: null,
 		blocklistOnRemove: false,
 		removeFromClient: true,
 		addToBlocklist: true,
@@ -1893,6 +1895,84 @@ describe("executeQueueCleaner — integration", () => {
 		expect(result.message).toContain("Whitelist");
 		expect(result.itemsCleaned).toBe(0);
 		// Under no circumstances should a broken whitelist cause deletions
+		expect(del).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'{"protected":true}',
+		'["not-a-whitelist-rule"]',
+		'[{"type":"unknown","pattern":"stalled"}]',
+	])(
+		"withholds actions for invalid active persisted whitelist %s in every mode",
+		async (whitelistPatterns) => {
+			const del = vi.fn();
+			const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+			const config = makeConfig({ whitelistEnabled: true, whitelistPatterns });
+
+			const preview = await executeEnhancedPreview(app, makeInstance(), config);
+			expect(preview.wouldRemove).toBe(0);
+			expect(preview.errorMessage?.toLowerCase()).toContain("whitelist");
+
+			const dryRun = await executeQueueCleaner(app, makeInstance(), {
+				...config,
+				dryRunMode: true,
+			});
+			expect(dryRun.itemsCleaned).toBe(0);
+			expect(dryRun.status).toBe("error");
+
+			const live = await executeQueueCleaner(app, makeInstance(), config);
+			expect(live.itemsCleaned).toBe(0);
+			expect(live.status).toBe("error");
+			expect(del).not.toHaveBeenCalled();
+		},
+	);
+
+	it("honors the type and text of a stored whitelist rule with a legacy display ID", async () => {
+		const del = vi.fn();
+		const app = makeApp({ get: async () => ({ records: [STALLED_ITEM] }), del });
+		const config = makeConfig({
+			whitelistEnabled: true,
+			whitelistPatterns: JSON.stringify([{ type: "title", pattern: " Stalled.Show ", id: 12 }]),
+		});
+		const result = await executeQueueCleaner(app, makeInstance(), config);
+		expect(result.skippedItems).toEqual([
+			expect.objectContaining({ id: STALLED_ITEM.id, rule: "whitelisted" }),
+		]);
+		expect(del).not.toHaveBeenCalled();
+	});
+
+	it("withholds import and fallback removal for malformed legacy Never patterns", async () => {
+		const item = {
+			...STALLED_ITEM,
+			trackedDownloadState: "importBlocked",
+			statusMessages: [{ title: "Waiting for import", messages: [] }],
+		};
+		const del = vi.fn();
+		const app = makeApp({ get: async () => ({ records: [item] }), del });
+		autoImportMocks.attemptAutoImport.mockReset().mockImplementation(async () => ({
+			attempted: false,
+			success: false,
+			safetyBlocked: true,
+		}));
+		const config = makeConfig({
+			importPendingEnabled: true,
+			autoImportEnabled: true,
+			autoImportSafeOnly: false,
+			autoImportNeverPatterns: '{"protected":true}',
+		});
+
+		const preview = await executeEnhancedPreview(app, makeInstance(), config);
+		expect(preview.wouldRemove).toBe(0);
+		expect(preview.errorMessage?.toLowerCase()).toContain("custom auto-import patterns");
+
+		const dryRun = await executeQueueCleaner(app, makeInstance(), { ...config, dryRunMode: true });
+		expect(dryRun.itemsCleaned).toBe(0);
+		expect(dryRun.status).toBe("error");
+		const live = await executeQueueCleaner(app, makeInstance(), config);
+
+		expect(live.itemsCleaned).toBe(0);
+		expect(live.status).toBe("error");
+		expect(autoImportMocks.attemptAutoImport).not.toHaveBeenCalled();
 		expect(del).not.toHaveBeenCalled();
 	});
 

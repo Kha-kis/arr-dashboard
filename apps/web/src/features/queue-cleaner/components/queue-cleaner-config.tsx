@@ -4,8 +4,8 @@ import {
 	AlertTriangle,
 	ArrowRight,
 	Clock,
-	FileWarning,
 	FileText,
+	FileWarning,
 	Loader2,
 	Pause,
 	Plus,
@@ -437,11 +437,12 @@ const InstanceConfigCard = ({
 		try {
 			// A refetch can change config while the form still holds its original values.
 			const changes = { ...formData };
-			if (changes.autoImportCustomPatterns === patternBaseline.current.autoImportCustomPatterns) {
-				delete changes.autoImportCustomPatterns;
-			}
-			if (changes.autoImportNeverPatterns === patternBaseline.current.autoImportNeverPatterns) {
-				delete changes.autoImportNeverPatterns;
+			for (const field of [
+				"autoImportCustomPatterns",
+				"autoImportNeverPatterns",
+				"whitelistPatterns",
+			] as const) {
+				if (changes[field] === patternBaseline.current[field]) delete changes[field];
 			}
 			const updatedConfig = await updateConfig(config.instanceId, changes);
 			patternBaseline.current = updatedConfig;

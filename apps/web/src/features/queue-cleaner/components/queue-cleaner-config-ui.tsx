@@ -98,21 +98,41 @@ export const WhitelistEditor = ({
 	onChange: (value: string | null) => void;
 }) => {
 	// Parse patterns from JSON string
-	const parsedPatterns: WhitelistPattern[] = (() => {
-		if (!patterns) return [];
+	const parsedPatterns: WhitelistPattern[] | null = (() => {
+		if (patterns == null) return [];
 		try {
-			return JSON.parse(patterns) as WhitelistPattern[];
+			const entries: unknown = JSON.parse(patterns);
+			return Array.isArray(entries) &&
+				entries.every(
+					(p) =>
+						p &&
+						typeof p.pattern === "string" &&
+						WHITELIST_TYPES.some(({ value }) => value === p.type),
+				)
+				? entries
+				: null;
 		} catch {
-			return [];
+			return null;
 		}
 	})();
 
 	const addPattern = () => {
-		// Generate unique ID for stable React key (prevents reconciliation issues)
 		const id = `wp-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-		const newPatterns = [...parsedPatterns, { type: "tracker" as const, pattern: "", id }];
-		onChange(JSON.stringify(newPatterns));
+		onChange(JSON.stringify([...(parsedPatterns ?? []), { type: "tracker", pattern: "", id }]));
 	};
+
+	if (parsedPatterns === null) {
+		return (
+			<div className="space-y-2">
+				<p className="text-sm text-muted-foreground">
+					The saved whitelist could not be read. Enter replacement rules and save to apply them.
+				</p>
+				<Button type="button" variant="secondary" size="sm" onClick={addPattern}>
+					Replace whitelist
+				</Button>
+			</div>
+		);
+	}
 
 	const removePattern = (index: number) => {
 		const newPatterns = parsedPatterns.filter((_, i) => i !== index);
@@ -136,7 +156,10 @@ export const WhitelistEditor = ({
 		<div className="space-y-2">
 			{parsedPatterns.map((p, index) => (
 				// Use pattern's id if available, fallback to content-based key
-				<div key={p.id ?? `${p.type}-${p.pattern}-${index}`} className="flex items-center gap-2">
+				<div
+					key={typeof p.id === "string" ? p.id : `${p.type}-${p.pattern}-${index}`}
+					className="flex items-center gap-2"
+				>
 					<select
 						className="rounded-lg border border-border/50 bg-card/50 px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1"
 						value={p.type}

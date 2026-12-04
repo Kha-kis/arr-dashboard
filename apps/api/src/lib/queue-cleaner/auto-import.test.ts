@@ -6,7 +6,20 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { evaluateAutoImportEligibility as evaluateCurrentAutoImportEligibility } from "./auto-import-policy.js";
 import { AUTO_IMPORT_NEVER_KEYWORDS, AUTO_IMPORT_SAFE_KEYWORDS } from "./constants.js";
+
+const currentPolicyConfig = (overrides: Record<string, unknown> = {}) =>
+	({
+		id: "config-1",
+		autoImportEnabled: true,
+		autoImportMaxAttempts: 3,
+		autoImportCooldownMins: 0,
+		autoImportSafeOnly: true,
+		autoImportCustomPatterns: null,
+		autoImportNeverPatterns: null,
+		...overrides,
+	}) as never;
 
 // Helper to simulate the eligibility check logic
 function evaluateAutoImportEligibility(
@@ -257,5 +270,65 @@ describe("Keyword Arrays", () => {
 		expect(AUTO_IMPORT_NEVER_KEYWORDS).toContain("no video files");
 		expect(AUTO_IMPORT_NEVER_KEYWORDS).toContain("quality not wanted");
 		expect(AUTO_IMPORT_NEVER_KEYWORDS).toContain("password protected");
+	});
+});
+
+describe("Custom auto-import patterns", () => {
+	const now = new Date("2026-12-03T12:00:00Z");
+
+	it("normalizes custom safe and never values using the real policy", () => {
+		const safeConfig = currentPolicyConfig({
+			autoImportCustomPatterns: '["  awaiting review  "]',
+		});
+
+		expect(
+			evaluateCurrentAutoImportEligibility(["Awaiting review"], safeConfig, null, now),
+		).toMatchObject({ eligible: true });
+		expect(
+			evaluateCurrentAutoImportEligibility(
+				["Waiting for import: malformed release"],
+				currentPolicyConfig({ autoImportNeverPatterns: '["  MALFORMED RELEASE  "]' }),
+				null,
+				now,
+			),
+		).toMatchObject({ eligible: false });
+	});
+
+	it.each([
+		{ field: "autoImportCustomPatterns", value: '[""]' },
+		{ field: "autoImportCustomPatterns", value: '["   "]' },
+		{ field: "autoImportNeverPatterns", value: '[""]' },
+		{ field: "autoImportNeverPatterns", value: '["   "]' },
+		{ field: "autoImportCustomPatterns", value: '["usable", 4]' },
+		{ field: "autoImportNeverPatterns", value: '{"never":true}' },
+		{ field: "autoImportCustomPatterns", value: "not-json" },
+	])("fails closed for malformed persisted $field", ({ field, value }) => {
+		const status =
+			field === "autoImportCustomPatterns" ? "An unrelated provider status" : "Waiting for import";
+		const result = evaluateCurrentAutoImportEligibility(
+			[status],
+			currentPolicyConfig({ [field]: value }),
+			null,
+			now,
+		);
+
+		expect(result.eligible).toBe(false);
+	});
+
+	it("treats null and an empty array as explicit clears", () => {
+		for (const value of [null, "[]"]) {
+			const result = evaluateCurrentAutoImportEligibility(
+				["An unrelated provider status"],
+				currentPolicyConfig({
+					autoImportSafeOnly: false,
+					autoImportCustomPatterns: value,
+					autoImportNeverPatterns: value,
+				}),
+				null,
+				now,
+			);
+
+			expect(result.eligible).toBe(true);
+		}
 	});
 });

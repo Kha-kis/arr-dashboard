@@ -1,10 +1,7 @@
-import { loggers } from "../logger.js";
 import type { QueueCleanerConfig, QueueCleanerStrike } from "../prisma.js";
-import { isString, parseJsonArray } from "../utils/json.js";
 import { AUTO_IMPORT_NEVER_KEYWORDS, AUTO_IMPORT_SAFE_KEYWORDS } from "./constants.js";
+import { readProtectivePatterns } from "./pattern-settings.js";
 import { matchesKeywords } from "./queue-item-utils.js";
-
-const log = loggers.queueCleaner;
 
 /**
  * Evaluate if an item is eligible for auto-import.
@@ -20,6 +17,7 @@ export function evaluateAutoImportEligibility(
 	config: QueueCleanerConfig,
 	existingStrike: QueueCleanerStrike | null,
 	now: Date,
+	patterns = readProtectivePatterns(config),
 ): { eligible: boolean; reason: string } {
 	if (!config.autoImportEnabled) {
 		return { eligible: false, reason: "Auto-import disabled" };
@@ -46,40 +44,18 @@ export function evaluateAutoImportEligibility(
 		return { eligible: false, reason: `Cannot auto-import: ${neverMatch}` };
 	}
 
-	const customNeverPatterns = parseJsonArray(
-		config.autoImportNeverPatterns,
-		isString,
-		"autoImportNeverPatterns",
-		log,
-		{ configId: config.id },
-	);
-	if (customNeverPatterns.length > 0) {
-		const customNeverMatch = matchesKeywords(statusTexts, customNeverPatterns);
-		if (customNeverMatch) {
-			return { eligible: false, reason: `Blocked by custom pattern: ${customNeverMatch}` };
-		}
+	if (!patterns.ok) return { eligible: false, reason: patterns.error };
+	const customNeverMatch = matchesKeywords(statusTexts, patterns.never);
+	if (customNeverMatch) {
+		return { eligible: false, reason: `Blocked by custom pattern: ${customNeverMatch}` };
 	}
 
-	if (config.autoImportSafeOnly) {
-		const safeMatch = matchesKeywords(statusTexts, AUTO_IMPORT_SAFE_KEYWORDS);
-
-		let customMatch: string | null = null;
-		if (!safeMatch) {
-			const customPatterns = parseJsonArray(
-				config.autoImportCustomPatterns,
-				isString,
-				"autoImportCustomPatterns",
-				log,
-				{ configId: config.id },
-			);
-			if (customPatterns.length > 0) {
-				customMatch = matchesKeywords(statusTexts, customPatterns);
-			}
-		}
-
-		if (!safeMatch && !customMatch) {
-			return { eligible: false, reason: "No safe pattern matched (safeOnly mode)" };
-		}
+	if (
+		config.autoImportSafeOnly &&
+		!matchesKeywords(statusTexts, AUTO_IMPORT_SAFE_KEYWORDS) &&
+		!matchesKeywords(statusTexts, patterns.safe)
+	) {
+		return { eligible: false, reason: "No safe pattern matched (safeOnly mode)" };
 	}
 
 	return { eligible: true, reason: "Eligible for auto-import" };

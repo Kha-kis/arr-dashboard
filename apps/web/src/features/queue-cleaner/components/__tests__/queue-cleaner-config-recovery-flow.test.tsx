@@ -476,6 +476,43 @@ describe("maintained Queue Cleaner configuration action recovery", () => {
 		},
 	);
 
+	it("saves an unrelated edit without rewriting a disabled legacy whitelist", async () => {
+		configs = [
+			{ ...fixture("source-b"), whitelistEnabled: false, whitelistPatterns: '["legacy"]' },
+		];
+		await show();
+		await waitFor(() => expect(cards()).toHaveLength(1));
+		const card = cards()[0]!;
+		fireEvent.change(interval(card), { target: { value: "17" } });
+		fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()[0]!.body).not.toHaveProperty("whitelistPatterns");
+		expect(configs[0]!.whitelistPatterns).toBe('["legacy"]');
+	});
+
+	it("preserves an unreadable whitelist through an unrelated save until explicitly replaced", async () => {
+		const saved = '{"legacy":true}';
+		configs = [{ ...fixture("source-b"), whitelistEnabled: true, whitelistPatterns: saved }];
+		await show();
+		await screen.findByText(/The saved whitelist could not be read/);
+		const card = cards()[0]!;
+		fireEvent.change(interval(card), { target: { value: "17" } });
+		fireEvent.click(within(card).getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()[0]!.body).not.toHaveProperty("whitelistPatterns");
+		expect(configs[0]!.whitelistPatterns).toBe(saved);
+		fireEvent.click(screen.getByRole("button", { name: "Replace whitelist" }));
+		fireEvent.change(screen.getByPlaceholderText("Enter pattern..."), {
+			target: { value: "protected" },
+		});
+		expect(writes()).toHaveLength(1);
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await waitFor(() => expect(writes()).toHaveLength(2));
+		expect(JSON.parse(configs[0]!.whitelistPatterns!)).toMatchObject([
+			{ type: "tracker", pattern: "protected" },
+		]);
+	});
+
 	it("clears the last never-import entry without resubmitting a malformed saved safe list", async () => {
 		configs = [
 			{

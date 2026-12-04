@@ -35,6 +35,11 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 		allowedFileExtensions: null,
 		removeFromClient: true,
 		addToBlocklist: true,
+		autoImportEnabled: false,
+		autoImportCustomPatterns: null,
+		autoImportNeverPatterns: null,
+		whitelistEnabled: false,
+		whitelistPatterns: null,
 		changeCategoryEnabled: false,
 		lastRunAt: null,
 		createdAt: new Date("2026-01-01T00:00:00Z"),
@@ -151,6 +156,145 @@ describe("Queue Cleaner config routes", () => {
 			expect.objectContaining({
 				data: { fileExtensionAllowlistEnabled: false },
 			}),
+		);
+	});
+
+	it.each([
+		{
+			name: "whitelist",
+			existing: { whitelistEnabled: false, whitelistPatterns: '["bad"]' },
+			patch: { whitelistEnabled: true },
+		},
+		{
+			name: "custom Never patterns",
+			existing: {
+				autoImportEnabled: false,
+				autoImportCustomPatterns: '["waiting for import"]',
+				autoImportNeverPatterns: '["   "]',
+			},
+			patch: { autoImportEnabled: true },
+		},
+	])(
+		"rejects enabling $name when its stored protection data is invalid",
+		async ({ existing, patch }) => {
+			mocks.requireInstance.mockResolvedValue({
+				...instance,
+				queueCleanerConfig: makeConfig(existing),
+			});
+
+			const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+				body: patch,
+			});
+
+			expect(response.statusCode).toBe(400);
+			expect(prisma.queueCleanerConfig.update).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		'[""]',
+		'["   "]',
+		'["ordinary", 3]',
+		'{"type":"title","pattern":"x"}',
+		'["x"]',
+		JSON.stringify([{ type: "title", pattern: "x".repeat(201) }]),
+		JSON.stringify(
+			Array.from({ length: 51 }, (_, index) => ({ type: "title", pattern: `rule-${index}` })),
+		),
+		`["${"x".repeat(10_001)}"]`,
+		JSON.stringify([{ type: "other", pattern: "x" }]),
+		JSON.stringify([{ type: "title", pattern: "   " }]),
+	])("rejects malformed whitelist JSON %s", async (whitelistPatterns) => {
+		const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+			body: { whitelistEnabled: true, whitelistPatterns },
+		});
+
+		expect(response.statusCode).toBe(400);
+		expect(prisma.queueCleanerConfig.update).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'[""]',
+		'["  "]',
+		'["usable", 2]',
+		'{"pattern":"x"}',
+		JSON.stringify(["x".repeat(201)]),
+		JSON.stringify(Array.from({ length: 51 }, (_, index) => `rule-${index}`)),
+		`["${"x".repeat(10_001)}"]`,
+		"not-json",
+	])("rejects malformed custom auto-import patterns %s", async (autoImportCustomPatterns) => {
+		const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+			body: { autoImportCustomPatterns },
+		});
+
+		expect(response.statusCode).toBe(400);
+		expect(prisma.queueCleanerConfig.update).not.toHaveBeenCalled();
+	});
+
+	it("normalizes valid custom lists and supports explicit clear values", async () => {
+		const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+			body: {
+				autoImportCustomPatterns: '["  Awaiting Review  "]',
+				autoImportNeverPatterns: '["  NEEDS CHECK  "]',
+			},
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(prisma.queueCleanerConfig.update).toHaveBeenCalledWith(
+			expect.objectContaining({
+				data: {
+					autoImportCustomPatterns: '["awaiting review"]',
+					autoImportNeverPatterns: '["needs check"]',
+				},
+			}),
+		);
+
+		for (const clearValue of [null, "[]"]) {
+			prisma.queueCleanerConfig.update.mockClear();
+			const cleared = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+				body: { autoImportCustomPatterns: clearValue, whitelistPatterns: clearValue },
+			});
+			expect(cleared.statusCode).toBe(200);
+			expect(prisma.queueCleanerConfig.update).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: { autoImportCustomPatterns: clearValue, whitelistPatterns: clearValue },
+				}),
+			);
+		}
+	});
+
+	it("accepts an unrelated update while a disabled legacy whitelist awaits repair", async () => {
+		mocks.requireInstance.mockResolvedValue({
+			...instance,
+			queueCleanerConfig: makeConfig({ whitelistEnabled: false, whitelistPatterns: '["legacy"]' }),
+		});
+		const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+			body: { intervalMins: 17, whitelistEnabled: false },
+		});
+		expect(response.statusCode).toBe(200);
+		expect(prisma.queueCleanerConfig.update).toHaveBeenCalledWith(
+			expect.objectContaining({ data: { intervalMins: 17, whitelistEnabled: false } }),
+		);
+	});
+
+	it("leaves valid saved custom lists untouched when an unrelated setting changes", async () => {
+		mocks.requireInstance.mockResolvedValue({
+			...instance,
+			queueCleanerConfig: makeConfig({
+				autoImportCustomPatterns: '["existing safe"]',
+				autoImportNeverPatterns: '["existing never"]',
+				whitelistEnabled: true,
+				whitelistPatterns: '[{"type":"title","pattern":"existing whitelist"}]',
+			}),
+		});
+
+		const response = await injectAuthenticated("PATCH", "/queue-cleaner/configs/arr-1", {
+			body: { minQueueAgeMins: 15 },
+		});
+
+		expect(response.statusCode).toBe(200);
+		expect(prisma.queueCleanerConfig.update).toHaveBeenCalledWith(
+			expect.objectContaining({ data: { minQueueAgeMins: 15 } }),
 		);
 	});
 
