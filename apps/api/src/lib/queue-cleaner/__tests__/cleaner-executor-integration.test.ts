@@ -155,10 +155,11 @@ async function executeQueueCleaner(
 	app: FastifyInstance,
 	instance: ServiceInstance,
 	config: QueueCleanerConfig,
+	logId?: string,
 ) {
 	const findConfig = app.prisma.queueCleanerConfig.findUnique;
 	if (vi.isMockFunction(findConfig)) findConfig.mockResolvedValue(config);
-	return executeQueueCleanerReal(app, instance, config);
+	return executeQueueCleanerReal(app, instance, config, logId);
 }
 
 /**
@@ -236,6 +237,87 @@ function makeApp(queueBehavior: {
 }
 
 afterEach(closeScopedWriteFixtures);
+
+describe("per-clean page measurements", () => {
+	it("keeps an overlapping failure separate from the successful two-pass observation", async () => {
+		const info = vi.spyOn(loggers.queueCleaner, "info").mockImplementation(() => {});
+		let resume!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		let entered!: () => void;
+		const started = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const get = vi.fn(async () => {
+			entered();
+			await pending;
+			return { records: [] };
+		});
+		const del = vi.fn();
+		const first = executeQueueCleaner(
+			makeApp({ get, del }),
+			makeInstance(),
+			makeConfig(),
+			"first-log",
+		);
+		try {
+			await started;
+			const failure = await executeQueueCleaner(
+				makeApp({
+					get: async () => {
+						throw new Error("rejected page");
+					},
+					del,
+				}),
+				makeInstance({ id: "other-instance" }),
+				makeConfig(),
+				"second-log",
+			);
+			expect(failure.status).toBe("error");
+			resume();
+			expect((await first).status).toBe("completed");
+			expect(info.mock.calls.map(([fields]) => fields)).toEqual([
+				{
+					logId: "second-log",
+					queuePageAttempts: 1,
+					queuePageFailures: 1,
+					queuePageCallMs: expect.any(Number),
+				},
+				{
+					logId: "first-log",
+					queuePageAttempts: 2,
+					queuePageFailures: 0,
+					queuePageCallMs: expect.any(Number),
+				},
+			]);
+			expect(get).toHaveBeenCalledTimes(2);
+			expect(del).not.toHaveBeenCalled();
+		} finally {
+			resume();
+			await first;
+			info.mockRestore();
+		}
+	});
+
+	it("counts no page for an early exit and no rejected call for an invalid response", async () => {
+		const info = vi.spyOn(loggers.queueCleaner, "info").mockImplementation(() => {});
+		try {
+			const get = vi.fn(async () => ({ records: [], totalRecords: 10 }));
+			const app = makeApp({ get, del: vi.fn() });
+			const invalid = makeConfig({ whitelistEnabled: true, whitelistPatterns: "{" });
+			expect((await executeQueueCleaner(app, makeInstance(), invalid)).status).toBe("error");
+			expect((await executeQueueCleaner(app, makeInstance(), makeConfig())).status).toBe("error");
+			expect(get).toHaveBeenCalledTimes(1);
+			expect(info.mock.calls.map(([fields]) => fields)).toEqual([
+				{ queuePageAttempts: 0, queuePageFailures: 0, queuePageCallMs: 0 },
+				{ queuePageAttempts: 1, queuePageFailures: 0, queuePageCallMs: expect.any(Number) },
+			]);
+		} finally {
+			info.mockRestore();
+		}
+	});
+});
 
 describe("executeQueueCleaner — integration", () => {
 	const STALLED_ITEM = {

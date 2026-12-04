@@ -817,6 +817,7 @@ describe("cleaner produces shared tracked import operations", () => {
 	});
 	it("retains later eligible sources when the per-run import budget is exhausted", async () => {
 		const f = await automaticCleanerFixture();
+		const info = vi.spyOn(loggers.queueCleaner, "info");
 		const config = await prisma.queueCleanerConfig.update({
 			where: { id: f.config.id },
 			data: { maxRemovalsPerRun: 100 },
@@ -850,6 +851,14 @@ describe("cleaner produces shared tracked import operations", () => {
 		const result = await executeQueueCleaner(f.app, f.instance, config);
 		expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
 		expect(result.skippedItems.find((item) => item.id === 11)?.reason).toContain("import budget");
+		expect(info).toHaveBeenCalledWith(
+			{
+				queuePageAttempts: vi.mocked(f.client.queue.get).mock.calls.length,
+				queuePageFailures: 0,
+				queuePageCallMs: expect.any(Number),
+			},
+			"Queue Cleaner page calls at clean settlement",
+		);
 		expect(f.post).toHaveBeenCalledTimes(10);
 		expect(f.remove).not.toHaveBeenCalled();
 		expect(await prisma.arrImportOperation.count({ where: { userId: "owner" } })).toBe(10);
