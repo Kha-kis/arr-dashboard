@@ -770,8 +770,9 @@ describe("actual Fastify native runtime Prisma adoption", () => {
 					   const result=await original(query);
 					   if(slow){
 					    Atomics.store(words,3,target.client.inTransaction?1:0);
-					    const began=Date.now();Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5800);
-					    Atomics.store(words,1,Date.now()-began);
+					    const began=performance.now();const deadline=began+5800;const wait=new Int32Array(new SharedArrayBuffer(4));
+					    while(performance.now()<deadline)Atomics.wait(wait,0,0,Math.max(1,Math.ceil(deadline-performance.now())));
+					    Atomics.store(words,1,Math.floor(performance.now()-began));
 					    Atomics.store(words,6,target.client.inTransaction?1:0);
 					   }return result;
 					  };
@@ -805,6 +806,9 @@ describe("actual Fastify native runtime Prisma adoption", () => {
 			);
 			expect(Atomics.load(new Int32Array(witness), 0), JSON.stringify(failed)).toBe(1);
 			expect(Atomics.load(new Int32Array(witness), 1)).toBeGreaterThanOrEqual(5800);
+			expect(Atomics.load(new Int32Array(witness), 2)).toBe(1);
+			expect(Atomics.load(new Int32Array(witness), 3)).toBe(1);
+			expect(Atomics.load(new Int32Array(witness), 6)).toBe(1);
 			expect(workers[0]!.threadId).toBe(-1);
 			const observer = new Database(path, { readonly: true });
 			try {
