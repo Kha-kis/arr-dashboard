@@ -1,0 +1,60 @@
+name: SQLite file allocation measurement
+
+on:
+  push:
+    branches: [diagnostic/sqlite-layout-6a76faab-20261203]
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite:
+    name: Measured SQLite lane ${{ matrix.lane }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3, 4]
+    steps:
+      - name: Check out diagnostic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Isolate diagnostic inputs and verify product
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 6a76faab4ce6f784576d454386f13692b8e56189
+          cp -R .github/diagnostics/sqlite-layout "$RUNNER_TEMP/sqlite-layout"
+          git checkout --detach 6a76faab4ce6f784576d454386f13692b8e56189
+          test "$(git rev-parse 'HEAD^{tree}')" = 35aae81b09c1ac3b897002db717d8486d971671a
+          test -z "$(git status --porcelain)"
+          echo "Runner image: $ImageOS $ImageVersion"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify discovery and run native SQLite lane
+        env:
+          ARR_API_TEST_WORKERS: "1"
+          LANE: ${{ matrix.lane }}
+        run: python3 "$RUNNER_TEMP/sqlite-layout/run.py" "$LANE"
+
+      - name: Retain file and case outcomes
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sqlite-lane-${{ matrix.lane }}
+          path: ${{ runner.temp }}/sqlite-receipt.json
+          if-no-files-found: error
+          retention-days: 7
