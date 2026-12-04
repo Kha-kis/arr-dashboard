@@ -770,6 +770,102 @@ describe("CleanupRuleDialog", () => {
 	// Edit mode
 	// ================================================================
 
+	describe("standalone Size rules", () => {
+		it("keeps the in-progress parameters across type switches and submits only their current values", () => {
+			const onSave = vi.fn();
+			renderDialog({ onSave });
+
+			fireEvent.change(screen.getByRole("textbox", { name: "Rule Name" }), {
+				target: { value: "Small files" },
+			});
+			fireEvent.click(screen.getByRole("button", { name: "File Properties" }));
+			const sizeType = screen.getByRole("button", { name: /^Size Flag/ });
+			fireEvent.click(sizeType);
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue("greater_than");
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(50);
+
+			fireEvent.change(screen.getByRole("combobox", { name: "Operator" }), {
+				target: { value: "less_than" },
+			});
+			fireEvent.change(screen.getByRole("spinbutton", { name: "Size (GB)" }), {
+				target: { value: "17" },
+			});
+			fireEvent.click(screen.getByRole("button", { name: /^Age Flag/ }));
+			expect(screen.queryByRole("spinbutton", { name: "Size (GB)" })).not.toBeInTheDocument();
+			fireEvent.click(screen.getByRole("button", { name: "Add Rule" }));
+			expect(onSave.mock.calls[0]?.[0]).toMatchObject({
+				ruleType: "age",
+				parameters: { field: "arrAddedAt", operator: "older_than", days: 180 },
+			});
+			fireEvent.click(sizeType);
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue("less_than");
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(17);
+
+			fireEvent.click(screen.getByRole("button", { name: "Add Rule" }));
+			const payload = onSave.mock.calls[1]?.[0];
+			expect(payload).toMatchObject({ name: "Small files", ruleType: "size" });
+			expect(payload.parameters).toEqual({ operator: "less_than", sizeGb: 17 });
+			expect(createCleanupRuleSchema.safeParse(payload).success).toBe(true);
+		});
+
+		it("discards canceled edits and reloads the parameters returned after saving", () => {
+			const editRule = makeEditRule({
+				ruleType: "size",
+				parameters: { operator: "less_than", sizeGb: 25.5 },
+			});
+			const onSave = vi.fn();
+			const onOpenChange = vi.fn();
+			const props = { editRule, onSave, onOpenChange, isSaving: false };
+			const { rerender } = renderDialog(props);
+
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue("less_than");
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(25.5);
+			fireEvent.change(screen.getByRole("combobox", { name: "Operator" }), {
+				target: { value: "greater_than" },
+			});
+			fireEvent.change(screen.getByRole("spinbutton", { name: "Size (GB)" }), {
+				target: { value: "33" },
+			});
+			fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+			expect(onOpenChange).toHaveBeenLastCalledWith(false);
+			expect(onSave).not.toHaveBeenCalled();
+
+			rerender(<CleanupRuleDialog {...props} open={false} />);
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue("less_than");
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(25.5);
+
+			fireEvent.change(screen.getByRole("combobox", { name: "Operator" }), {
+				target: { value: "greater_than" },
+			});
+			fireEvent.change(screen.getByRole("spinbutton", { name: "Size (GB)" }), {
+				target: { value: "33" },
+			});
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			const parameters = onSave.mock.calls[0]?.[0].parameters;
+			expect(parameters).toEqual({ operator: "greater_than", sizeGb: 33 });
+
+			rerender(<CleanupRuleDialog {...props} open={false} />);
+			rerender(<CleanupRuleDialog {...props} editRule={{ ...editRule, parameters }} open />);
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue("greater_than");
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(33);
+		});
+
+		it.each([
+			{ saved: {}, expected: { operator: "greater_than", sizeGb: 50 } },
+			{ saved: { operator: "less_than" }, expected: { operator: "less_than", sizeGb: 50 } },
+			{ saved: { sizeGb: 32 }, expected: { operator: "greater_than", sizeGb: 32 } },
+		])("fills omitted legacy parameters independently ($saved)", ({ saved, expected }) => {
+			const onSave = vi.fn();
+			renderDialog({ editRule: makeEditRule({ ruleType: "size", parameters: saved }), onSave });
+
+			expect(screen.getByRole("combobox", { name: "Operator" })).toHaveValue(expected.operator);
+			expect(screen.getByRole("spinbutton", { name: "Size (GB)" })).toHaveValue(expected.sizeGb);
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			expect(onSave.mock.calls[0]?.[0].parameters).toEqual(expected);
+		});
+	});
+
 	describe("edit mode", () => {
 		it("renders the dialog title for edit mode", () => {
 			renderDialog({ editRule: makeEditRule() });
