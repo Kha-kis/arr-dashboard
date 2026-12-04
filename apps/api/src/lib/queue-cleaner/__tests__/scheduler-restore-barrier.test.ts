@@ -148,6 +148,12 @@ describe("queue cleaner background restore barrier", () => {
 			expect(mocks.executeQueueCleaner).toHaveBeenCalledTimes(1);
 
 			await vi.advanceTimersByTimeAsync(MAX_CLEAN_DURATION_MS - 1);
+			expect(mocks.executeQueueCleaner).toHaveBeenCalledWith(
+				app,
+				instance,
+				expect.anything(),
+				"log-1",
+			);
 			expect(currentMessage).toBeNull();
 			await vi.advanceTimersByTimeAsync(1);
 			await vi.waitFor(() => expect(currentMessage).toContain("has not produced a final result"));

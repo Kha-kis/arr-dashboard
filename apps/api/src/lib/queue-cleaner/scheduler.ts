@@ -693,7 +693,7 @@ class QueueCleanerScheduler {
 		try {
 			const execution = this.trackWork(
 				withIndependentCleanupOperationGuard(() =>
-					executeQueueCleaner(app, config.instance, config),
+					executeQueueCleaner(app, config.instance, config, logEntry.id),
 				),
 			);
 			this.activeCleanerExecutions.set(instanceId, execution);

@@ -51,6 +51,7 @@ import {
 	readCompleteQueue,
 	readCurrentQueueItem,
 } from "./queue-observation.js";
+import { withQueuePageMetrics } from "./queue-page-metrics.js";
 import { normalizeDownloadId, resolveQuiAwareGateReasons } from "./qui-gate.js";
 import {
 	isUnsafeRetainedTorrentPolicy,
@@ -434,7 +435,16 @@ export type {
  * 5. In dry-run mode, returns preview without removing
  * 6. In live mode, removes matched items from the queue
  */
-export async function executeQueueCleaner(
+export function executeQueueCleaner(
+	app: FastifyInstance,
+	instance: ServiceInstance,
+	config: QueueCleanerConfig,
+	logId?: string,
+): Promise<CleanerResult> {
+	return withQueuePageMetrics(() => runQueueCleaner(app, instance, config), logId);
+}
+
+async function runQueueCleaner(
 	app: FastifyInstance,
 	instance: ServiceInstance,
 	config: QueueCleanerConfig,
