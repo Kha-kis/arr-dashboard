@@ -262,8 +262,20 @@ async function automaticServiceFixture(
 	});
 	const item = { ...f.item, movieId: undefined, ...service.media };
 	vi.spyOn(client.queue, "get").mockImplementation(
-		async (options?: { page?: number }) =>
-			({ page: options?.page ?? 1, pageSize: 1000, totalRecords: 1, records: [item] }) as never,
+		async (options?: { page?: number; includeEpisode?: boolean }) => {
+			const row =
+				service.service === "SONARR" && options?.includeEpisode
+					? {
+							...item,
+							episode: {
+								id: service.media.episodeId,
+								seriesId: service.media.seriesId,
+								airDateUtc: "2020-01-01T00:00:00Z",
+							},
+						}
+					: item;
+			return { page: options?.page ?? 1, pageSize: 1000, totalRecords: 1, records: [row] } as never;
+		},
 	);
 	if (!(client instanceof LidarrClient))
 		vi.spyOn(client.queue, "getById").mockResolvedValue(item as never);
@@ -372,6 +384,34 @@ describe("Cleaner preview models attempted imports without removal authority", (
 		expect(f.post).toHaveBeenCalledOnce();
 		expect(f.remove).toHaveBeenCalledOnce();
 		expect(f.remove).toHaveBeenCalledWith(43, expect.anything());
+	});
+	it("retains a SONARR import when the requested episode expansion is missing", async () => {
+		const f = await automaticServiceFixture(automaticServices[0]);
+		const queue = vi.mocked(f.client.queue.get);
+		queue.mockResolvedValue({
+			page: 1,
+			pageSize: 1000,
+			totalRecords: 1,
+			records: [f.item],
+		} as never);
+		const before = await journal();
+		const preview = await executeEnhancedPreview(f.app, f.instance, f.config);
+		expect(preview).toMatchObject({
+			wouldImport: 0,
+			wouldRemove: 0,
+			previewItems: [{ id: 42, action: "skip", rule: "source_retained" }],
+		});
+		expect(await f.run()).toMatchObject({
+			status: "partial",
+			itemsCleaned: 0,
+			skippedItems: [
+				{ id: 42, rule: "source_retained", reason: expect.stringContaining("episode air-date") },
+			],
+		});
+		expect(queue).toHaveBeenCalledWith(expect.objectContaining({ includeEpisode: true }));
+		expect(await journal()).toEqual(before);
+		expect(f.post).not.toHaveBeenCalled();
+		expect(f.remove).not.toHaveBeenCalled();
 	});
 	it.each(automaticServices)(
 		"previews $service import attempts without writing",

@@ -220,6 +220,8 @@ export const RULE_LABELS: Record<string, string> = {
 	import_blocked: "Import Blocked",
 	disallowed_file_extension: "Disallowed File Type",
 	file_policy_deferred: "File Check Deferred",
+	future_episode: "Future Episode",
+	source_retained: "Source Retained",
 	whitelisted: "Whitelisted",
 	healthy: "Healthy",
 	too_young: "Too New",

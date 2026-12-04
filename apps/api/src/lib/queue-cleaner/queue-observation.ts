@@ -1,12 +1,22 @@
 import { createHash } from "node:crypto";
 import type { QueueCapableClient } from "../arr/client-factory.js";
+import { queueDownloadKey } from "./import-receipt.js";
 import { type RawQueueItem, rawQueueItemSchema } from "./queue-item-utils.js";
 import { normalizeDownloadId } from "./qui-gate.js";
+import {
+	type SonarrQueueOptions,
+	sonarrPolicyEvidenceFingerprint,
+} from "./sonarr-source-policy.js";
 
 const PAGE_SIZE = 1000;
 const MAX_PAGES = 100;
 
-type ObservedQueueItem = RawQueueItem & { id: number };
+export type ObservedQueueItem = RawQueueItem & { id: number };
+
+export type SonarrSourceQueueObservation = {
+	target: ObservedQueueItem;
+	siblings: ObservedQueueItem[];
+};
 
 function parseItem(value: unknown): ObservedQueueItem {
 	const parsed = rawQueueItemSchema.safeParse(value);
@@ -20,30 +30,69 @@ function parseItem(value: unknown): ObservedQueueItem {
 export async function readCompleteQueue(
 	client: QueueCapableClient,
 	service: string,
+	sonarrOptions?: SonarrQueueOptions,
 ): Promise<ObservedQueueItem[]> {
 	const records: ObservedQueueItem[] = [];
-	await readWitnessedQueue(client, service, (item) => records.push(item));
+	await readWitnessedQueue(client, service, (item) => records.push(item), sonarrOptions);
 	return records;
+}
+
+/** Witness the full Sonarr queue while retaining only one candidate's source rows. */
+export async function readSonarrSourceQueue(
+	client: QueueCapableClient,
+	targetId: number,
+	targetDownloadKey: string | null,
+	sonarrOptions: SonarrQueueOptions,
+): Promise<SonarrSourceQueueObservation | undefined> {
+	if (!Number.isSafeInteger(targetId) || targetId <= 0 || !targetDownloadKey) {
+		throw new Error("Sonarr source identity is unavailable; cleanup deferred.");
+	}
+	let target: ObservedQueueItem | undefined;
+	const siblings: ObservedQueueItem[] = [];
+	await readWitnessedQueue(
+		client,
+		"SONARR",
+		(item) => {
+			if (queueDownloadKey(item) !== targetDownloadKey) return;
+			siblings.push(item);
+			if (item.id === targetId) target = item;
+		},
+		sonarrOptions,
+	);
+	if (!target) return undefined;
+	siblings.sort((left, right) => left.id - right.id);
+	return { target, siblings };
 }
 
 async function readWitnessedQueue(
 	client: QueueCapableClient,
 	service: string,
 	collect: (item: ObservedQueueItem) => void,
+	sonarrOptions?: SonarrQueueOptions,
 ): Promise<void> {
 	const firstIdentities: Array<[number, string | null]> = [];
-	await visitQueuePass(client, service, (item) => {
-		firstIdentities.push([item.id, queueItemFingerprint(item)]);
-	});
+	await visitQueuePass(
+		client,
+		service,
+		(item) => {
+			firstIdentities.push([item.id, observationFingerprint(item, service, sonarrOptions)]);
+		},
+		sonarrOptions,
+	);
 	let position = 0;
 	let changed = false;
 	// Finish the second pass even after a mismatch so every page still gets validated.
-	await visitQueuePass(client, service, (item) => {
-		const identity = firstIdentities[position++];
-		const fingerprint = queueItemFingerprint(item);
-		if (identity?.[0] !== item.id || identity[1] !== fingerprint) changed = true;
-		collect(item);
-	});
+	await visitQueuePass(
+		client,
+		service,
+		(item) => {
+			const identity = firstIdentities[position++];
+			const fingerprint = observationFingerprint(item, service, sonarrOptions);
+			if (identity?.[0] !== item.id || identity[1] !== fingerprint) changed = true;
+			collect(item);
+		},
+		sonarrOptions,
+	);
 	if (changed || position !== firstIdentities.length)
 		throw new Error("Queue changed between observations; cleanup deferred.");
 }
@@ -52,6 +101,7 @@ async function visitQueuePass(
 	client: QueueCapableClient,
 	service: string,
 	visit: (item: ObservedQueueItem) => void,
+	sonarrOptions?: SonarrQueueOptions,
 ): Promise<void> {
 	const ids = new Set<number>();
 	let expectedTotal: number | undefined;
@@ -62,6 +112,7 @@ async function visitQueuePass(
 			pageSize: PAGE_SIZE,
 			sortKey: "id",
 			sortDirection: "ascending",
+			...(service === "SONARR" ? sonarrOptions : {}),
 			...(service === "RADARR" ? { includeUnknownMovieItems: true } : {}),
 		});
 		if (!raw || typeof raw !== "object") throw new Error("Queue pagination is unavailable.");
@@ -101,6 +152,18 @@ async function visitQueuePass(
 		if (ids.size === total) return;
 	}
 	throw new Error("Queue observation did not complete; cleanup deferred.");
+}
+
+function observationFingerprint(
+	item: RawQueueItem,
+	service: string,
+	sonarrOptions?: SonarrQueueOptions,
+): string | null {
+	const identity = queueItemFingerprint(item);
+	if (identity === null) return null;
+	return service === "SONARR" && sonarrOptions
+		? `${identity}:${sonarrPolicyEvidenceFingerprint(item)}`
+		: identity;
 }
 
 /** ARR queue IDs can be reused. This is identity evidence, never a display-title match. */

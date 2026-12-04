@@ -18,7 +18,7 @@ import {
 	withIndependentCleanupOperationGuard,
 } from "../library-cleanup/cleanup-maintenance-gate.js";
 import { loggers } from "../logger.js";
-import type { QueueCleanerConfig, ServiceInstance } from "../prisma.js";
+import { Prisma, type QueueCleanerConfig, type ServiceInstance } from "../prisma.js";
 import { getErrorMessage } from "../utils/error-message.js";
 import { attemptAutoImport, evaluateAutoImportEligibility } from "./auto-import-handler.js";
 import { calculateQueueSummary, generateDetailedReason } from "./cleaner-formatters.js";
@@ -50,6 +50,7 @@ import {
 	queueItemFingerprint,
 	readCompleteQueue,
 	readCurrentQueueItem,
+	readSonarrSourceQueue,
 } from "./queue-observation.js";
 import { normalizeDownloadId, resolveQuiAwareGateReasons } from "./qui-gate.js";
 import {
@@ -61,6 +62,15 @@ import {
 	shouldSkipByProfileFilter,
 	shouldSkipByTagFilter,
 } from "./rule-evaluators.js";
+import {
+	evaluateSonarrQueuePolicies,
+	evaluateSonarrSourcePolicy,
+	hasActiveSonarrTagLabelWhitelist,
+	readSonarrTagLabels,
+	sonarrItemWithParentFields,
+	sonarrQueueOptions,
+	sonarrSourceEvidenceFingerprint,
+} from "./sonarr-source-policy.js";
 import {
 	queueCleanerSqliteDiagnosticsFrom,
 	runQueueCleanerSqliteTransaction,
@@ -75,6 +85,7 @@ const log = loggers.queueCleaner;
 
 type RevalidationStage =
 	| "connection"
+	| "configuration"
 	| "queue-observation"
 	| "import-receipts"
 	| "file-policy"
@@ -89,6 +100,27 @@ function revalidationFailureCategory(error: unknown) {
 		// An opaque error may not support inspection. Keep the same deferral.
 	}
 	return "unavailable";
+}
+
+// Scheduler reads may include the related instance. Compare the same persisted
+// settings in both reads, including the config identity and revision.
+const configFields = Object.values(Prisma.QueueCleanerConfigScalarFieldEnum);
+
+function configFingerprint(config: QueueCleanerConfig): string {
+	return JSON.stringify(configFields.map((field) => config[field]));
+}
+
+async function readSonarrTagLabelMap(
+	client: QueueCapableClient,
+	patterns: WhitelistPattern[],
+): Promise<ReadonlyMap<number, string> | null> {
+	if (!hasActiveSonarrTagLabelWhitelist(patterns)) return null;
+	try {
+		const sonarr = client as QueueCapableClient & { tag: { getAll(): Promise<unknown> } };
+		return readSonarrTagLabels(await sonarr.tag.getAll());
+	} catch {
+		return null;
+	}
 }
 
 const IMPORT_PREVIEW_DETAIL =
@@ -148,13 +180,15 @@ function isEligibleForFilePolicy(
 	isSonarr: boolean,
 	whitelistPatterns: WhitelistPattern[],
 ): boolean {
+	const policyItem = isSonarr ? sonarrItemWithParentFields(item, config) : item;
 	const added = parseDate(item.added);
 	if (added) {
 		const ageMins = (now.getTime() - added.getTime()) / (60 * 1000);
 		if (ageMins < config.minQueueAgeMins) return false;
 	}
-	if (shouldSkipByTagFilter(item, config) || shouldSkipByProfileFilter(item, config)) return false;
-	if (isSonarr && config.skipFutureEpisodes && isFutureEpisode(item, now)) return false;
+	if (shouldSkipByTagFilter(policyItem, config) || shouldSkipByProfileFilter(policyItem, config))
+		return false;
+	if (isSonarr && config.skipFutureEpisodes && isFutureEpisode(policyItem, now)) return false;
 	if (whitelistPatterns.length > 0 && checkWhitelist(item, whitelistPatterns).matched) return false;
 	return true;
 }
@@ -469,6 +503,8 @@ async function executeQueueCleanerWithGuard(
 ): Promise<CleanerResult> {
 	const client = app.arrClientFactory.create(instance) as QueueCapableClient;
 	const now = new Date();
+	const isSonarr = instance.service === "SONARR";
+	const initialConfigFingerprint = isSonarr ? configFingerprint(config) : null;
 	let allowedFileExtensions: string[] = [];
 
 	// Invalid active protection must stop the run before strikes, imports, or removal fallback.
@@ -542,9 +578,10 @@ async function executeQueueCleanerWithGuard(
 	// Fetch queue
 	// For Radarr, include items that can't be matched to a known movie —
 	// these are often the stuck import-error items users report.
+	const sonarrOptions = isSonarr ? sonarrQueueOptions(config, whitelistPatterns) : undefined;
 	let queueRecords: Array<RawQueueItem & { id: number }>;
 	try {
-		queueRecords = await readCompleteQueue(client, instance.service);
+		queueRecords = await readCompleteQueue(client, instance.service, sonarrOptions);
 	} catch (error) {
 		const message = getErrorMessage(error, "Unknown error");
 		return {
@@ -746,7 +783,18 @@ async function executeQueueCleanerWithGuard(
 		allowedFileExtensions,
 	);
 
-	const isSonarr = instance.service === "SONARR";
+	const initialSonarrTagLabels = isSonarr
+		? await readSonarrTagLabelMap(client, whitelistPatterns)
+		: null;
+	const initialSonarrPolicy = isSonarr
+		? evaluateSonarrQueuePolicies(
+				queueRecords,
+				config,
+				whitelistPatterns,
+				now,
+				initialSonarrTagLabels,
+			)
+		: null;
 
 	for (const item of queueRecords) {
 		const id = typeof item.id === "number" ? item.id : 0;
@@ -756,6 +804,19 @@ async function executeQueueCleanerWithGuard(
 
 		queueItemIds.add(idStr);
 		if (importProtectedIds.has(id)) continue;
+		const sonarrSourcePolicy = initialSonarrPolicy?.policyByItemId.get(id);
+		if (sonarrSourcePolicy && sonarrSourcePolicy.status !== "eligible") {
+			if (sonarrSourcePolicy.status === "unavailable") safetyDeferrals++;
+			skipped.push({
+				id,
+				title,
+				reason: sonarrSourcePolicy.reason,
+				rule:
+					sonarrSourcePolicy.status === "protected" ? sonarrSourcePolicy.rule : "source_retained",
+			});
+			continue;
+		}
+		const policyItem = isSonarr ? sonarrItemWithParentFields(item, config) : item;
 
 		// Age guard
 		if (added) {
@@ -766,12 +827,15 @@ async function executeQueueCleanerWithGuard(
 		}
 
 		// Tag/profile pre-filters (skip items that don't match)
-		if (shouldSkipByTagFilter(item, config) || shouldSkipByProfileFilter(item, config)) {
+		if (
+			shouldSkipByTagFilter(policyItem, config) ||
+			shouldSkipByProfileFilter(policyItem, config)
+		) {
 			continue;
 		}
 
 		// Skip future episodes (Sonarr only)
-		if (isSonarr && config.skipFutureEpisodes && isFutureEpisode(item, now)) {
+		if (isSonarr && config.skipFutureEpisodes && isFutureEpisode(policyItem, now)) {
 			skipped.push({
 				id,
 				title,
@@ -877,9 +941,32 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
+			if (isSonarr) {
+				stage = "configuration";
+				const latestConfig = await app.prisma.queueCleanerConfig.findUnique({
+					where: { instanceId: instance.id },
+				});
+				if (!latestConfig || configFingerprint(latestConfig) !== initialConfigFingerprint) {
+					skipped.push({
+						...candidate,
+						reason: "Sonarr settings changed or are unavailable; action deferred.",
+					});
+					return defer();
+				}
+			}
 			stage = "queue-observation";
 			const observed = queueItemMap.get(candidate.id);
-			const current = await readCurrentQueueItem(client, instance.service, candidate.id);
+			const currentSourceObservation = sonarrOptions
+				? await readSonarrSourceQueue(
+						client,
+						candidate.id,
+						observed ? queueDownloadKey(observed) : null,
+						sonarrOptions,
+					)
+				: null;
+			const current = sonarrOptions
+				? currentSourceObservation?.target
+				: await readCurrentQueueItem(client, instance.service, candidate.id);
 			if (
 				!observed ||
 				!current ||
@@ -891,6 +978,41 @@ async function executeQueueCleanerWithGuard(
 					reason: "Queue target identity changed or is unavailable; action deferred.",
 				});
 				return defer();
+			}
+			if (currentSourceObservation) {
+				const currentTagLabels = await readSonarrTagLabelMap(client, whitelistPatterns);
+				const currentSourceKey = queueDownloadKey(current);
+				const initialEvidence = currentSourceKey
+					? initialSonarrPolicy?.evidenceBySourceKey.get(currentSourceKey)
+					: undefined;
+				const currentEvidence = sonarrSourceEvidenceFingerprint(
+					currentSourceObservation.siblings,
+					currentSourceKey,
+					currentTagLabels,
+					whitelistPatterns,
+				);
+				if (!initialEvidence || currentEvidence !== initialEvidence) {
+					skipped.push({
+						...candidate,
+						reason: "Sonarr source membership or protective evidence changed; action deferred.",
+					});
+					return defer();
+				}
+				const currentSourcePolicy = evaluateSonarrSourcePolicy(
+					currentSourceObservation.siblings,
+					currentSourceKey,
+					config,
+					patterns.whitelistPatterns,
+					new Date(),
+					currentTagLabels,
+				);
+				if (currentSourcePolicy.status !== "eligible") {
+					skipped.push({
+						...candidate,
+						reason: currentSourcePolicy.reason,
+					});
+					return defer();
+				}
 			}
 			stage = "import-receipts";
 			const currentTime = new Date();
@@ -1613,7 +1735,11 @@ export async function executeEnhancedPreview(
 	let queueRecords: Array<RawQueueItem & { id: number }>;
 
 	try {
-		queueRecords = await readCompleteQueue(client, instance.service);
+		queueRecords = await readCompleteQueue(
+			client,
+			instance.service,
+			instance.service === "SONARR" ? sonarrQueueOptions(config, whitelistPatterns) : undefined,
+		);
 	} catch (error) {
 		const errorMessage = getErrorMessage(error, "Unknown error");
 		log.warn(
@@ -1655,6 +1781,18 @@ export async function executeEnhancedPreview(
 	const previewItems: EnhancedPreviewItem[] = [];
 	const ruleSummary: Record<string, number> = {};
 	const isSonarrPreview = instance.service === "SONARR";
+	const sonarrPreviewTagLabels = isSonarrPreview
+		? await readSonarrTagLabelMap(client, whitelistPatterns)
+		: null;
+	const sonarrPreviewPolicy = isSonarrPreview
+		? evaluateSonarrQueuePolicies(
+				queueRecords,
+				config,
+				whitelistPatterns,
+				now,
+				sonarrPreviewTagLabels,
+			)
+		: null;
 	const filePolicyResults = await evaluateFilePolicyForEligibleItems(
 		app,
 		instance,
@@ -1699,6 +1837,33 @@ export async function executeEnhancedPreview(
 		const size = typeof item.size === "number" ? item.size : 0;
 		const sizeleft = typeof item.sizeleft === "number" ? item.sizeleft : 0;
 		const progress = size > 0 ? Math.round(((size - sizeleft) / size) * 100) : 0;
+		const sonarrSourcePolicy = sonarrPreviewPolicy?.policyByItemId.get(id);
+		if (sonarrSourcePolicy && sonarrSourcePolicy.status !== "eligible") {
+			const rule =
+				sonarrSourcePolicy.status === "protected" ? sonarrSourcePolicy.rule : "source_retained";
+			ruleSummary[rule] = (ruleSummary[rule] ?? 0) + 1;
+			previewItems.push({
+				id,
+				title,
+				action: rule === "whitelisted" ? "whitelist" : "skip",
+				rule,
+				reason: sonarrSourcePolicy.reason,
+				detailedReason:
+					"A Sonarr shared download is retained because an affected sibling is protected or its current safety evidence is unavailable.",
+				queueAge: ageMins,
+				size,
+				sizeleft,
+				progress,
+				protocol: typeof item.protocol === "string" ? item.protocol : undefined,
+				indexer: typeof item.indexer === "string" ? item.indexer : undefined,
+				downloadClient: typeof item.downloadClient === "string" ? item.downloadClient : undefined,
+				status:
+					typeof item.trackedDownloadStatus === "string" ? item.trackedDownloadStatus : undefined,
+				downloadId: typeof item.downloadId === "string" ? item.downloadId : undefined,
+			});
+			continue;
+		}
+		const policyItem = isSonarrPreview ? sonarrItemWithParentFields(item, config) : item;
 
 		// Age guard check
 		if (added && ageMins < config.minQueueAgeMins) {
@@ -1726,7 +1891,10 @@ export async function executeEnhancedPreview(
 		}
 
 		// Tag/profile pre-filters (skip items that don't match)
-		if (shouldSkipByTagFilter(item, config) || shouldSkipByProfileFilter(item, config)) {
+		if (
+			shouldSkipByTagFilter(policyItem, config) ||
+			shouldSkipByProfileFilter(policyItem, config)
+		) {
 			previewItems.push({
 				id,
 				title,
@@ -1750,7 +1918,7 @@ export async function executeEnhancedPreview(
 		}
 
 		// Skip future episodes (Sonarr only)
-		if (isSonarrPreview && config.skipFutureEpisodes && isFutureEpisode(item, now)) {
+		if (isSonarrPreview && config.skipFutureEpisodes && isFutureEpisode(policyItem, now)) {
 			ruleSummary.future_episode = (ruleSummary.future_episode ?? 0) + 1;
 			previewItems.push({
 				id,
