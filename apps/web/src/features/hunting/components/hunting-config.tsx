@@ -563,7 +563,7 @@ const InstanceConfigCard = ({
 						/>
 						<ConfigInput
 							label="Queue Threshold"
-							description="Pause when the active queue reaches this count (0 = unlimited)"
+							description="Pause when the active queue reaches this count. Set 0 to disable the count limit. Sonarr Missing still checks queued and awaiting-import work."
 							type="number"
 							min={0}
 							max={MAX_QUEUE_THRESHOLD}

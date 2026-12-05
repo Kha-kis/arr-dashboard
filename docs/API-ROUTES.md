@@ -971,9 +971,13 @@ response leaves the scope unverifiable. Neither outcome submits a command. ARR
 verifies the entire season under current filters and checks the
 active-count limit and overlapping download or import work separately. The
 queue threshold compares a complete active-count sample immediately before
-dispatch: a count equal to or above the configured limit pauses the search, and
-`0` disables this limit. Mixed, partly filed, or unverified seasons are
-deferred. Sonarr selects releases using its normal rules after the offer.
+dispatch: a count equal to or above the configured limit pauses the search.
+Set `0` to disable the active-count limit. Sonarr Missing still verifies
+overlapping queued and awaiting-import work. ARR requires one complete queue
+response within the overlap check's row, byte, and time limits. Incomplete,
+ambiguous, and over-limit queue evidence defers the search. Mixed, partly
+filed, or unverified seasons are deferred. Sonarr selects releases using its
+normal rules after the offer.
 Command acknowledgement alone establishes neither a grab nor an import.
 
 Manual and scheduled Sonarr Missing share the destination's anchored durable
@@ -989,12 +993,17 @@ hold both require recovery review. When a Hunting submission remains
 unconfirmed, an identity change or removal of that connection returns HTTP 409.
 The connection edit does not cancel the submission or permit it to be retried.
 
-Hunting wanted reads require valid, stable provider totals on every page. A
-malformed response, inconsistent total, premature empty page, or exhausted
-20-page read budget produces an error before searches are submitted. A provider
-may return fewer rows than requested; pagination continues until its total is
-covered. Inventories beyond this budget are not silently treated as complete;
-large-inventory continuation remains unsupported by this bounded reader.
+Sonarr Missing uses bounded Wanted pages to nominate series. ARR separately
+verifies the complete season and current queue state before dispatch. Later
+runs can continue from a saved position. Global Wanted coverage remains
+unknown.
+
+Legacy single-pass Wanted reads use at most 20 pages and require valid, stable
+provider totals on every page. A malformed response, inconsistent total,
+premature empty page, or exhausted page budget produces an error before
+searches are submitted. The legacy reader continues when a provider returns
+fewer rows than requested and needs to reach the reported total within its
+budget.
 
 Authenticated operators can inspect one verified Sonarr series with
 `GET /api/hunting/wanted-coverage/:instanceId?mode=missing` or `mode=cutoff`.

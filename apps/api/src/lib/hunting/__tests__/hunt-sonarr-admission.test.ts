@@ -881,7 +881,7 @@ describe("marked Sonarr season dispatch", () => {
 		episode: { id: episodeId, seriesId: 5, seasonNumber },
 	});
 	const page = (records: object[], totalRecords = records.length) =>
-		Response.json({ page: 1, pageSize: 100, totalRecords, records });
+		Response.json({ page: 1, pageSize: 512, totalRecords, records });
 	const response = {
 		id: 13,
 		name: "SeasonSearch",
@@ -929,6 +929,113 @@ describe("marked Sonarr season dispatch", () => {
 			body: { name: "SeasonSearch", seriesId: 5, seasonNumber: 2 },
 		});
 	});
+
+	it.each([140, 401])(
+		"admits an individually verified season with %i unrelated queue rows at threshold zero",
+		async (totalRecords) => {
+			const f = fixture({ queueThreshold: 0 });
+			const reservation = await reserveSonarrMissingOffer(f.db, { ...request(), target: season });
+			const marker = await markSonarrMissingOffer(f.db, reservation);
+			const records = Array.from({ length: totalRecords }, (_, index) => ({
+				...queued(1000 + index, 6000 + index, 1, `unrelated-${index}`),
+				title: "x".repeat(1500),
+			}));
+			const rawRequest = vi.fn(
+				async (_instance: unknown, path: string, options?: { method?: string }) => {
+					if (options?.method === "POST") return Response.json(response, { status: 201 });
+					const query = new URL(path, "http://localhost").searchParams;
+					const pageSize = Number(query.get("pageSize"));
+					if (pageSize === 1) return activeQueue(totalRecords);
+					return Response.json({
+						page: 1,
+						pageSize,
+						totalRecords,
+						records: records.slice(0, pageSize),
+					});
+				},
+			);
+
+			await expect(
+				offerMarkedSonarrMissingEpisode(
+					f.db,
+					marker,
+					{ rawRequest },
+					runtime,
+					"existing",
+					async () => true,
+				),
+			).resolves.toMatchObject({ kind: "acknowledged", commandId: 13 });
+			expect(f.updateControl).toHaveBeenCalledWith(
+				expect.objectContaining({
+					data: { reservedReads: { increment: 2 }, reservedOffers: { increment: 1 } },
+				}),
+			);
+			expect(rawRequest.mock.calls.map(([, , options]) => options?.method)).toEqual([
+				"GET",
+				"GET",
+				"POST",
+			]);
+			expect(rawRequest.mock.calls[1]?.[1]).toContain("pageSize=512");
+		},
+	);
+
+	it.each([
+		["active byte cap", 1],
+		["overlap byte cap", 2],
+		["overlap row cap", 2],
+	] as const)(
+		"withholds an otherwise eligible season beyond the %s",
+		async (boundary, requestCount) => {
+			const f = fixture({ queueThreshold: 0 });
+			const reservation = await reserveSonarrMissingOffer(f.db, { ...request(), target: season });
+			const marker = await markSonarrMissingOffer(f.db, reservation);
+			const rawRequest = vi.fn();
+			if (boundary === "active byte cap") {
+				rawRequest.mockResolvedValueOnce(
+					Response.json({
+						page: 1,
+						pageSize: 1,
+						totalRecords: 0,
+						records: [],
+						padding: "é".repeat(128 * 1024),
+					}),
+				);
+			} else {
+				rawRequest.mockResolvedValueOnce(activeQueue(0));
+				if (boundary === "overlap byte cap") {
+					rawRequest.mockResolvedValueOnce(
+						Response.json({
+							page: 1,
+							pageSize: 512,
+							totalRecords: 0,
+							records: [],
+							padding: "é".repeat(384 * 1024),
+						}),
+					);
+				} else {
+					const records = Array.from({ length: 512 }, (_, index) =>
+						queued(1000 + index, 6000 + index, 1, `unrelated-${index}`),
+					);
+					rawRequest.mockResolvedValueOnce(page(records, 513));
+				}
+			}
+			await expect(
+				offerMarkedSonarrMissingEpisode(
+					f.db,
+					marker,
+					{ rawRequest },
+					runtime,
+					"existing",
+					async () => true,
+				),
+			).resolves.toMatchObject({ kind: "not-offered" });
+			expect(rawRequest).toHaveBeenCalledTimes(requestCount);
+			expect(rawRequest.mock.calls.every(([, , options]) => options.method === "GET")).toBe(true);
+			expect(f.mark).toHaveBeenLastCalledWith(
+				expect.objectContaining({ data: { phase: "PROVEN_NOT_OFFERED" } }),
+			);
+		},
+	);
 
 	it("retires a known unsent season without falling back to an episode when membership changed", async () => {
 		const f = fixture();

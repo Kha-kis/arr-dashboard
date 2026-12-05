@@ -209,11 +209,13 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
-	it("explains the inclusive active-queue threshold and preserves zero as unlimited", async () => {
+	it("explains that zero disables only the numeric limit and preserves Sonarr overlap checks", async () => {
 		configs = [structuredClone(baseConfig)];
 		show(<HuntingConfig />);
 		expect(
-			await screen.findByText("Pause when the active queue reaches this count (0 = unlimited)"),
+			await screen.findByText(
+				"Pause when the active queue reaches this count. Set 0 to disable the count limit. Sonarr Missing still checks queued and awaiting-import work.",
+			),
 		).toBeVisible();
 
 		const threshold = screen.getByLabelText("Queue Threshold");

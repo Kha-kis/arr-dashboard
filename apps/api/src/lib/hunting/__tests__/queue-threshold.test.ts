@@ -298,7 +298,7 @@ type ScopedQueueResponse = (query: URLSearchParams) => Response | Promise<Respon
 const queueResponse = (totalRecords: number) =>
 	Response.json({ page: 1, pageSize: 1, totalRecords, records: totalRecords ? [{ id: 25 }] : [] });
 const overlapQueueResponse = (records: object[] = []) =>
-	Response.json({ page: 1, pageSize: 100, totalRecords: records.length, records });
+	Response.json({ page: 1, pageSize: 512, totalRecords: records.length, records });
 function queueEpisode(id: number, seriesId: number, seasonNumber: number, episodeId: number) {
 	return {
 		id,

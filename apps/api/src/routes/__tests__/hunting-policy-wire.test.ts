@@ -108,7 +108,7 @@ describe("Hunting policy-to-wire ordering", () => {
 				overlapObserved = true;
 				if (overlapFailure === "reset") res.destroy();
 				else if (overlapFailure === "unavailable") json(503, { error: "unavailable" });
-				else json(200, { page: 1, pageSize: 100, totalRecords: 0, records: [] });
+				else json(200, { page: 1, pageSize: 512, totalRecords: 0, records: [] });
 			} else if (req.method === "POST" && url.pathname === "/api/v3/command") {
 				let body = "";
 				for await (const chunk of req) body += String(chunk);

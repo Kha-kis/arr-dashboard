@@ -438,9 +438,10 @@ export async function markSonarrMissingOffer(
 // Preserve the active-status filter used by the existing Hunting queue path.
 const ACTIVE_QUEUE_PATH =
 	"/api/v3/queue?page=1&pageSize=1&status=queued&status=downloading&status=paused&status=delay";
-const SEASON_QUEUE_SIZE = 100;
+const SEASON_QUEUE_SIZE = 512;
 const SEASON_OVERLAP_QUEUE_PATH = `/api/v3/queue?page=1&pageSize=${SEASON_QUEUE_SIZE}&includeUnknownSeriesItems=true&includeEpisode=true`;
-const MAX_QUEUE_BYTES = 256 * 1024;
+const MAX_ACTIVE_QUEUE_BYTES = 256 * 1024;
+const MAX_SEASON_QUEUE_BYTES = 768 * 1024;
 const MAX_QUEUE_AGE_MS = 1000;
 type FinalQueueEvidence =
 	| { kind: "at-limit"; count: number; threshold: number }
@@ -704,7 +705,7 @@ export async function offerMarkedSonarrMissingEpisode(
 						response,
 						200,
 						queueDeadline,
-						MAX_QUEUE_BYTES,
+						MAX_ACTIVE_QUEUE_BYTES,
 					);
 					count = readActiveQueueCount(body);
 				} catch {
@@ -719,7 +720,7 @@ export async function offerMarkedSonarrMissingEpisode(
 
 				if (season) {
 					// The configured active count excludes completed items waiting for import.
-					// Use a separate, bounded unfiltered page to validate season overlap.
+					// Require one complete unfiltered page. Sonarr does not snapshot across pages.
 					await assertRestoreRuntimeOperation(runtime);
 					if (!canEnterSonarrMissingTransport(request, budgetResetAtMs))
 						return await retireUnsent();
@@ -734,7 +735,7 @@ export async function offerMarkedSonarrMissingEpisode(
 						overlapResponse,
 						200,
 						queueDeadline,
-						MAX_QUEUE_BYTES,
+						MAX_SEASON_QUEUE_BYTES,
 					);
 					const status = checkSeasonQueue(overlap, target);
 					if (status !== "clear") {
