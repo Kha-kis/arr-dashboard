@@ -5,6 +5,7 @@
  * the ARR API. No side effects, no external dependencies.
  */
 
+import { findQueueCleanerStatusPattern } from "@arr/shared";
 import { z } from "zod";
 import type { WhitelistPattern } from "./constants.js";
 
@@ -114,12 +115,7 @@ export function collectStatusTexts(item: RawQueueItem): string[] {
  */
 export function matchesKeywords(texts: string[], keywords: readonly string[]): string | null {
 	for (const text of texts) {
-		const lower = text.toLowerCase();
-		for (const keyword of keywords) {
-			if (lower.includes(keyword)) {
-				return text;
-			}
-		}
+		if (findQueueCleanerStatusPattern(text, keywords) !== undefined) return text;
 	}
 	return null;
 }
