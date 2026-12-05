@@ -12,7 +12,16 @@ import { Encryptor } from "../../lib/auth/encryption.js";
 import { openRestoreRuntime } from "../../lib/backup/restore-runtime-admission.js";
 import { createRuntimePrismaClient } from "../../lib/backup/restore-runtime-client.js";
 import { synchronizeRuntimeSchema } from "../../lib/backup/runtime-schema-startup.js";
+import * as huntingPause from "../../lib/hunting/command-pause.js";
+import {
+	MIN_INSTANCE_COOLDOWN_MINS,
+	MIN_MANUAL_HUNT_COOLDOWN_MINS,
+} from "../../lib/hunting/constants.js";
+import { readSonarrMissingDispatchWitness } from "../../lib/hunting/hunt-sonarr-witness.js";
 import { getHuntingScheduler } from "../../lib/hunting/scheduler.js";
+import { executeScopedSonarrMissing } from "../../lib/hunting/sonarr-missing-run.js";
+import { JOB_ID } from "../../lib/scheduler-registry/job-definitions.js";
+import schedulerRegistryPlugin from "../../plugins/scheduler-registry.js";
 import { registerHuntingRoutes } from "../hunting.js";
 import {
 	createInjectAuthenticated,
@@ -26,7 +35,17 @@ type Event = {
 	path: string;
 	query: Record<string, string>;
 	body: unknown;
+	responseBody?: unknown;
 };
+type SonarrScenario = Readonly<{
+	parent: Record<string, unknown>;
+	episodes: readonly Record<string, unknown>[];
+	wanted: readonly Record<string, unknown>[];
+	activeQueueCount: number;
+	overlapQueueRows: readonly Record<string, unknown>[];
+	dropCommandResponse?: boolean;
+	onRequest?: (event: Event) => Promise<void>;
+}>;
 const branches = [
 	{
 		service: "SONARR",
@@ -39,7 +58,20 @@ const branches = [
 			monitored: true,
 			tags: [],
 			qualityProfileId: 1,
-			status: "continuing",
+			status: "ended",
+			seriesType: "standard",
+			seasons: [
+				{
+					seasonNumber: 1,
+					monitored: true,
+					statistics: {
+						episodeCount: 3,
+						totalEpisodeCount: 3,
+						monitoredEpisodeCount: 3,
+						episodeFileCount: 0,
+					},
+				},
+			],
 			year: 2020,
 			statistics: { episodeFileCount: 0 },
 		},
@@ -53,9 +85,7 @@ const branches = [
 			hasFile: false,
 			airDateUtc: "2020-01-01T00:00:00Z",
 		},
-		command: { name: "EpisodeSearch", episodeIds: [13] },
-		mediaType: "episode",
-		mediaId: 13,
+		command: { name: "SeasonSearch", seriesId: 12, seasonNumber: 1 },
 	},
 	{
 		service: "RADARR",
@@ -141,7 +171,8 @@ const branches = [
 ] as const;
 
 // Real singleton scheduler/executor/SQL/encryption/factory/installed SDK and HTTP.
-// Session identity is injected; no provider implementation or clock is mocked.
+// Synthetic provider replies use loopback HTTP. Clock changes are limited to
+// independent cooldown and due-schedule controls.
 describe("Hunting native installed-SDK dispatch", () => {
 	const app = Fastify({ logger: false }),
 		encryptor = new Encryptor("48".repeat(32)),
@@ -156,10 +187,13 @@ describe("Hunting native installed-SDK dispatch", () => {
 		errors: string[] = [],
 		tasks = new Set<Promise<void>>(),
 		observations: unknown[] = [];
+	let sonarrScenario: SonarrScenario | null = null;
 	const server = createServer((req, res) => {
 		const task = (async () => {
 			const url = new URL(req.url!, "http://synthetic.invalid"),
-				match = /^\/(sonarr|radarr|lidarr|readarr|refused)\/api\/(v1|v3)\/(.+)$/.exec(url.pathname);
+				match = /^\/(sonarr|radarr|lidarr|readarr|refused)\/api\/(v1|v3|v5)\/(.+)$/.exec(
+					url.pathname,
+				);
 			assert(match, `Unexpected path ${url.pathname}`);
 			assert.equal(req.headers["x-api-key"], "synthetic-hunt-key");
 			let raw = "";
@@ -175,12 +209,62 @@ describe("Hunting native installed-SDK dispatch", () => {
 				body: raw ? JSON.parse(raw) : null,
 			};
 			events.push(event);
+			await sonarrScenario?.onRequest?.(event);
 			const branch = branches.find((b) => b.id === event.instance) ?? branches[1];
-			assert.equal(match[2], branch.version);
+			assert(match[2] === branch.version || (event.instance === "sonarr" && match[2] === "v5"));
 			const send = (body: unknown, status = 200) => {
 				res.writeHead(status, { "content-type": "application/json" });
 				res.end(JSON.stringify(body));
 			};
+			if (event.instance === "sonarr" && event.method === "GET") {
+				const sonarr = branches[0];
+				const episodes = [13, 14, 15].map((id, i) => ({
+					...sonarr.wanted,
+					id,
+					episodeNumber: i + 1,
+				}));
+				switch (match[3]) {
+					case "system/status":
+						send({ appName: "Sonarr", version: "5.0.0.3041" });
+						return;
+					case `series/${sonarrScenario?.parent.id ?? 12}`:
+						send(sonarrScenario?.parent ?? sonarr.parent);
+						return;
+					case "episode":
+						assert.equal(event.query.seriesId, String(sonarrScenario?.parent.id ?? 12));
+						send(sonarrScenario?.episodes ?? episodes);
+						return;
+					case "wanted/missing":
+						{
+							const records = sonarrScenario?.wanted ?? episodes;
+							send({
+								page: Number(event.query.page ?? 1),
+								pageSize: Number(event.query.pageSize),
+								totalRecords: sonarrScenario ? records.length : 3,
+								records,
+							});
+						}
+						return;
+					case "queue":
+						{
+							const overlap = event.query.pageSize === "100";
+							const records = overlap
+								? (sonarrScenario?.overlapQueueRows ?? [])
+								: sonarrScenario?.activeQueueCount
+									? [{ id: 81, episode: null }]
+									: [];
+							const body = {
+								page: 1,
+								pageSize: Number(event.query.pageSize),
+								totalRecords: overlap ? records.length : (sonarrScenario?.activeQueueCount ?? 0),
+								records,
+							};
+							event.responseBody = body;
+							send(body);
+						}
+						return;
+				}
+			}
 			if (event.method === "GET" && match[3] === "queue") {
 				send(
 					event.instance === "refused"
@@ -203,6 +287,10 @@ describe("Hunting native installed-SDK dispatch", () => {
 				return;
 			}
 			if (event.method === "POST" && match[3] === "command") {
+				if (event.instance === "sonarr" && sonarrScenario?.dropCommandResponse) {
+					res.destroy();
+					return;
+				}
 				send(
 					{
 						id: 51,
@@ -243,6 +331,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 		app.decorate("huntingSchedulerEnabled", true);
 		setupAuthInjection(app, { id: "owner" });
 		registerTestErrorHandler(app);
+		await app.register(schedulerRegistryPlugin);
 		await app.register(registerHuntingRoutes, { prefix: "/api" });
 		await app.ready();
 		await run(async () => {
@@ -270,10 +359,29 @@ describe("Hunting native installed-SDK dispatch", () => {
 				});
 			}
 		});
-		await run(() => scheduler.initialize(app));
+		await run(async () => {
+			const witness = await readSonarrMissingDispatchWitness(native.prisma, "owner", "sonarr");
+			assert(witness);
+			await native.prisma.huntDispatchControl.create({
+				data: {
+					id: 1,
+					protocolVersion: 2,
+					incarnation: "synthetic-hunting-sdk",
+					state: "ACTIVE",
+					authorityEpoch: 1n,
+					boundInstanceId: "sonarr",
+					boundConnectionWitness: witness.connectionWitness,
+					budgetResetAtMs: BigInt(Date.now()) + 30n * 60_000n,
+				},
+			});
+			await scheduler.initialize(app);
+		});
+		scheduler.setTrackTick((work) => app.schedulerRegistry.track(JOB_ID.hunting, work));
 	});
 	afterEach(() => {
 		expect(errors).toEqual([]);
+		vi.restoreAllMocks();
+		sonarrScenario = null;
 	});
 	afterAll(async () => {
 		await scheduler.shutdown();
@@ -323,6 +431,11 @@ describe("Hunting native installed-SDK dispatch", () => {
 		// Each real hunt waits ten seconds before observing provider grab history.
 		{ timeout: 30_000 },
 		async (branch) => {
+			if (branch.service !== "SONARR") {
+				// These legacy provider-path controls intentionally exercise behavior
+				// behind the release pause. The new Sonarr Missing path uses policy.
+				vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(null);
+			}
 			const start = events.length,
 				started = Date.now();
 			const trigger = await request("POST", `/api/hunting/trigger/${branch.id}`, {
@@ -348,7 +461,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 						)?.status,
 					{ timeout: 20000 },
 				)
-				.toBe("completed");
+				.toBe("partial");
 			await expect
 				.poll(
 					async () =>
@@ -371,6 +484,46 @@ describe("Hunting native installed-SDK dispatch", () => {
 					body: branch.command,
 				},
 			]);
+			if (branch.service === "SONARR") {
+				const reads = wire.filter((e) => e.method === "GET").length;
+				expect(wire.filter((e) => e.path === "/api/v5/episode")).toHaveLength(4);
+				expect(wire.filter((e) => e.path === "/api/v3/queue")).toHaveLength(2);
+				const control = await run(() =>
+					native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } }),
+				);
+				expect(control.reservedReads).toBe(reads);
+				expect(control.reservedOffers).toBe(1);
+				const claims = await run(() => native.prisma.huntDispatchClaim.findMany());
+				expect(claims).toMatchObject([
+					{
+						target: "SEASON",
+						seriesId: 12,
+						seasonNumber: 1,
+						episodeId: -1,
+						phase: "ACKNOWLEDGED",
+						providerCommandId: 51,
+					},
+				]);
+				const logs = (await request("GET", "/api/hunting/logs?instanceId=sonarr")).json();
+				expect(logs.logs).toMatchObject([{ itemsSearched: 0, itemsGrabbed: 0, status: "partial" }]);
+				expect(logs.logs[0].message).toContain("3 verified episodes");
+				expect(
+					await run(() =>
+						native.prisma.huntSearchHistory.count({
+							where: { config: { instanceId: "sonarr" } },
+						}),
+					),
+				).toBe(0);
+				const status = (await request("GET", "/api/hunting/status")).json();
+				expect(status.instances).toContainEqual(
+					expect.objectContaining({
+						instanceId: "sonarr",
+						apiCallsThisHour: reads + 1,
+					}),
+				);
+				observations.push({ service: branch.service, elapsedMs: Date.now() - started, wire });
+				return;
+			}
 			expect(wire.some((e) => e.path === `/api/${branch.version}/wanted/missing`)).toBe(true);
 			expect(wire.some((e) => e.path === `/api/${branch.version}/history`)).toBe(true);
 			const logs = await request("GET", `/api/hunting/logs?instanceId=${branch.id}`);
@@ -380,8 +533,8 @@ describe("Hunting native installed-SDK dispatch", () => {
 					{
 						instanceId: branch.id,
 						huntType: "missing",
-						status: "completed",
-						itemsSearched: 1,
+						status: "partial",
+						itemsSearched: 0,
 						itemsGrabbed: 0,
 					},
 				],
@@ -391,6 +544,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 				.configs.find((c: { instanceId: string }) => c.instanceId === branch.id);
 			expect(config.apiCallsThisHour).toBeGreaterThanOrEqual(4);
 			expect(config.lastMissingHunt).not.toBeNull();
+			// Keep legacy suppression evidence distinct from verified search or grab activity.
 			expect(
 				await run(() =>
 					native.prisma.huntSearchHistory.findMany({
@@ -408,7 +562,572 @@ describe("Hunting native installed-SDK dispatch", () => {
 			observations.push({ service: branch.service, elapsedMs: Date.now() - started, wire });
 		},
 	);
+	it("offers one complete S2 while the same series has only a distinct S1 queue row", async () => {
+		const makeEpisode = (
+			id: number,
+			seasonNumber: number,
+			episodeNumber: number,
+			hasFile: boolean,
+		) => ({
+			id,
+			seriesId: 12,
+			title: `Synthetic S${seasonNumber}E${episodeNumber}`,
+			seasonNumber,
+			episodeNumber,
+			monitored: true,
+			hasFile,
+			airDateUtc: "2020-01-01T00:00:00Z",
+		});
+		sonarrScenario = {
+			parent: {
+				...branches[0].parent,
+				id: 12,
+				status: "ended",
+				seasons: [
+					{
+						seasonNumber: 1,
+						monitored: true,
+						statistics: {
+							episodeCount: 1,
+							totalEpisodeCount: 1,
+							monitoredEpisodeCount: 1,
+							episodeFileCount: 1,
+						},
+					},
+					{
+						seasonNumber: 2,
+						monitored: true,
+						statistics: {
+							episodeCount: 2,
+							totalEpisodeCount: 2,
+							monitoredEpisodeCount: 2,
+							episodeFileCount: 0,
+						},
+					},
+				],
+			},
+			episodes: [
+				makeEpisode(13, 1, 1, true),
+				makeEpisode(21, 2, 1, false),
+				makeEpisode(22, 2, 2, false),
+			],
+			wanted: [makeEpisode(21, 2, 1, false), makeEpisode(22, 2, 2, false)],
+			activeQueueCount: 1,
+			overlapQueueRows: [
+				{
+					id: 81,
+					seriesId: 12,
+					episodeId: 13,
+					seasonNumber: 1,
+					downloadId: "synthetic-s1-download",
+					episode: { id: 13, seriesId: 12, seasonNumber: 1 },
+				},
+			],
+		};
+		await run(() =>
+			native.prisma.huntConfig.update({
+				where: { instanceId: "sonarr" },
+				data: { hourlyApiCap: 100 },
+			}),
+		);
+		await run(() =>
+			native.prisma.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { reservedReads: 0, reservedOffers: 0 },
+			}),
+		);
+		const start = events.length;
+		const previousLogs = await run(() =>
+			native.prisma.huntLog.findMany({ where: { instanceId: "sonarr" }, select: { id: true } }),
+		);
+		const currentLog = () =>
+			run(() =>
+				native.prisma.huntLog.findFirst({
+					where: { instanceId: "sonarr", id: { notIn: previousLogs.map(({ id }) => id) } },
+					orderBy: { startedAt: "desc" },
+				}),
+			);
+		const resumedAt = new Date(Date.now() + 6 * 60_000);
+		vi.useFakeTimers({ now: resumedAt, toFake: ["Date"] });
+		try {
+			const trigger = await request("POST", "/api/hunting/trigger/sonarr", { type: "missing" });
+			expect(trigger.statusCode).toBe(200);
+			await expect
+				.poll(async () => (await currentLog())?.status, { timeout: 20_000 })
+				.toBe("partial");
+			const completedAt = (await currentLog())?.completedAt;
+			assert(completedAt);
+			await expect
+				.poll(
+					async () =>
+						(
+							await run(() =>
+								native.prisma.huntConfig.findUniqueOrThrow({
+									where: { instanceId: "sonarr" },
+								}),
+							)
+						).lastMissingHunt?.getTime() ?? 0,
+				)
+				.toBeGreaterThanOrEqual(Math.max(resumedAt.getTime(), completedAt.getTime()));
+		} finally {
+			vi.useRealTimers();
+		}
+		const wire = events.slice(start);
+		expect(
+			wire.filter((event) => event.path === "/api/v3/command").map((event) => event.body),
+		).toEqual([{ name: "SeasonSearch", seriesId: 12, seasonNumber: 2 }]);
+		expect(
+			wire.find((event) => event.path === "/api/v3/queue" && event.query.pageSize === "100")
+				?.responseBody,
+		).toMatchObject({ totalRecords: 1, records: [{ seriesId: 12, seasonNumber: 1 }] });
+		expect(
+			await run(() => native.prisma.huntDispatchClaim.findMany({ where: { seriesId: 12 } })),
+		).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ target: "SEASON", seasonNumber: 1 }),
+				expect.objectContaining({ target: "SEASON", seasonNumber: 2, phase: "ACKNOWLEDGED" }),
+			]),
+		);
+		observations.push({ case: "s2-with-distinct-s1-queue", wire });
+	});
+
+	it("withholds a separate S2 attempt when its completed import is still in the queue", async () => {
+		const seriesId = 42;
+		const episode = {
+			id: 422,
+			seriesId,
+			title: "Synthetic completed-import S2E1",
+			seasonNumber: 2,
+			episodeNumber: 1,
+			monitored: true,
+			hasFile: false,
+			airDateUtc: "2020-01-01T00:00:00Z",
+		};
+		sonarrScenario = {
+			parent: {
+				...branches[0].parent,
+				id: seriesId,
+				status: "ended",
+				seasons: [
+					{
+						seasonNumber: 2,
+						monitored: true,
+						statistics: {
+							episodeCount: 1,
+							totalEpisodeCount: 1,
+							monitoredEpisodeCount: 1,
+							episodeFileCount: 0,
+						},
+					},
+				],
+			},
+			episodes: [episode],
+			wanted: [episode],
+			activeQueueCount: 0,
+			overlapQueueRows: [
+				{
+					id: 92,
+					seriesId,
+					episodeId: episode.id,
+					seasonNumber: 2,
+					downloadId: "synthetic-completed-import",
+					status: "completed",
+					trackedDownloadState: "importPending",
+					episode: { id: episode.id, seriesId, seasonNumber: 2 },
+				},
+			],
+		};
+		const start = events.length;
+		const result = await run(() =>
+			executeScopedSonarrMissing(app, { id: "sonarr", userId: "owner" }, "manual"),
+		);
+		const wire = events.slice(start);
+		expect(result.message).toContain("conflicting queue or import work");
+		expect(
+			wire.find((event) => event.path === "/api/v3/queue" && event.query.pageSize === "100")
+				?.responseBody,
+		).toMatchObject({
+			totalRecords: 1,
+			records: [
+				{ status: "completed", trackedDownloadState: "importPending", seriesId, seasonNumber: 2 },
+			],
+		});
+		expect(wire.filter((event) => event.path === "/api/v3/command")).toEqual([]);
+		expect(
+			await run(() =>
+				native.prisma.huntDispatchClaim.findFirst({
+					where: { seriesId, seasonNumber: 2 },
+				}),
+			),
+		).toMatchObject({ phase: "PROVEN_NOT_OFFERED", providerCommandId: null });
+		observations.push({ case: "completed-s2-import-withheld", result: result.message, wire });
+
+		// Isolate the independent, destination-local hold from the queue protection.
+		sonarrScenario = { ...sonarrScenario, activeQueueCount: 0, overlapQueueRows: [] };
+		await run(async () => {
+			const retired = await native.prisma.huntDispatchClaim.findFirstOrThrow({
+				where: { seriesId, seasonNumber: 2 },
+			});
+			await native.prisma.huntDispatchClaim.create({
+				data: {
+					...retired,
+					operationId: "synthetic-uncertain-season-1",
+					seasonNumber: 1,
+					phase: "DISPATCH_MARKED",
+				},
+			});
+		});
+		const siblingStart = events.length;
+		const siblingResult = await executeScopedSonarrMissing(
+			app,
+			{ id: "sonarr", userId: "owner" },
+			"manual",
+		);
+		const siblingWire = events.slice(siblingStart);
+		expect(siblingResult.message).toContain("prior claims");
+		expect(siblingWire.some((event) => event.path === "/api/v3/queue")).toBe(false);
+		expect(siblingWire.some((event) => event.method === "POST")).toBe(false);
+		expect(
+			await run(() =>
+				native.prisma.huntDispatchClaim.findUniqueOrThrow({
+					where: { operationId: "synthetic-uncertain-season-1" },
+				}),
+			),
+		).toMatchObject({ phase: "DISPATCH_MARKED", seasonNumber: 1 });
+		observations.push({
+			case: "unsettled-s1-holds-s2",
+			result: siblingResult.message,
+			wire: siblingWire,
+		});
+	});
+
+	it("does not offer a second season command after the first HTTP reply is lost", async () => {
+		const seriesId = 43;
+		const episodes = [431, 432, 433].map((id, index) => ({
+			...branches[0].wanted,
+			id,
+			seriesId,
+			episodeNumber: index + 1,
+		}));
+		sonarrScenario = {
+			parent: { ...branches[0].parent, id: seriesId },
+			episodes,
+			wanted: episodes,
+			activeQueueCount: 0,
+			overlapQueueRows: [],
+			dropCommandResponse: true,
+		};
+		await run(() =>
+			native.prisma.huntConfig.update({
+				where: { instanceId: "sonarr" },
+				data: { hourlyApiCap: 160 },
+			}),
+		);
+		const start = events.length;
+		const instance = { id: "sonarr", userId: "owner" };
+		const lost = await executeScopedSonarrMissing(app, instance, "manual");
+		expect(lost).toMatchObject({ commandOutcomeUnknown: true, itemsSearched: 0, itemsGrabbed: 0 });
+		expect(
+			await run(() => native.prisma.huntDispatchClaim.findFirstOrThrow({ where: { seriesId } })),
+		).toMatchObject({ phase: "DISPATCH_MARKED", providerCommandId: null });
+		const repeat = await executeScopedSonarrMissing(app, instance, "manual");
+		expect(repeat.message).toContain("prior claims");
+		const wire = events.slice(start);
+		expect(wire.filter((event) => event.method === "POST").map((event) => event.body)).toEqual([
+			{ name: "SeasonSearch", seriesId, seasonNumber: 1 },
+		]);
+		expect(
+			await run(() =>
+				native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "sonarr" } } }),
+			),
+		).toBe(0);
+		observations.push({ case: "lost-season-reply-not-replayed", wire });
+	});
+
+	it("refuses a manual Sonarr run at the local cap without charging or dispatching", async () => {
+		const start = events.length;
+		await run(async () => {
+			const config = await native.prisma.huntConfig.findUniqueOrThrow({
+				where: { instanceId: "sonarr" },
+			});
+			await native.prisma.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { reservedReads: config.hourlyApiCap - 2, reservedOffers: 1 },
+			});
+		});
+		const result = await request("POST", "/api/hunting/trigger/sonarr", { type: "missing" });
+		expect(result.statusCode).toBe(429);
+		expect(result.json()).toMatchObject({ queued: false, nextEligibleAt: expect.any(String) });
+		expect(events).toHaveLength(start);
+	});
+
+	it("scheduled Sonarr entry refuses the exhausted durable allowance without provider work", async () => {
+		const realNow = Date.now();
+		vi.useFakeTimers({
+			now: new Date(realNow + 2 * 60 * 60 * 1000),
+			toFake: ["Date", "setInterval", "clearInterval"],
+		});
+		const startedEvents = events.length;
+		try {
+			const now = Date.now();
+			const previousLogs = await run(() =>
+				native.prisma.huntLog.findMany({ where: { instanceId: "sonarr" }, select: { id: true } }),
+			);
+			await run(async () => {
+				await native.prisma.huntConfig.update({
+					where: { instanceId: "sonarr" },
+					data: {
+						hourlyApiCap: 100,
+						huntMissingEnabled: true,
+						huntUpgradesEnabled: false,
+						missingIntervalMins: 1,
+						lastMissingHunt: new Date(0),
+						apiCallsResetAt: new Date(now + 30 * 60 * 1000),
+					},
+				});
+				await native.prisma.huntDispatchControl.update({
+					where: { id: 1 },
+					data: {
+						budgetResetAtMs: BigInt(now + 30 * 60 * 1000),
+						reservedReads: 100,
+						reservedOffers: 0,
+					},
+				});
+			});
+			scheduler.start(app);
+			await vi.advanceTimersByTimeAsync(60_000);
+			const readScheduledLog = () =>
+				run(() =>
+					native.prisma.huntLog.findFirst({
+						where: { instanceId: "sonarr", id: { notIn: previousLogs.map(({ id }) => id) } },
+						orderBy: { startedAt: "desc" },
+					}),
+				);
+			await expect.poll(async () => (await readScheduledLog())?.status).toBe("skipped");
+			await scheduler.shutdown();
+			const log = await readScheduledLog();
+			expect(log).toMatchObject({ status: "skipped", itemsSearched: 0, itemsFound: 0 });
+			expect(log?.message).toContain("remaining shared Hunting allowance");
+			expect(events).toHaveLength(startedEvents);
+		} finally {
+			await scheduler.shutdown();
+			vi.useRealTimers();
+			await run(() => scheduler.initialize(app));
+		}
+	});
+	it.each([
+		{ scenario: "same endpoint with a different key", separate: false, mode: "manual" },
+		{ scenario: "same endpoint with a different key", separate: false, mode: "scheduled" },
+		{ scenario: "a genuinely separate loopback server", separate: true, mode: "manual" },
+		{ scenario: "a genuinely separate loopback server", separate: true, mode: "scheduled" },
+	])(
+		"keeps the established Sonarr binding usable with $scenario during $mode Hunting",
+		{ timeout: 30_000 },
+		async ({ scenario, separate, mode }) => {
+			const secondId = "sonarr-second";
+			const secondRequests: string[] = [];
+			const secondServer = createServer((req, res) => {
+				secondRequests.push(`${req.method} ${req.url}`);
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ appName: "Sonarr", version: "5.0.0.3041" }));
+			});
+			let secondUrl = `${baseUrl}/sonarr`;
+			const previous = await run(() =>
+				native.prisma.huntLog.findFirst({
+					where: { instanceId: "sonarr", completedAt: { not: null } },
+					select: { completedAt: true },
+					orderBy: { completedAt: "desc" },
+				}),
+			);
+			// These cases share the registered scheduler and durable history. Move
+			// past earlier hunts without bypassing their actual cooldown checks.
+			const cooldownMs =
+				Math.max(MIN_INSTANCE_COOLDOWN_MINS, MIN_MANUAL_HUNT_COOLDOWN_MINS) * 60_000;
+			vi.useFakeTimers({
+				now: Math.max(Date.now(), (previous?.completedAt?.getTime() ?? 0) + cooldownMs),
+				toFake: ["Date", "setInterval", "clearInterval"],
+			});
+			try {
+				if (separate) {
+					await new Promise<void>((resolve) => secondServer.listen(0, "127.0.0.1", resolve));
+					const address = secondServer.address();
+					assert(address && typeof address !== "string");
+					secondUrl = `http://127.0.0.1:${address.port}`;
+				}
+				const baselineReads = 11;
+				const resetAt = BigInt(Date.now() + 30 * 60_000);
+				await run(async () => {
+					await native.prisma.huntDispatchControl.update({
+						where: { id: 1 },
+						data: {
+							budgetResetAtMs: resetAt,
+							reservedReads: baselineReads,
+							reservedOffers: 0,
+						},
+					});
+					await native.prisma.huntConfig.update({
+						where: { instanceId: "sonarr" },
+						data: {
+							huntMissingEnabled: true,
+							huntUpgradesEnabled: false,
+							missingIntervalMins: 1,
+							lastMissingHunt: new Date(0),
+							apiCallsResetAt: new Date(Date.now() + 30 * 60_000),
+						},
+					});
+				});
+				const seriesId = (separate ? 920 : 910) + (mode === "scheduled" ? 1 : 0);
+				const episodeIds = [1, 2, 3].map((offset) => seriesId * 10 + offset);
+				const episodes = episodeIds.map((id, index) => ({
+					...branches[0].wanted,
+					id,
+					seriesId,
+					episodeNumber: index + 1,
+				}));
+				let aliasSaved = false;
+				const saveSecondConnection = async () =>
+					run(async () => {
+						const key = encryptor.encrypt("another-synthetic-hunt-key");
+						await native.prisma.serviceInstance.create({
+							data: {
+								id: secondId,
+								userId: "owner",
+								service: "SONARR",
+								label: "Synthetic second Sonarr",
+								enabled: true,
+								baseUrl: secondUrl,
+								encryptedApiKey: key.value,
+								encryptionIv: key.iv,
+							},
+						});
+						await native.prisma.huntConfig.create({ data: { instanceId: secondId } });
+					});
+				sonarrScenario = {
+					parent: {
+						...branches[0].parent,
+						id: seriesId,
+						status: "ended",
+						seasons: [
+							{
+								seasonNumber: 1,
+								monitored: true,
+								statistics: {
+									episodeCount: episodeIds.length,
+									totalEpisodeCount: episodeIds.length,
+									monitoredEpisodeCount: episodeIds.length,
+									episodeFileCount: 0,
+								},
+							},
+						],
+					},
+					episodes,
+					wanted: episodes,
+					activeQueueCount: 0,
+					overlapQueueRows: [],
+					onRequest: async (event) => {
+						if (aliasSaved || event.path !== "/api/v5/episode") return;
+						await saveSecondConnection();
+						aliasSaved = true;
+					},
+				};
+
+				const priorLogs = await run(() => native.prisma.huntLog.findMany({ select: { id: true } }));
+				const initialStatus = (await request("GET", "/api/hunting/status")).json();
+				expect(initialStatus.instances).toContainEqual(
+					expect.objectContaining({ instanceId: "sonarr", apiCallsThisHour: baselineReads }),
+				);
+				const start = events.length;
+				if (mode === "manual") {
+					const trigger = await request("POST", "/api/hunting/trigger/sonarr", { type: "missing" });
+					expect(trigger.statusCode, trigger.body).toBe(200);
+					expect(trigger.json()).toMatchObject({ queued: true });
+				} else {
+					scheduler.start(app);
+					await vi.advanceTimersByTimeAsync(60_000);
+				}
+				const currentLog = () =>
+					run(() =>
+						native.prisma.huntLog.findFirst({
+							where: { instanceId: "sonarr", id: { notIn: priorLogs.map(({ id }) => id) } },
+							orderBy: { startedAt: "desc" },
+						}),
+					);
+				await expect
+					.poll(async () => (await currentLog())?.status, { timeout: 20_000 })
+					.toBe("partial");
+				expect(aliasSaved).toBe(true);
+				expect(await currentLog()).toMatchObject({
+					status: "partial",
+					itemsSearched: 0,
+					itemsFound: 0,
+				});
+
+				const wire = events.slice(start);
+				expect(wire.every((event) => event.instance === "sonarr")).toBe(true);
+				expect(wire.filter((event) => event.method === "POST")).toHaveLength(1);
+				expect(wire.find((event) => event.method === "POST")?.body).toEqual({
+					name: "SeasonSearch",
+					seriesId,
+					seasonNumber: 1,
+				});
+				const afterStatus = (await request("GET", "/api/hunting/status")).json();
+				const incumbent = afterStatus.instances.find(
+					(item: { instanceId: string }) => item.instanceId === "sonarr",
+				);
+				expect(incumbent).toMatchObject({
+					instanceId: "sonarr",
+					apiCallsThisHour: expect.any(Number),
+				});
+				expect(incumbent.missingHoldReason).toBeUndefined();
+				expect(incumbent.apiCallsThisHour).toBeGreaterThan(baselineReads);
+				expect(afterStatus.instances).toContainEqual(
+					expect.objectContaining({
+						instanceId: secondId,
+						apiCallsThisHour: null,
+						missingHoldReason: expect.any(String),
+					}),
+				);
+
+				const beforeDenied = events.length;
+				const denied = await request("POST", `/api/hunting/trigger/${secondId}`, {
+					type: "missing",
+				});
+				expect(denied.statusCode).toBe(429);
+				expect(denied.json()).toMatchObject({ queued: false });
+				expect(events).toHaveLength(beforeDenied);
+				expect(secondRequests).toEqual([]);
+				const control = await run(() =>
+					native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } }),
+				);
+				expect(control.reservedOffers).toBe(1);
+				expect(Number(control.reservedReads) + control.reservedOffers).toBe(
+					incumbent.apiCallsThisHour,
+				);
+				expect(control.budgetResetAtMs).toBe(resetAt);
+				observations.push({
+					case: scenario,
+					incumbentRemainedBound: true,
+					aliasSavedDuringRun: aliasSaved,
+					initialReads: baselineReads,
+					incumbentReads: incumbent.apiCallsThisHour,
+					aliasProviderRequests: secondRequests.length,
+					wire,
+				});
+			} finally {
+				await scheduler.shutdown();
+				vi.useRealTimers();
+				await run(() => scheduler.initialize(app));
+				await run(() => native.prisma.serviceInstance.deleteMany({ where: { id: secondId } }));
+				if (secondServer.listening) {
+					await new Promise<void>((resolve) => secondServer.close(() => resolve()));
+				}
+			}
+		},
+	);
+
 	it("records a refused provider read as error with no command or searched history", async () => {
+		// Preserve the pre-pause Radarr refusal control; it is not a release path.
+		vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(null);
 		const start = events.length;
 		expect(
 			(await request("POST", "/api/hunting/trigger/refused", { type: "missing" })).statusCode,
@@ -437,6 +1156,3 @@ describe("Hunting native installed-SDK dispatch", () => {
 		observations.push({ service: "RADARR", refused: true, wire });
 	});
 });
-
-// Exercise the existing execution behavior with the release pause lifted.
-vi.mock("../../lib/hunting/command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

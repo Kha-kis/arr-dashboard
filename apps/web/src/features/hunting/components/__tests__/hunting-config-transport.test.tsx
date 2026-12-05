@@ -209,6 +209,26 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
+	it("explains the inclusive active-queue threshold and preserves zero as unlimited", async () => {
+		configs = [structuredClone(baseConfig)];
+		show(<HuntingConfig />);
+		expect(
+			await screen.findByText("Pause when the active queue reaches this count (0 = unlimited)"),
+		).toBeVisible();
+
+		const threshold = screen.getByLabelText("Queue Threshold");
+		fireEvent.change(threshold, { target: { value: "0" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+		await screen.findByText("Settings saved");
+		expect(writes()).toEqual([
+			expect.objectContaining({
+				url: "/api/hunting/configs/source-b",
+				method: "PATCH",
+				body: expect.objectContaining({ queueThreshold: 0 }),
+			}),
+		]);
+	});
+
 	it("disables Save when pristine or reverted and follows a fresh config while pristine", async () => {
 		configs = [structuredClone(baseConfig)];
 		const { client } = show(<HuntingConfig />);

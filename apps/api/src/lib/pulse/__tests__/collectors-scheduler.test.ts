@@ -15,7 +15,7 @@
 
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import { describe, expect, it, vi } from "vitest";
-import { getHuntingSearchPauseReason } from "../../hunting/command-pause.js";
+import * as huntingPause from "../../hunting/command-pause.js";
 import type { JobStatus } from "../../scheduler-registry/scheduler-registry.js";
 import { collectSchedulerHealth } from "../collectors.js";
 
@@ -201,22 +201,26 @@ describe("collectSchedulerHealth — failing jobs", () => {
 
 describe("collectSchedulerHealth — disabled jobs", () => {
 	it("shows the release pause without offering to enable Hunting", async () => {
-		const reason = getHuntingSearchPauseReason();
-		expect(reason).toBeTruthy();
-		const items = await collectSchedulerHealth(
-			makeApp([
-				makeJob({ id: "hunting", state: "disabled", disabled: true, disabledReason: reason }),
-			]),
-			"user-1",
-			mockLog,
-		);
-		expect(items).toHaveLength(1);
-		expect(items[0]).toMatchObject({
-			severity: "info",
-			title: "Hunting searches are paused",
-			detail: reason,
-		});
-		expect(items[0]).not.toHaveProperty("action");
+		const reason = "Hunting searches are paused in this release.";
+		const pause = vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(reason);
+		try {
+			const items = await collectSchedulerHealth(
+				makeApp([
+					makeJob({ id: "hunting", state: "disabled", disabled: true, disabledReason: reason }),
+				]),
+				"user-1",
+				mockLog,
+			);
+			expect(items).toHaveLength(1);
+			expect(items[0]).toMatchObject({
+				severity: "info",
+				title: "Hunting searches are paused",
+				detail: reason,
+			});
+			expect(items[0]).not.toHaveProperty("action");
+		} finally {
+			pause.mockRestore();
+		}
 	});
 
 	it("emits a warning when a job is disabled with a reason", async () => {

@@ -29,6 +29,7 @@ import * as postgres from "../runtime-schema-postgres.js";
 import {
 	loadRuntimeSchemaRegistry,
 	prepareRuntimeSchemaExecution,
+	readRuntimeSchemaRegistryTargets,
 } from "../runtime-schema-registry.js";
 import * as sqlite from "../runtime-schema-sqlite.js";
 import * as startup from "../runtime-schema-startup.js";
@@ -638,19 +639,22 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 	it("creates a fresh private file and commits schema, original binding, journal and receipt together", async () => {
 		expect(existsSync(path)).toBe(false);
 		expect(await synchronize()).toEqual({ apiPort: null, webPort: null, listenAddress: null });
-		// 103 registered tables, two date-checkpoint tables and ArrForeignKeyValidation.
-		expect(
-			database(
-				(main) =>
-					(
-						main
-							.prepare(
-								"SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'",
-							)
-							.get() as { n: number }
-					).n,
-			),
-		).toBe(106);
+		const expectedTables = [
+			...loadRuntimeSchemaRegistry("sqlite").tables.map(({ target }) => target.name),
+			"ArrSnapshotDateValidation",
+			"ArrSnapshotDateDirty",
+			"ArrForeignKeyValidation",
+		].sort();
+		const actualTables = database((main) =>
+			main
+				.prepare<[], { name: string }>(
+					"SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'",
+				)
+				.all()
+				.map(({ name }) => name)
+				.sort(),
+		);
+		expect(actualTables).toEqual(expectedTables);
 		expect(rows("ArrSnapshotDateValidation")).toEqual([
 			expect.objectContaining({
 				id: 1,
@@ -1275,13 +1279,12 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 	const fullTarget = async () => {
 		const registry = loadRuntimeSchemaRegistry("postgresql");
 		await database.query("BEGIN");
-		await prepareRuntimeSchemaExecution(registry, { provider: "postgresql", tables: [] }, [
-			"ServiceType",
-			"ProviderIdentityKind",
-			"ProviderIdentityStatus",
-			"LibraryItemType",
-			"BackupIntervalType",
-		]).execute(async (sql) => {
+		const missingEnums = readRuntimeSchemaRegistryTargets(registry).enums.map(({ name }) => name);
+		await prepareRuntimeSchemaExecution(
+			registry,
+			{ provider: "postgresql", tables: [] },
+			missingEnums,
+		).execute(async (sql) => {
 			await database.query(sql);
 		});
 		await database.query(`INSERT INTO "RestoreRuntimeControl"(id,"protocolVersion",phase)
@@ -1426,7 +1429,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 				stdout: '{"apiPort":null,"webPort":null,"listenAddress":null}\n',
 				stderr: "",
 			});
-			expect(await countTables()).toBe(102);
+			expect(await countTables()).toBe(105);
 			expect(await receipts()).toHaveLength(1);
 			const ownerPid = (await journal())[0].ownerBackendPid;
 			expect(
@@ -1461,7 +1464,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 	);
 	it("commits the entire fresh target, starting journal and positive receipt before returning closed", async () => {
 		expect(await synchronize()).toEqual({ apiPort: null, webPort: null, listenAddress: null });
-		expect(await countTables()).toBe(102);
+		expect(await countTables()).toBe(105);
 		const rows = await journal();
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({
@@ -1610,7 +1613,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 		await fullTarget();
 		await database.query('DROP TABLE "RestoreRuntimeControl"');
 		await refuse();
-		expect(await countTables()).toBe(101);
+		expect(await countTables()).toBe(104);
 		expect(await receipts()).toEqual([]);
 	});
 	it("refuses a wrong known schema before the first unrelated table is created", async () => {
@@ -1643,7 +1646,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 			('first','duplicate',CURRENT_TIMESTAMP),('second','duplicate',CURRENT_TIMESTAMP)`);
 		const before = await journal();
 		await refuse();
-		expect(await countTables()).toBe(101);
+		expect(await countTables()).toBe(104);
 		expect(await journal()).toEqual(before);
 		expect((await database.query('SELECT id FROM "User" ORDER BY id')).rows).toEqual([
 			{ id: "first" },
@@ -1785,7 +1788,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 			category: "commit-unknown",
 		});
 		expect(transport.dropped()).toBe(1);
-		expect(await countTables()).toBe(102);
+		expect(await countTables()).toBe(105);
 		const before = await receipts();
 		expect(before).toHaveLength(1);
 		const record = (await journal())[0];

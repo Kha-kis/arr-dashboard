@@ -222,10 +222,50 @@ describe("Hunting status recovery", () => {
 });
 
 describe("H3 maintained Hunting history transport", () => {
+	it.each(["lidarr", "readarr"] as const)(
+		"shows %s outcomes on a collapsed card and preserves a historical message",
+		async (service) => {
+			const unknown = "The command outcome remains unknown.";
+			const historical = "Triggered search for 1 albums (1 search errors)";
+			respond = async ({ url }) => {
+				if (url === "/api/hunting/status")
+					return json({ schedulerRunning: true, instances: [], recentActivityCount: 2 });
+				return json({
+					logs: [
+						{
+							...log(1),
+							service,
+							message: unknown,
+							itemsSearched: 0,
+							itemsGrabbed: 0,
+							searchedItems: [],
+							grabbedItems: [],
+						},
+						{ ...log(2), service, message: historical },
+					],
+					totalCount: 2,
+				});
+			};
+			show(<HuntingClient />);
+			fireEvent.click(await screen.findByRole("button", { name: "Activity" }));
+			const current = (await screen.findByText("Synthetic source 1")).closest("button")!;
+			const previous = (await screen.findByText("Synthetic source 2")).closest("button")!;
+			expect(current).toHaveTextContent(unknown);
+			expect(current).toHaveTextContent("0 recorded searches");
+			expect(previous).toHaveTextContent(historical);
+			expect(previous.textContent).not.toContain(unknown);
+		},
+	);
+
 	it("reads populated details, serializes page and filters, resets page and keeps header Refresh read-only", async () => {
 		show(<HuntingClient />);
 		fireEvent.click(await screen.findByRole("button", { name: "Activity" }));
-		fireEvent.click((await screen.findByText("Synthetic source 1")).closest("button")!);
+		const activity = (await screen.findByText("Synthetic source 1")).closest("button")!;
+		expect(activity).toHaveTextContent("Synthetic partial history");
+		expect(activity).toHaveTextContent("2 recorded searches");
+		expect(activity).toHaveTextContent("1 grab credited to Hunt");
+		fireEvent.click(activity);
+		expect(screen.getByText("Recorded provider activity")).toBeInTheDocument();
 		expect(screen.getByText("Synthetic release 1")).toBeInTheDocument();
 		expect(screen.getByText("Synthetic searched 1")).toBeInTheDocument();
 		const history = () => requests.filter((r) => r.url.startsWith("/api/hunting/logs?"));

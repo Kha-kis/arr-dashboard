@@ -61,7 +61,11 @@ import {
 	MIN_MISSING_INTERVAL_MINS,
 	MIN_UPGRADE_INTERVAL_MINS,
 } from "../lib/constants";
-import type { HuntConfigUpdate, HuntConfigWithInstance } from "../lib/hunting-types";
+import type {
+	HuntConfigUpdate,
+	HuntConfigWithInstance,
+	InstanceHuntStatus,
+} from "../lib/hunting-types";
 import { HuntingFilters } from "./hunting-filters";
 
 /**
@@ -111,9 +115,9 @@ export const HuntingConfig = () => {
 				icon={Settings}
 			>
 				<div className="space-y-4">
-					{Array.from({ length: 3 }).map((_, i) => (
+					{["first", "second", "third"].map((key, i) => (
 						<PremiumSkeleton
-							key={i}
+							key={key}
 							variant="card"
 							className="h-48"
 							style={{ animationDelay: `${i * 50}ms` } as React.CSSProperties}
@@ -223,6 +227,9 @@ export const HuntingConfig = () => {
 										key={config.instanceId}
 										config={config}
 										searchesPaused={searchesPaused}
+										status={status?.instances.find(
+											(instance) => instance.instanceId === config.instanceId,
+										)}
 										onSaved={refetch}
 										animationDelay={150 + index * 50}
 									/>
@@ -314,6 +321,7 @@ function hasSameSettings(left: HuntConfigFormState, right: HuntConfigFormState):
 interface InstanceConfigCardProps {
 	config: HuntConfigWithInstance;
 	searchesPaused: boolean;
+	status?: InstanceHuntStatus;
 	onSaved: () => void;
 	animationDelay?: number;
 }
@@ -321,6 +329,7 @@ interface InstanceConfigCardProps {
 const InstanceConfigCard = ({
 	config,
 	searchesPaused,
+	status,
 	onSaved,
 	animationDelay = 0,
 }: InstanceConfigCardProps) => {
@@ -334,6 +343,11 @@ const InstanceConfigCard = ({
 	const [draft, setDraft] = useState<HuntConfigFormState | null>(null);
 	const formState = draft ?? savedState;
 	const hasChanges = !hasSameSettings(formState, savedState);
+	const useWholeSeasonMissing =
+		config.service === "sonarr" &&
+		status !== undefined &&
+		!searchesPaused &&
+		!status.missingPauseReason;
 
 	const { updateConfig, isUpdating, error } = useUpdateHuntConfig();
 	const { triggerHunt, isTriggering, isCooldownError } = useManualHunt();
@@ -443,15 +457,22 @@ const InstanceConfigCard = ({
 					onToggle={(checked) => setFormState((prev) => ({ ...prev, huntMissingEnabled: checked }))}
 				>
 					<div className="grid grid-cols-2 gap-4">
-						<ConfigInput
-							label="Items Per Hunt"
-							description="Max items to search each run"
-							type="number"
-							min={MIN_BATCH_SIZE}
-							max={MAX_BATCH_SIZE}
-							value={formState.missingBatchSize ?? 5}
-							onChange={(value) => setFormState((prev) => ({ ...prev, missingBatchSize: value }))}
-						/>
+						{useWholeSeasonMissing ? (
+							<p className="text-sm text-muted-foreground">
+								Only complete wanted standard seasons qualify. ARR offers at most one season search
+								per hunt. Mixed, partly filed, and uncertain seasons stay protected.
+							</p>
+						) : (
+							<ConfigInput
+								label="Items Per Hunt"
+								description="Max items to search each run"
+								type="number"
+								min={MIN_BATCH_SIZE}
+								max={MAX_BATCH_SIZE}
+								value={formState.missingBatchSize ?? 5}
+								onChange={(value) => setFormState((prev) => ({ ...prev, missingBatchSize: value }))}
+							/>
+						)}
 						<ConfigInput
 							label={`Hunt Every (min ${MIN_MISSING_INTERVAL_MINS})`}
 							description="Minutes between hunts"
@@ -513,7 +534,7 @@ const InstanceConfigCard = ({
 				</ConfigSection>
 
 				{/* Season Pack Preference - Sonarr Only */}
-				{config.service === "sonarr" && (
+				{config.service === "sonarr" && !useWholeSeasonMissing && (
 					<ToggleRow
 						label="Prefer Season Packs"
 						description="Always search for full seasons to catch season pack releases, even when only 1-2 episodes are missing"
@@ -542,7 +563,7 @@ const InstanceConfigCard = ({
 						/>
 						<ConfigInput
 							label="Queue Threshold"
-							description="Pause hunting when queue exceeds"
+							description="Pause when the active queue reaches this count (0 = unlimited)"
 							type="number"
 							min={0}
 							max={MAX_QUEUE_THRESHOLD}
@@ -578,6 +599,22 @@ const InstanceConfigCard = ({
 					onChange={(updates) => setFormState((prev) => ({ ...prev, ...updates }))}
 				/>
 
+				{status?.missingHoldReason && (
+					<p className="text-sm text-muted-foreground">
+						{status.missingHoldReason}
+						{status.nextMissingEligibleAt && (
+							<>
+								{" "}
+								Next eligible{" "}
+								<time dateTime={status.nextMissingEligibleAt}>
+									{new Date(status.nextMissingEligibleAt).toLocaleString()}
+								</time>
+								.
+							</>
+						)}
+					</p>
+				)}
+
 				{/* Actions */}
 				<div className="flex justify-between items-center gap-2 pt-4 border-t border-border/30">
 					<div className="flex gap-2 flex-wrap">
@@ -586,7 +623,11 @@ const InstanceConfigCard = ({
 								variant="secondary"
 								size="sm"
 								onClick={() => void handleRunNow("missing")}
-								disabled={isTriggering || searchesPaused}
+								disabled={
+									isTriggering ||
+									searchesPaused ||
+									Boolean(status?.missingPauseReason || status?.nextMissingEligibleAt)
+								}
 								className="gap-2 border-border/50 bg-card/50"
 							>
 								{isTriggering ? (
@@ -602,7 +643,7 @@ const InstanceConfigCard = ({
 								variant="secondary"
 								size="sm"
 								onClick={() => void handleRunNow("upgrade")}
-								disabled={isTriggering || searchesPaused}
+								disabled={isTriggering || searchesPaused || Boolean(status?.upgradePauseReason)}
 								className="gap-2 border-border/50 bg-card/50"
 							>
 								{isTriggering ? (

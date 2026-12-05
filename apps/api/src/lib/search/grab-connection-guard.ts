@@ -16,6 +16,15 @@ type ConnectionSnapshot = Pick<
 	| "httpAuthEncryptionIv"
 >;
 type ConnectionChanges = Partial<Omit<ConnectionSnapshot, "id">>;
+const SONARR_BINDING_FIELDS = [
+	"service",
+	"enabled",
+	"baseUrl",
+	"encryptedApiKey",
+	"encryptionIv",
+	"encryptedHttpAuthCredentials",
+	"httpAuthEncryptionIv",
+] as const satisfies readonly (keyof ConnectionChanges)[];
 const serializationRollback = z.object({
 	code: z.literal("P2010"),
 	meta: z.object({
@@ -66,7 +75,47 @@ export async function assertSearchGrabConnectionMutation(
 		deleting?: boolean;
 	},
 ): Promise<void> {
+	const { expected, changes, userId } = options;
+	const changesSonarrBinding =
+		expected.service === "SONARR" &&
+		(options.deleting || SONARR_BINDING_FIELDS.some((field) => field in (changes ?? {})));
+	if (changesSonarrBinding) {
+		// Use the same first write as Hunting offer marking. A mutation that wins
+		// is visible to the mark's witness check. A mark that wins fences mutation
+		// through settlement without retaining a transaction during provider I/O.
+		await tx.huntDispatchControl.updateMany({
+			where: { id: 1 },
+			data: { authorityEpoch: { increment: 0n } },
+		});
+	}
 	const current = await lockSearchGrabConnectionRow(tx, options.userId, options.expected.id);
+	if (current.service === "SONARR" && expected.service !== "SONARR")
+		throw connectionConflict("changed");
+	if (changesSonarrBinding) {
+		if (SONARR_BINDING_FIELDS.some((field) => current[field] !== expected[field]))
+			throw connectionConflict("changed");
+		const movesBinding =
+			options.deleting ||
+			SONARR_BINDING_FIELDS.some(
+				(field) => changes?.[field] !== undefined && changes[field] !== current[field],
+			);
+		if (movesBinding) {
+			const mark = await tx.huntDispatchClaim.findFirst({
+				where: {
+					provider: "SONARR",
+					ownerId: userId,
+					instanceId: expected.id,
+					phase: "DISPATCH_MARKED",
+				},
+				select: { operationId: true },
+			});
+			if (mark)
+				throw new ConflictError(
+					"This Sonarr connection has an unconfirmed Hunting submission. Its identity cannot change until that submission is settled.",
+					{ code: "HUNTING_CONNECTION_HELD" },
+				);
+		}
+	}
 	const held = await tx.searchGrabClaim.findFirst({
 		where: { userId: options.userId, serviceInstanceId: current.id },
 		select: { attemptId: true },

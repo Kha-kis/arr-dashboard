@@ -216,6 +216,11 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 
 	// Get service gradient for accent bar
 	const serviceGradient = getServiceGradient(log.service);
+	const showSummaryMessage =
+		log.status === "skipped" ||
+		log.status === "error" ||
+		((log.service === "lidarr" || log.service === "readarr") && log.status === "partial") ||
+		(log.huntType === "missing" && (log.service === "sonarr" || log.service === "radarr"));
 
 	return (
 		<div
@@ -280,9 +285,9 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 								{isRunning ? "In Progress" : log.status}
 							</StatusBadge>
 						</div>
-						{!isRunning && log.message && (log.status === "skipped" || log.status === "error") && (
+						{!isRunning && log.message && showSummaryMessage && (
 							<p
-								className="mt-1 text-[11.5px] text-muted-foreground/60 truncate"
+								className="mt-1 text-[11.5px] text-muted-foreground/60 line-clamp-2 break-words"
 								title={log.message}
 							>
 								{log.message}
@@ -303,14 +308,14 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 							<>
 								<span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground/50">
 									<ListChecks className="h-3 w-3 shrink-0" />
-									{log.itemsSearched} searched
+									{log.itemsSearched} recorded {log.itemsSearched === 1 ? "search" : "searches"}
 								</span>
 								<span
 									className={`inline-flex items-center gap-1 text-[11px] ${log.itemsGrabbed > 0 ? "" : "text-muted-foreground/50"}`}
 									style={log.itemsGrabbed > 0 ? { color: SEMANTIC_COLORS.success.text } : undefined}
 								>
 									<Download className="h-3 w-3 shrink-0" />
-									{log.itemsGrabbed} grabbed
+									{log.itemsGrabbed} {log.itemsGrabbed === 1 ? "grab" : "grabs"} credited to Hunt
 								</span>
 							</>
 						)}
@@ -361,7 +366,7 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 								style={{ color: SEMANTIC_COLORS.success.text }}
 							>
 								<Download className="h-3.5 w-3.5" />
-								Grabbed Releases:
+								Recorded provider activity
 							</h4>
 							<div className="space-y-1.5">
 								{log.grabbedItems.slice(0, 10).map((item, i) => (
@@ -392,7 +397,7 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 								))}
 								{log.grabbedItems.length > 10 && (
 									<div className="text-xs text-muted-foreground/40 pl-3">
-										+{log.grabbedItems.length - 10} more grabbed
+										+{log.grabbedItems.length - 10} more observations
 									</div>
 								)}
 							</div>
@@ -403,7 +408,7 @@ const ActivityLogEntry = ({ log, animationDelay = 0 }: ActivityLogEntryProps) =>
 					{log.searchedItems && log.searchedItems.length > 0 && (
 						<div>
 							<h4 className="text-xs font-semibold text-muted-foreground/50 mb-2">
-								Searched Items:
+								Recorded search targets
 							</h4>
 							<div className="flex flex-wrap gap-1.5">
 								{log.searchedItems.slice(0, 10).map((item, i) => (

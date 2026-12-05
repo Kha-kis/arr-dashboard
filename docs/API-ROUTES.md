@@ -956,10 +956,38 @@ acknowledgement or positive rejection, a permitted connection deletion preserves
 recorded Grab outcome history. A concurrent connection conflict requires reviewing
 current state; it never authorizes an automatic provider retry.
 
-In releases with a Hunting search pause, `GET /api/hunting/status` supplies
-`searchPauseReason`. The manual trigger and scheduler toggle return HTTP 503.
-The pause covers scheduled and manual searches for every Hunting provider.
-Saved settings, search history and read-only Wanted coverage remain available.
+When Hunting searches are paused, `GET /api/hunting/status` supplies
+`searchPauseReason`. A paused manual trigger returns HTTP 503. A fully paused
+build also refuses the scheduler toggle. Saved settings, search history and
+read-only Wanted coverage remain available.
+
+Status also exposes per-instance `missingPauseReason`, `upgradePauseReason`,
+`missingHoldReason`, and `nextMissingEligibleAt`. In builds where
+Sonarr Missing is enabled, ARR can offer one native season search for a
+finished, wholly wanted standard season. The qualified provider version is
+Sonarr `5.0.0.3041`. A different reported version yields an unsupported-version
+hold after one charged system-status read. A failed or unreadable status
+response leaves the scope unverifiable. Neither outcome submits a command. ARR
+verifies the entire season under current filters and checks the
+active-count limit and overlapping download or import work separately. The
+queue threshold compares a complete active-count sample immediately before
+dispatch: a count equal to or above the configured limit pauses the search, and
+`0` disables this limit. Mixed, partly filed, or unverified seasons are
+deferred. Sonarr selects releases using its normal rules after the offer.
+Command acknowledgement alone establishes neither a grab nor an import.
+
+Manual and scheduled Sonarr Missing share the destination's anchored durable
+allowance and charge both reads and dispatch reservations. Insufficient
+remaining allowance returns HTTP 429 with `nextEligibleAt` when ARR can verify
+the reset time. A cap below the minimum for one verified season needs a
+configuration change. An unverified allowance is displayed as unknown.
+Initial enrollment requires one saved Sonarr connection. Once active, its
+unchanged binding can continue using the same allowance and claims when
+additional connections are saved. Those connections remain ineligible for
+Hunting. A credential or endpoint change on the bound connection and a Restore
+hold both require recovery review. When a Hunting submission remains
+unconfirmed, an identity change or removal of that connection returns HTTP 409.
+The connection edit does not cancel the submission or permit it to be retried.
 
 Hunting wanted reads require valid, stable provider totals on every page. A
 malformed response, inconsistent total, premature empty page, or exhausted

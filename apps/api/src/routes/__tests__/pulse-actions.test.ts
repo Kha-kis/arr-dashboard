@@ -66,6 +66,7 @@ vi.mock("../../lib/pulse/collectors.js", () => ({
 	pulseCollectors: [],
 }));
 
+import * as huntingPause from "../../lib/hunting/command-pause.js";
 import { dispatchPulseAction } from "../../lib/pulse/actions.js";
 import { registerPulseRoutes } from "../pulse.js";
 import { registerTestErrorHandler } from "./test-helpers.js";
@@ -277,23 +278,38 @@ describe("POST /pulse/:id/action — scheduler.enable", () => {
 		expect(markSchedulerEnabled).not.toHaveBeenCalled();
 	});
 
-	it("409 when a direct request tries to enable paused Hunting", async () => {
+	it("starts the Hunting scheduler when a mode supports execution", async () => {
 		huntingScheduler.isRunning.mockReturnValue(false);
 
 		const res = await inject("POST", "/pulse/signal-1/action", {
 			body: { ...body, target: { jobId: "hunting" } },
 		});
 
-		expect(res.statusCode).toBe(409);
-		expect(JSON.parse(res.payload)).toMatchObject({
-			error: "ConflictError",
-			message:
-				"Hunting searches are paused in this release. Use your provider directly to start a search.",
-		});
-		expect(huntingScheduler.isRunning).not.toHaveBeenCalled();
-		expect(huntingScheduler.start).not.toHaveBeenCalled();
+		expect(res.statusCode).toBe(200);
+		expect(res.json()).toEqual({ status: "ok" });
+		expect(huntingScheduler.start).toHaveBeenCalledOnce();
+		expect(huntingScheduler.start.mock.calls[0]?.[0].schedulerRegistry).toBe(app.schedulerRegistry);
 		expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
-		expect(markSchedulerEnabled).not.toHaveBeenCalled();
+		expect(markSchedulerEnabled).toHaveBeenCalledExactlyOnceWith("hunting");
+	});
+
+	it("refuses direct scheduler enablement when all Hunting searches are paused", async () => {
+		const reason = "Hunting searches are paused.";
+		const pause = vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(reason);
+		try {
+			const res = await inject("POST", "/pulse/signal-1/action", {
+				body: { ...body, target: { jobId: "hunting" } },
+			});
+
+			expect(res.statusCode).toBe(409);
+			expect(res.json()).toMatchObject({ error: "ConflictError", message: reason });
+			expect(huntingScheduler.isRunning).not.toHaveBeenCalled();
+			expect(huntingScheduler.start).not.toHaveBeenCalled();
+			expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
+			expect(markSchedulerEnabled).not.toHaveBeenCalled();
+		} finally {
+			pause.mockRestore();
+		}
 	});
 
 	it("400 when the payload fails Zod validation (unknown jobId)", async () => {

@@ -19,7 +19,11 @@ export interface InstanceHuntStatus {
 	lastUpgradeHunt: string | null;
 	searchesToday: number;
 	itemsFoundToday: number;
-	apiCallsThisHour: number;
+	apiCallsThisHour: number | null;
+	missingPauseReason?: string;
+	upgradePauseReason?: string;
+	missingHoldReason?: string;
+	nextMissingEligibleAt?: string;
 	hourlyApiCap: number;
 }
 

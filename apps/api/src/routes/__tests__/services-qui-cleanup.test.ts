@@ -574,10 +574,11 @@ describe("PUT /services/:id — qUI topology cleanup", () => {
 		// Edge case: an operator changes the service type on an existing
 		// instance via PUT. The instance is no longer QUI, so the old
 		// qui-keyed caches should be dropped.
-		mockRequireInstance.mockResolvedValue(makeQuiInstance({ enabled: true }));
-		mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-			makeSonarrInstance({ id: "qui-instance-1" }),
-		);
+		const existing = makeQuiInstance({ enabled: true });
+		mockRequireInstance.mockResolvedValue(existing);
+		mockPrisma.serviceInstance.findFirst
+			.mockResolvedValueOnce(existing)
+			.mockResolvedValue(makeSonarrInstance({ id: "qui-instance-1" }));
 
 		const res = await injectAuthenticated("PUT", "/services/qui-instance-1", {
 			body: { service: "sonarr" },

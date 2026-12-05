@@ -595,3 +595,18 @@ export type QuiActionClaim = Prisma.QuiActionClaimModel
  * can correlate it to a specific instance row.
  */
 export type QuiEventLog = Prisma.QuiEventLogModel
+/**
+ * Model HuntDispatchControl
+ * 
+ */
+export type HuntDispatchControl = Prisma.HuntDispatchControlModel
+/**
+ * Model HuntDispatchCursor
+ * 
+ */
+export type HuntDispatchCursor = Prisma.HuntDispatchCursorModel
+/**
+ * Model HuntDispatchClaim
+ * 
+ */
+export type HuntDispatchClaim = Prisma.HuntDispatchClaimModel

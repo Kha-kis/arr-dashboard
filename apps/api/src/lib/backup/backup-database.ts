@@ -9,6 +9,10 @@ import type { BackupData } from "@arr/shared";
 import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import { BackupCompatibilityError } from "../errors.js";
 import {
+	assertNoHuntRestoreAuthority,
+	writeHuntRestoreHold,
+} from "../hunting/hunt-restore-hold.js";
+import {
 	isLabelSyncMutationUnresolved,
 	parseLabelSyncMutationAttempt,
 } from "../label-sync/jellyfin-mutation-state.js";
@@ -112,10 +116,16 @@ export async function restorePreparedDatabase(
 				);
 			},
 			true,
-			async (tx) => {
-				if (admittedRuntime) await writeRestoreRuntimeCommit(tx, admittedRuntime);
+			{
+				beforeReplace: async (tx) => {
+					if (!admittedRuntime) return assertNoHuntRestoreAuthority(tx);
+					await writeHuntRestoreHold(tx, destinationInstallationId, admittedRuntime.restoreId);
+				},
+				beforeCommit: async (tx) => {
+					if (admittedRuntime) await writeRestoreRuntimeCommit(tx, admittedRuntime);
+				},
+				getNotificationProgress: () => notificationProgress,
 			},
-			() => notificationProgress,
 		);
 		publishedPreparedRestores.add(prepared);
 	} catch {
@@ -2214,8 +2224,11 @@ async function restoreDatabaseRecords(
 	compatibility: (client: PrismaClient | Prisma.TransactionClient) => Promise<void> = (client) =>
 		assertRestoreCompatibility(client, data),
 	prepared = false,
-	beforeCommit?: (tx: Prisma.TransactionClient) => Promise<void>,
-	getNotificationProgress?: () => NotificationRestoreProgress | undefined,
+	publication?: {
+		beforeReplace: (tx: Prisma.TransactionClient) => Promise<void>;
+		beforeCommit: (tx: Prisma.TransactionClient) => Promise<void>;
+		getNotificationProgress: () => NotificationRestoreProgress | undefined;
+	},
 ) {
 	validateSingletonCollections(data);
 	validateRestoreRecords(data);
@@ -2242,6 +2255,10 @@ async function restoreDatabaseRecords(
 			// service-level preflight closes the filesystem TOCTOU window; this check
 			// protects direct callers and races between preflight and transaction.
 			await compatibility(tx);
+			// Publish the Hunting hold before the first replacement write, in the
+			// same lock order as Sonarr connection mutation. Any later failure
+			// still rolls back the hold with the rest of the replacement.
+			await publication?.beforeReplace(tx);
 			if (prepared) {
 				await tx.notificationOutboxDelivery.deleteMany();
 				await tx.notificationOutboxEvent.updateMany({ data: { aggregateParentId: null } });
@@ -2583,7 +2600,7 @@ async function restoreDatabaseRecords(
 				});
 			}
 			if (prepared) {
-				const previous = getNotificationProgress?.();
+				const previous = publication?.getNotificationProgress();
 				const notificationEvents = (
 					(data.notificationOutboxEvents ?? []) as Prisma.NotificationOutboxEventCreateManyInput[]
 				).map((row) => ({
@@ -2658,7 +2675,7 @@ async function restoreDatabaseRecords(
 			}
 			// Positive outcome evidence shares the replacement transaction. A
 			// failed marker/fence aborts every insert, delete and session revocation.
-			await beforeCommit?.(tx);
+			await (publication?.beforeCommit ?? assertNoHuntRestoreAuthority)(tx);
 		},
 		{
 			isolationLevel: "Serializable",

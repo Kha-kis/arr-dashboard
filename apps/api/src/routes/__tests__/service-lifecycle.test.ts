@@ -247,6 +247,8 @@ function createPrismaStub() {
 			return row?.userId === userId ? 1 : 0;
 		}),
 		searchGrabClaim: { findFirst: vi.fn().mockResolvedValue(null) },
+		huntDispatchControl: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+		huntDispatchClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 		arrImportOperation: {
 			findFirst: vi.fn().mockResolvedValue(null),
 			count: vi.fn().mockResolvedValue(0),
