@@ -83,8 +83,11 @@ a captured run.
    same inputs before retrying a flaky check.
 2. Run the narrow focused test or native phase that matches the changed
    path. A direct Vitest run is appropriate for ordinary unit tests.
-3. Run `pnpm run validate:pr` once on the coherent patch. Serialize complete
-   native runs on a single host. For a resource-constrained local run,
+3. Run focused local checks on the coherent patch and wait for full GitHub CI
+   on the final code candidate. Add local ARR-Test qualification for the
+   platform-specific behavior the change affects. Use `pnpm run validate:pr`
+   when the applicable risk or release process requires a complete local gate.
+   Schedule native runs on eligible isolated lanes with measured capacity.
    `ARR_API_TEST_WORKERS=1 pnpm run validate:pr` limits SQLite workers without
    changing deadlines or test selections.
 4. Record the exact source and tree, commands, outcomes, fixture versions,

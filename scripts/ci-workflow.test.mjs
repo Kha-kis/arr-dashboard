@@ -12,6 +12,7 @@ const workflow = parse(readFileSync(new URL(".github/workflows/ci.yml", root), "
 const jobs = workflow.jobs;
 const smoke = parse(readFileSync(new URL(".github/workflows/docker-smoke.yml", root), "utf8"));
 const required = [
+	"scope",
 	"quality",
 	"database-contracts",
 	"api-sqlite",
@@ -67,25 +68,43 @@ test("required check waits for every qualification job in an acyclic graph", () 
 	assert.equal(jobs["lint-and-test"].if, "always()");
 	assert.deepEqual([...jobs["lint-and-test"].needs].sort(), [...required].sort());
 	for (const name of required) {
-		const dependencies = { quality: [], e2e: ["e2e-build"] };
-		assert.deepEqual(jobs[name].needs ?? [], dependencies[name] ?? ["quality"]);
+		const dependencies = {
+			scope: [],
+			quality: ["scope"],
+			"api-sqlite": ["scope"],
+			e2e: ["scope", "e2e-build"],
+		};
+		assert.deepEqual(jobs[name].needs ?? [], dependencies[name] ?? ["scope", "quality"]);
+		assert.equal(
+			jobs[name].if,
+			name === "scope" ? undefined : "needs.scope.outputs.mode == 'full'",
+		);
 		assert.equal(jobs[name]["continue-on-error"], undefined);
 	}
 });
 
-test("actual aggregate script succeeds only for the exact complete successful result map", () => {
+test("the required result validates both full and explicitly scoped documentation runs", () => {
 	const aggregate = step("lint-and-test", "Require every qualification job");
 	assert.equal(aggregate.env.NEEDS_JSON, "${{ toJSON(needs) }}");
 	const success = Object.fromEntries(required.map((name) => [name, { result: "success" }]));
-	const execute = (input) =>
+	success.scope.outputs = { mode: "full" };
+	const documentation = Object.fromEntries(required.map((name) => [name, { result: "skipped" }]));
+	documentation.scope = { result: "success", outputs: { mode: "docs" } };
+	const execute = (input, event = "pull_request") =>
 		spawnSync("bash", ["-e", "-o", "pipefail", "-c", aggregate.run], {
 			env: {
 				PATH: process.env.PATH,
+				GITHUB_EVENT_NAME: event,
 				NEEDS_JSON: typeof input === "string" ? input : JSON.stringify(input),
 			},
 			encoding: "utf8",
 		});
 	assert.equal(execute(success).status, 0);
+	assert.equal(execute(success, "push").status, 0);
+	assert.equal(execute(documentation).status, 0);
+	assert.equal(execute(documentation, "push").status, 1);
+	assert.equal(execute({ ...success, scope: documentation.scope }).status, 1);
+	assert.equal(execute({ ...documentation, quality: { result: "failure" } }).status, 1);
 	for (const name of required) {
 		for (const result of ["failure", "cancelled", "skipped", "", "unknown", null]) {
 			assert.equal(execute({ ...success, [name]: { result } }).status, 1, `${name}: ${result}`);
@@ -104,6 +123,142 @@ test("actual aggregate script succeeds only for the exact complete successful re
 		{ ...success, extra: { result: "success" } },
 	]) {
 		assert.equal(execute(invalid).status, 1);
+	}
+});
+
+test("only verified edits to allowlisted prose use documentation mode", () => {
+	const directory = mkdtempSync(join(tmpdir(), "arr-ci-scope-"));
+	const eventPath = join(directory, "event.json");
+	const outputPath = join(directory, "output");
+	const git = (args, input) => {
+		const run = spawnSync("git", args, {
+			cwd: directory,
+			input,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "CI fixture",
+				GIT_AUTHOR_EMAIL: "ci-fixture@example.invalid",
+				GIT_COMMITTER_NAME: "CI fixture",
+				GIT_COMMITTER_EMAIL: "ci-fixture@example.invalid",
+			},
+		});
+		assert.equal(run.status, 0, run.stderr);
+		return run.stdout.trim();
+	};
+	const stage = (file, body, mode = "100644") => {
+		const blob = git(["hash-object", "-w", "--stdin"], body);
+		git(["update-index", "--add", "--cacheinfo", mode, blob, file]);
+	};
+	const commitTree = (tree, ...parents) =>
+		git(["commit-tree", tree, ...parents.flatMap((sha) => ["-p", sha]), "-m", "CI fixture"]);
+	const checkout = step("scope", "Checkout candidate and merge parents");
+	assert.deepEqual(checkout.with, { "fetch-depth": 2, "persist-credentials": false });
+	const select = step("scope", "Verify scope and check documentation changes");
+	assert.equal(select.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+
+	try {
+		git(["init", "--quiet", "--object-format=sha1"]);
+		stage("README.md", "Old prose\n");
+		stage("docs/API-ROUTES.md", "Old documented route\n");
+		stage("app.ts", "export {};\n");
+		const oldBase = commitTree(git(["write-tree"]));
+		stage("scripts/ci-scope.mjs", readFileSync(new URL("scripts/ci-scope.mjs", root), "utf8"));
+		const base = commitTree(git(["write-tree"]), oldBase);
+		const scenario = (
+			apply,
+			{
+				event = "pull_request",
+				fixtureBase = base,
+				eventBase = fixtureBase,
+				expectedHead,
+				input,
+			} = {},
+		) => {
+			git(["read-tree", fixtureBase]);
+			apply();
+			const tree = git(["write-tree"]);
+			const head = commitTree(tree, fixtureBase);
+			const preview = commitTree(tree, fixtureBase, head);
+			git(["update-ref", "HEAD", preview]);
+			writeFileSync(
+				eventPath,
+				input ??
+					JSON.stringify({
+						pull_request: { base: { sha: eventBase }, head: { sha: head } },
+					}),
+			);
+			writeFileSync(outputPath, "");
+			const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", select.run], {
+				cwd: directory,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					GITHUB_EVENT_NAME: event,
+					GITHUB_EVENT_PATH: eventPath,
+					GITHUB_SHA: expectedHead ?? preview,
+					GITHUB_OUTPUT: outputPath,
+					PR_BASE_SHA: eventBase,
+					RUNNER_TEMP: directory,
+				},
+			});
+			assert.equal(run.error, undefined, run.stderr);
+			return [run.status, readFileSync(outputPath, "utf8")];
+		};
+		const prose = () => stage("README.md", "Updated prose.\n");
+		assert.deepEqual(scenario(prose), [0, "mode=docs\n"]);
+		assert.deepEqual(scenario(prose, { fixtureBase: oldBase }), [0, "mode=full\n"]);
+		assert.deepEqual(
+			scenario(() => {
+				prose();
+				stage("scripts/ci-scope.mjs", "throw new Error('untrusted selector');\n");
+			}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(scenario(prose, { event: "push" }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { input: "{bad" }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { eventBase: "1".repeat(40) }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { expectedHead: base }), [0, "mode=full\n"]);
+		assert.deepEqual(
+			scenario(() => {}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "Bad prose \n")),
+			[2, ""],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "Updated prose.\n", "100755")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "other-target.md", "120000")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => {
+				prose();
+				stage("app.ts", "export const value = 1;\n");
+			}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("docs/API-ROUTES.md", "Different route\n")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => git(["update-index", "--force-remove", "README.md"])),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => {
+				git(["update-index", "--force-remove", "README.md"]);
+				stage("CHANGELOG.md", "Old prose\n");
+			}),
+			[0, "mode=full\n"],
+		);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
 	}
 });
 
@@ -351,9 +506,11 @@ test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke c
 	assert.equal(jobs.docker.steps, undefined);
 	assert.deepEqual(jobs.docker.permissions, { contents: "read" });
 	assert.deepEqual(smoke.permissions, { contents: "read" });
+	const cacheWriter =
+		"github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'";
 	assert.deepEqual(jobs.docker.secrets, {
-		DOCKERHUB_USERNAME: "${{ secrets.DOCKERHUB_USERNAME }}",
-		DOCKERHUB_TOKEN: "${{ secrets.DOCKERHUB_TOKEN }}",
+		DOCKERHUB_USERNAME: `\${{ ${cacheWriter} && secrets.DOCKERHUB_USERNAME || '' }}`,
+		DOCKERHUB_TOKEN: `\${{ ${cacheWriter} && secrets.DOCKERHUB_TOKEN || '' }}`,
 	});
 	assert.deepEqual(smoke.on.workflow_call.secrets, {
 		DOCKERHUB_USERNAME: { required: false },

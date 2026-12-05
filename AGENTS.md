@@ -108,25 +108,25 @@ entire repository gauntlet after every edit.
    applicability to the current head is checked. Wait for the configured
    GitHub Codex review result and for every PR-triggered check to finish; do not
    merge merely because the minimum branch-protection checks are green.
-6. Run the full verification gauntlet once at the PR boundary and again only
-   when the final diff, base, or release candidate changes materially.
+6. Run focused local checks before opening a PR. Use the full GitHub CI
+   result for the final code candidate, and repeat local qualification when a
+   material change invalidates its coverage.
 7. Add live browser, disposable integration, published-image, or soak evidence
    only where it proves behavior that repository tests cannot.
 
 ## Verification gauntlet
 
-Run the narrowest useful test while iterating. Before every PR:
+Run the narrowest useful checks while iterating. Before opening a PR, run the
+focused tests and checks for the change and its affected callers. GitHub runs
+the full code matrix and required aggregate on the merge candidate. The
+documentation-only path requires an exact allowlisted prose diff and its own
+check result. Report the checks that actually ran.
 
-```bash
-pnpm run format
-pnpm --filter @arr/shared build   # required when packages/shared changed
-pnpm run typecheck                # root Turbo check; per-package tsc is insufficient
-pnpm run test
-pnpm run lint
-```
-
-Use the matching local validation workflow when available, but the commands
-above remain the repository's authoritative gate.
+Use ARR-Test for local Linux behavior that needs direct verification, including
+SQLite WAL/DELETE, Restore, host storage, native PostgreSQL, and packaged
+runtime behavior. Run local `pnpm run validate:pr` when the applicable risk,
+explicit qualification decision, or release process requires the complete
+native gauntlet. Use the exact target environment and record what it covers.
 
 Run `pnpm run build` for release-sensitive, dependency, Docker, routing, or
 substantial frontend changes. Live-verify user-visible behavior in a real

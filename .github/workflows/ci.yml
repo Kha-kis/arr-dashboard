@@ -21,9 +21,39 @@ env:
   NODE_VERSION: "22"
 
 jobs:
+  scope:
+    name: Select CI checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - name: Checkout candidate and merge parents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify scope and check documentation changes
+        id: select
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Use the base's selector so a change to the selector itself cannot opt out.
+          selector="$RUNNER_TEMP/arr-ci-scope.mjs"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE_SHA" =~ ^[a-f0-9]{40}$ ]] &&
+             git show "$PR_BASE_SHA:scripts/ci-scope.mjs" > "$selector" 2>/dev/null; then
+            node "$selector"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
   quality:
     name: Quality Checks
     runs-on: ubuntu-latest
+    needs: [scope]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -83,7 +113,8 @@ jobs:
   database-contracts:
     name: Database Persistence Contracts
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     services:
       postgres:
@@ -148,7 +179,8 @@ jobs:
   api-sqlite:
     name: API SQLite (${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope]
+    if: needs.scope.outputs.mode == 'full'
 
     strategy:
       fail-fast: false
@@ -180,7 +212,8 @@ jobs:
   api-postgres:
     name: API Native PostgreSQL
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -204,7 +237,8 @@ jobs:
   web-tests:
     name: Web and Shared Tests
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -233,7 +267,8 @@ jobs:
   contracts-and-heap:
     name: Node, Root Contracts & Heap
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -273,7 +308,7 @@ jobs:
     name: Lint, Type Check & Test
     runs-on: ubuntu-latest
     if: always()
-    needs: [quality, database-contracts, api-sqlite, api-postgres, web-tests, contracts-and-heap, postgresql-contract, e2e-build, e2e, docker]
+    needs: [scope, quality, database-contracts, api-sqlite, api-postgres, web-tests, contracts-and-heap, postgresql-contract, e2e-build, e2e, docker]
     steps:
       - name: Require every qualification job
         env:
@@ -281,23 +316,32 @@ jobs:
         run: |
           node <<'NODE'
           const required = [
-            'quality', 'database-contracts', 'api-sqlite', 'api-postgres', 'web-tests',
+            'scope', 'quality', 'database-contracts', 'api-sqlite', 'api-postgres', 'web-tests',
             'contracts-and-heap', 'postgresql-contract', 'e2e-build', 'e2e', 'docker',
           ];
           let results;
           try { results = JSON.parse(process.env.NEEDS_JSON); } catch { process.exit(1); }
           if (!results || Array.isArray(results) || typeof results !== 'object' ||
               Object.keys(results).length !== required.length ||
-              !required.every((job) => Object.hasOwn(results, job) && results[job]?.result === 'success')) {
-            process.stderr.write('Qualification incomplete: every required job must succeed.\n');
+              results.scope?.result !== 'success') process.exit(1);
+          const mode = results.scope.outputs?.mode;
+          if (mode !== 'full' && (mode !== 'docs' || process.env.GITHUB_EVENT_NAME !== 'pull_request')) {
             process.exit(1);
+          }
+          const expected = mode === 'docs' ? 'skipped' : 'success';
+          for (const job of required.filter((name) => name !== 'scope')) {
+            if (!Object.hasOwn(results, job) || results[job]?.result !== expected) {
+              process.stderr.write('Unexpected qualification result for ' + job + '\n');
+              process.exit(1);
+            }
           }
           NODE
 
   postgresql-contract:
     name: PostgreSQL Persistence Contract
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
     timeout-minutes: 10
 
     services:
@@ -356,7 +400,8 @@ jobs:
   e2e-build:
     name: Build E2E application
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
     timeout-minutes: 10
 
     steps:
@@ -406,7 +451,8 @@ jobs:
   e2e:
     name: E2E Tests (${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
     runs-on: ubuntu-latest
-    needs: [e2e-build]
+    needs: [scope, e2e-build]
+    if: needs.scope.outputs.mode == 'full'
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -523,10 +569,11 @@ jobs:
   # One AMD64 image serves the file-layout and runtime smoke checks.
   docker:
     name: Docker Smoke Test
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
     uses: ./.github/workflows/docker-smoke.yml
     permissions:
       contents: read
     secrets:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_USERNAME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]' && secrets.DOCKERHUB_USERNAME || '' }}
+      DOCKERHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]' && secrets.DOCKERHUB_TOKEN || '' }}
