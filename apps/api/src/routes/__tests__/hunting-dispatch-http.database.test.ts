@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -36,6 +37,7 @@ type Event = {
 	query: Record<string, string>;
 	body: unknown;
 	responseBody?: unknown;
+	queueQuery?: [string, string][];
 };
 type SonarrScenario = Readonly<{
 	parent: Record<string, unknown>;
@@ -46,6 +48,52 @@ type SonarrScenario = Readonly<{
 	dropCommandResponse?: boolean;
 	onRequest?: (event: Event) => Promise<void>;
 }>;
+function orderedQuery(query: URLSearchParams) {
+	return [...query].sort(
+		([leftKey, leftValue], [rightKey, rightValue]) =>
+			leftKey.localeCompare(rightKey) || leftValue.localeCompare(rightValue),
+	);
+}
+
+const activeQueueQuery = orderedQuery(
+	new URLSearchParams(
+		"page=1&pageSize=1&status=queued&status=downloading&status=paused&status=delay",
+	),
+);
+const overlapQueueQuery = orderedQuery(
+	new URLSearchParams("page=1&pageSize=512&includeUnknownSeriesItems=true&includeEpisode=true"),
+);
+
+function expectQueueExchange(
+	wire: Event[],
+	activeRows: readonly Record<string, unknown>[],
+	overlapRows: readonly Record<string, unknown>[],
+) {
+	expect(
+		wire
+			.filter((event) => event.path === "/api/v3/queue")
+			.map((event) => ({
+				instance: event.instance,
+				method: event.method,
+				query: event.queueQuery,
+				response: event.responseBody,
+			})),
+	).toEqual([
+		{
+			instance: "sonarr",
+			method: "GET",
+			query: activeQueueQuery,
+			response: { page: 1, pageSize: 1, totalRecords: activeRows.length, records: activeRows },
+		},
+		{
+			instance: "sonarr",
+			method: "GET",
+			query: overlapQueueQuery,
+			response: { page: 1, pageSize: 512, totalRecords: overlapRows.length, records: overlapRows },
+		},
+	]);
+}
+
 const branches = [
 	{
 		service: "SONARR",
@@ -247,7 +295,11 @@ describe("Hunting native installed-SDK dispatch", () => {
 						return;
 					case "queue":
 						{
-							const overlap = event.query.pageSize === "100";
+							assert.equal(event.path, "/api/v3/queue");
+							const queueQuery = orderedQuery(url.searchParams);
+							event.queueQuery = queueQuery;
+							const overlap = isDeepStrictEqual(queueQuery, overlapQueueQuery);
+							if (!overlap) assert.deepEqual(queueQuery, activeQueueQuery);
 							const records = overlap
 								? (sonarrScenario?.overlapQueueRows ?? [])
 								: sonarrScenario?.activeQueueCount
@@ -630,12 +682,41 @@ describe("Hunting native installed-SDK dispatch", () => {
 				data: { hourlyApiCap: 100 },
 			}),
 		);
-		await run(() =>
-			native.prisma.huntDispatchControl.update({
+		await run(async () => {
+			const control = await native.prisma.huntDispatchControl.update({
 				where: { id: 1 },
 				data: { reservedReads: 0, reservedOffers: 0 },
-			}),
-		);
+			});
+			const scope = {
+				provider: "SONARR",
+				target: "SEASON",
+				seriesId: 12,
+				seasonNumber: 1,
+			} as const;
+			if (await native.prisma.huntDispatchClaim.findFirst({ where: scope })) return;
+			// A focused run does not execute the earlier case that acknowledges S1.
+			const witness = await readSonarrMissingDispatchWitness(native.prisma, "owner", "sonarr");
+			assert(witness);
+			const now = BigInt(Date.now());
+			await native.prisma.huntDispatchClaim.create({
+				data: {
+					...scope,
+					operationId: "synthetic-acknowledged-s1",
+					incarnation: control.incarnation,
+					authorityEpoch: control.authorityEpoch,
+					ownerId: "owner",
+					instanceId: "sonarr",
+					...witness,
+					episodeId: -1,
+					phase: "ACKNOWLEDGED",
+					reservedAtMs: now,
+					markedAtMs: now,
+					acknowledgedAtMs: now,
+					providerCommandId: 50,
+					providerStatus: "queued",
+				},
+			});
+		});
 		const start = events.length;
 		const previousLogs = await run(() =>
 			native.prisma.huntLog.findMany({ where: { instanceId: "sonarr" }, select: { id: true } }),
@@ -647,6 +728,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 					orderBy: { startedAt: "desc" },
 				}),
 			);
+		const wire: Event[] = [];
 		const resumedAt = new Date(Date.now() + 6 * 60_000);
 		vi.useFakeTimers({ now: resumedAt, toFake: ["Date"] });
 		try {
@@ -671,24 +753,46 @@ describe("Hunting native installed-SDK dispatch", () => {
 				.toBeGreaterThanOrEqual(Math.max(resumedAt.getTime(), completedAt.getTime()));
 		} finally {
 			vi.useRealTimers();
+			wire.push(...events.slice(start));
+			observations.push({ case: "s2-with-distinct-s1-queue", wire });
 		}
-		const wire = events.slice(start);
+		expectQueueExchange(
+			wire,
+			[{ id: 81, episode: null }],
+			[
+				expect.objectContaining({
+					id: 81,
+					seriesId: 12,
+					seasonNumber: 1,
+					episodeId: 13,
+					episode: { id: 13, seriesId: 12, seasonNumber: 1 },
+				}),
+			],
+		);
 		expect(
-			wire.filter((event) => event.path === "/api/v3/command").map((event) => event.body),
-		).toEqual([{ name: "SeasonSearch", seriesId: 12, seasonNumber: 2 }]);
-		expect(
-			wire.find((event) => event.path === "/api/v3/queue" && event.query.pageSize === "100")
-				?.responseBody,
-		).toMatchObject({ totalRecords: 1, records: [{ seriesId: 12, seasonNumber: 1 }] });
-		expect(
-			await run(() => native.prisma.huntDispatchClaim.findMany({ where: { seriesId: 12 } })),
-		).toEqual(
+			wire.filter((event) => event.method === "POST").map(({ path, body }) => ({ path, body })),
+		).toEqual([
+			{ path: "/api/v3/command", body: { name: "SeasonSearch", seriesId: 12, seasonNumber: 2 } },
+		]);
+		const claims = await run(() =>
+			native.prisma.huntDispatchClaim.findMany({
+				where: { seriesId: 12 },
+				select: { target: true, seasonNumber: true, phase: true, providerCommandId: true },
+			}),
+		);
+		observations.push({ case: "s2-with-distinct-s1-settlement", claims });
+		expect(claims).toEqual(
 			expect.arrayContaining([
-				expect.objectContaining({ target: "SEASON", seasonNumber: 1 }),
-				expect.objectContaining({ target: "SEASON", seasonNumber: 2, phase: "ACKNOWLEDGED" }),
+				expect.objectContaining({ target: "SEASON", seasonNumber: 1, phase: "ACKNOWLEDGED" }),
+				expect.objectContaining({
+					target: "SEASON",
+					seasonNumber: 2,
+					phase: "ACKNOWLEDGED",
+					providerCommandId: 51,
+				}),
 			]),
 		);
-		observations.push({ case: "s2-with-distinct-s1-queue", wire });
+		expect(claims.filter((claim) => claim.seasonNumber === 2)).toHaveLength(1);
 	});
 
 	it("withholds a separate S2 attempt when its completed import is still in the queue", async () => {
@@ -742,25 +846,36 @@ describe("Hunting native installed-SDK dispatch", () => {
 			executeScopedSonarrMissing(app, { id: "sonarr", userId: "owner" }, "manual"),
 		);
 		const wire = events.slice(start);
-		expect(result.message).toContain("conflicting queue or import work");
-		expect(
-			wire.find((event) => event.path === "/api/v3/queue" && event.query.pageSize === "100")
-				?.responseBody,
-		).toMatchObject({
-			totalRecords: 1,
-			records: [
-				{ status: "completed", trackedDownloadState: "importPending", seriesId, seasonNumber: 2 },
-			],
+		const claim = await run(() =>
+			native.prisma.huntDispatchClaim.findFirst({
+				where: { seriesId, seasonNumber: 2 },
+				select: { phase: true, providerCommandId: true },
+			}),
+		);
+		observations.push({
+			case: "completed-s2-import-withheld",
+			result: result.message,
+			wire,
+			claim,
 		});
-		expect(wire.filter((event) => event.path === "/api/v3/command")).toEqual([]);
-		expect(
-			await run(() =>
-				native.prisma.huntDispatchClaim.findFirst({
-					where: { seriesId, seasonNumber: 2 },
+		expectQueueExchange(
+			wire,
+			[],
+			[
+				expect.objectContaining({
+					id: 92,
+					seriesId,
+					seasonNumber: 2,
+					episodeId: episode.id,
+					status: "completed",
+					trackedDownloadState: "importPending",
+					episode: { id: episode.id, seriesId, seasonNumber: 2 },
 				}),
-			),
-		).toMatchObject({ phase: "PROVEN_NOT_OFFERED", providerCommandId: null });
-		observations.push({ case: "completed-s2-import-withheld", result: result.message, wire });
+			],
+		);
+		expect(result.message).toContain("conflicting queue or import work");
+		expect(wire.filter((event) => event.method === "POST")).toEqual([]);
+		expect(claim).toMatchObject({ phase: "PROVEN_NOT_OFFERED", providerCommandId: null });
 
 		// Isolate the independent, destination-local hold from the queue protection.
 		sonarrScenario = { ...sonarrScenario, activeQueueCount: 0, overlapQueueRows: [] };
