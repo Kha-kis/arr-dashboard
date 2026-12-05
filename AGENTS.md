@@ -19,8 +19,10 @@ state, and maintainer-only coordination belong outside the public repository.
   stable users are affected, then forward-port with a separate `next` change;
   do not merge the branches wholesale.
 - Squash-merge PRs. Keep each PR focused on one coherent concern.
-- Never `@`-mention anyone in PR or issue text. The owner is `Kha-kis`;
-  `khak1s` is an unrelated GitHub user. Attribute with backticks or prose.
+- Refer to people and teams in prose in PRs and issues. The owner is `Kha-kis`;
+  `khak1s` is an unrelated GitHub user. For a selected Codex review, use the
+  `@codex review` bot command in a dedicated PR comment as described in the
+  [review contract](docs/CODE-REVIEW.md#phase-2-initial-broad-review).
 - Use a standalone `Closes #N` PR-body line only after reproducing the
   reporter's actual scenario and verifying the fix against it. Otherwise use
   `Related to #N`. Sanitize commit messages as an independent auto-close

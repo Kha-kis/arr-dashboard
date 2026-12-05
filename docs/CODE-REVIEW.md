@@ -93,9 +93,9 @@ and the independent review that covered it.
 Use a targeted second review for material changes to authorization, migrations,
 CI gates, or release workflows. Choose an independent specialist or GitHub Codex
 for the question. Record the reviewer, question, and reviewed head in the review
-plan. When selecting Codex, use `@codex review` with the question after checking for
-an existing matching review. Keep the independent reviews required by the risk
-tier.
+plan. When selecting Codex, first check for an existing matching review, then
+use `@codex review` with the question in a dedicated PR comment. Keep the
+independent reviews required by the risk tier.
 
 ### Phase 3: consolidated correction
 
