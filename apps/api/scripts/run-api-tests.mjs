@@ -11,10 +11,8 @@ import { prepareNativeTestActors } from "./native-test-actors.mjs";
 const apiRoot = fileURLToPath(new URL("..", import.meta.url));
 const require = createRequire(join(apiRoot, "package.json"));
 const vitest = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-const { vitestArguments, sqliteWorkers, runSqlite, runPostgres } = selectApiTestPhases(
-	process.argv.slice(2),
-	process.env.ARR_API_TEST_WORKERS,
-);
+const { vitestArguments, balancedSqliteShard, sqliteWorkers, runSqlite, runPostgres } =
+	selectApiTestPhases(process.argv.slice(2), process.env.ARR_API_TEST_WORKERS);
 const cleanEnvironment = () => ({
 	PATH: process.env.PATH,
 	HOME: process.env.HOME,
@@ -74,11 +72,16 @@ try {
 	if (runSqlite) {
 		actors = await prepareNativeTestActors({ apiRoot });
 		const sqliteConfig = join(actors.directory, "vitest.sqlite.mjs");
-		await writeFile(
-			sqliteConfig,
-			`export default ${JSON.stringify({ root: apiRoot, envDir: false, cacheDir: join(actors.directory, "vite") })};\n`,
-			{ flag: "wx", mode: 0o600 },
-		);
+		const sqliteOptions = JSON.stringify({
+			root: apiRoot,
+			envDir: false,
+			cacheDir: join(actors.directory, "vite"),
+		});
+		const sequencerUrl = JSON.stringify(new URL("./sqlite-ci-sequencer.mjs", import.meta.url).href);
+		const configSource = balancedSqliteShard
+			? `const { default: sequencer } = await import(${sequencerUrl});\nexport default { ...${sqliteOptions}, test: { sequence: { sequencer } } };\n`
+			: `export default ${sqliteOptions};\n`;
+		await writeFile(sqliteConfig, configSource, { flag: "wx", mode: 0o600 });
 		// Preparation occurs INSIDE the Turbo task; no inherited private actor paths.
 		await run(
 			[
@@ -86,6 +89,7 @@ try {
 				"--config",
 				sqliteConfig,
 				...vitestArguments,
+				...(balancedSqliteShard ? [`--shard=${balancedSqliteShard}`] : []),
 				`--maxWorkers=${sqliteWorkers}`,
 				...pgOnlySuites.flatMap((suite) => ["--exclude", suite]),
 				...nodeOnlySuites.flatMap((suite) => ["--exclude", suite]),

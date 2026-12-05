@@ -1,8 +1,15 @@
 name: Docker Smoke Test
 
 on:
+  workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+  # CI calls this workflow for its own branches. Keep the legacy branch standalone.
   pull_request:
-    branches: [main, "feat/v2.9", "fix/**"]
+    branches: ["feat/v2.9"]
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -10,7 +17,7 @@ on:
       - "LICENSE"
       - ".gitignore"
   push:
-    branches: [main, "feat/v2.9"]
+    branches: ["feat/v2.9"]
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -19,8 +26,11 @@ on:
       - ".gitignore"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: docker-smoke-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   DOCKERHUB_IMAGE: khak1s/arr-dashboard
@@ -42,9 +52,9 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Pull request smoke scripts run without Docker Hub credentials.
+      # Only trusted main pushes warm the shared Docker Hub cache.
       - name: Log in to Docker Hub (for cache)
-        if: github.event_name == 'push' && github.actor != 'dependabot[bot]'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -62,6 +72,10 @@ jobs:
             VERSION=smoke-test
             COMMIT_SHA=${{ github.sha }}
           cache-from: type=registry,ref=${{ env.DOCKERHUB_IMAGE }}:buildcache-linux-amd64
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]' && format('type=registry,ref={0}:buildcache-linux-amd64,mode=max', env.DOCKERHUB_IMAGE) || '' }}
+
+      - name: Validate runtime file layout
+        run: docker run --rm --entrypoint sh arr-dashboard:smoke /app/api/validate-runtime.sh
 
       - name: Test delayed startup and post-start liveness failure
         run: |
@@ -76,7 +90,9 @@ jobs:
         with:
           name: smoke-image
           path: /tmp/smoke-image.tar
-          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
 
   # ── SQLite smoke test ──
   smoke-sqlite:

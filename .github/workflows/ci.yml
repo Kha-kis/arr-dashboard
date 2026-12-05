@@ -19,12 +19,41 @@ concurrency:
 
 env:
   NODE_VERSION: "22"
-  DOCKERHUB_IMAGE: khak1s/arr-dashboard
 
 jobs:
+  scope:
+    name: Select CI checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - name: Checkout candidate and merge parents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify scope and check documentation changes
+        id: select
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Use the base's selector so a change to the selector itself cannot opt out.
+          selector="$RUNNER_TEMP/arr-ci-scope.mjs"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE_SHA" =~ ^[a-f0-9]{40}$ ]] &&
+             git show "$PR_BASE_SHA:scripts/ci-scope.mjs" > "$selector" 2>/dev/null; then
+            node "$selector"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          fi
+
   quality:
     name: Quality Checks
     runs-on: ubuntu-latest
+    needs: [scope]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -84,7 +113,8 @@ jobs:
   database-contracts:
     name: Database Persistence Contracts
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     services:
       postgres:
@@ -126,12 +156,6 @@ jobs:
         env:
           DATABASE_URL: file:./prisma/test-integration.db
 
-      - name: Run deployment-state persistence contract
-        run: pnpm exec vitest run src/lib/trash-guides/__tests__/deployment-state-persistence.test.ts
-        working-directory: apps/api
-        env:
-          TEST_DB: "true"
-
       - name: Run override-route persistence contract (SQLite)
         run: pnpm exec vitest run src/routes/trash-guides/__tests__/instance-quality-profile-routes.database.test.ts
         working-directory: apps/api
@@ -155,7 +179,8 @@ jobs:
   api-sqlite:
     name: API SQLite (${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope]
+    if: needs.scope.outputs.mode == 'full'
 
     strategy:
       fail-fast: false
@@ -180,14 +205,15 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run API SQLite shard
-        run: pnpm --filter @arr/api run test:sqlite --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+        run: pnpm --filter @arr/api run test:sqlite --balanced-sqlite-shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
         env:
           ARR_API_TEST_WORKERS: "1"
 
   api-postgres:
     name: API Native PostgreSQL
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -209,33 +235,10 @@ jobs:
         run: pnpm --filter @arr/api run test:postgres
 
   web-tests:
-    name: Web Tests
+    name: Web and Shared Tests
     runs-on: ubuntu-latest
-    needs: [quality]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: "pnpm"
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run web tests
-        run: pnpm exec turbo run test --filter=@arr/web
-
-  shared-tests:
-    name: Shared Tests
-    runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -254,12 +257,18 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run shared tests
+        id: shared-tests
         run: pnpm exec turbo run test --filter=@arr/shared
+
+      - name: Run web tests
+        if: success() || steps.shared-tests.outcome == 'failure'
+        run: pnpm exec turbo run test --filter=@arr/web
 
   contracts-and-heap:
     name: Node, Root Contracts & Heap
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
 
     steps:
       - name: Checkout code
@@ -299,7 +308,7 @@ jobs:
     name: Lint, Type Check & Test
     runs-on: ubuntu-latest
     if: always()
-    needs: [quality, database-contracts, api-sqlite, api-postgres, web-tests, shared-tests, contracts-and-heap, postgresql-contract, e2e, docker]
+    needs: [scope, quality, database-contracts, api-sqlite, api-postgres, web-tests, contracts-and-heap, postgresql-contract, e2e-build, e2e, docker]
     steps:
       - name: Require every qualification job
         env:
@@ -307,23 +316,32 @@ jobs:
         run: |
           node <<'NODE'
           const required = [
-            'quality', 'database-contracts', 'api-sqlite', 'api-postgres', 'web-tests',
-            'shared-tests', 'contracts-and-heap', 'postgresql-contract', 'e2e', 'docker',
+            'scope', 'quality', 'database-contracts', 'api-sqlite', 'api-postgres', 'web-tests',
+            'contracts-and-heap', 'postgresql-contract', 'e2e-build', 'e2e', 'docker',
           ];
           let results;
           try { results = JSON.parse(process.env.NEEDS_JSON); } catch { process.exit(1); }
           if (!results || Array.isArray(results) || typeof results !== 'object' ||
               Object.keys(results).length !== required.length ||
-              !required.every((job) => Object.hasOwn(results, job) && results[job]?.result === 'success')) {
-            process.stderr.write('Qualification incomplete: every required job must succeed.\n');
+              results.scope?.result !== 'success') process.exit(1);
+          const mode = results.scope.outputs?.mode;
+          if (mode !== 'full' && (mode !== 'docs' || process.env.GITHUB_EVENT_NAME !== 'pull_request')) {
             process.exit(1);
+          }
+          const expected = mode === 'docs' ? 'skipped' : 'success';
+          for (const job of required.filter((name) => name !== 'scope')) {
+            if (!Object.hasOwn(results, job) || results[job]?.result !== expected) {
+              process.stderr.write('Unexpected qualification result for ' + job + '\n');
+              process.exit(1);
+            }
           }
           NODE
 
   postgresql-contract:
     name: PostgreSQL Persistence Contract
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
     timeout-minutes: 10
 
     services:
@@ -379,12 +397,62 @@ jobs:
           INTEGRATION_TESTS: "1"
           OVERRIDE_ROUTE_DATABASE_URL: postgresql://arr_contract:arr_contract_test@127.0.0.1:5432/arr_contract_test
 
+  e2e-build:
+    name: Build E2E application
+    runs-on: ubuntu-latest
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma Client
+        run: cd apps/api && pnpm exec prisma generate
+
+      - name: Build all packages (production)
+        run: pnpm run build
+
+      - name: Archive E2E build
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f apps/api/dist/index.js
+          test -f apps/web/.next/BUILD_ID
+          test -d packages/shared/dist
+          tar -czf "$RUNNER_TEMP/e2e-build.tar.gz" \
+            --exclude=apps/web/.next/cache --exclude=apps/web/.next/standalone \
+            apps/api/dist apps/web/.next packages/shared/dist
+
+      - name: Upload E2E build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-build-${{ github.sha }}
+          path: ${{ runner.temp }}/e2e-build.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 30
+
   # End-to-End Tests with Playwright (sharded for parallelism)
   # Uses production builds for faster, more realistic testing
   e2e:
     name: E2E Tests (${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [scope, e2e-build]
+    if: needs.scope.outputs.mode == 'full'
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -405,22 +473,22 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
 
-      - name: Cache Turbo build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .turbo/cache
-          key: turbo-e2e-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            turbo-e2e-${{ runner.os }}-
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate Prisma Client
-        run: cd apps/api && pnpm exec prisma generate
+      - name: Download E2E build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-build-${{ github.sha }}
+          path: ${{ runner.temp }}
 
-      - name: Build all packages (production)
-        run: pnpm run build
+      - name: Restore E2E build
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/e2e-build.tar.gz"
+          test -f apps/api/dist/index.js
+          test -f apps/web/.next/BUILD_ID
+          test -d packages/shared/dist
 
       - name: Cache Playwright Browsers
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -498,39 +566,14 @@ jobs:
           path: test-results/
           retention-days: 7
 
-  # Docker Build Test (validates Dockerfile and warms registry cache)
-  # Runs in parallel with E2E — doesn't depend on E2E results
+  # One AMD64 image serves the file-layout and runtime smoke checks.
   docker:
-    name: Docker Build
-    runs-on: ubuntu-latest
-    needs: [quality]
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      # Authenticate only for trusted pushes that can update the registry cache.
-      - name: Log in to Docker Hub (for cache)
-        if: github.event_name == 'push' && github.actor != 'dependabot[bot]'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Pull requests can read the public cache without registry credentials.
-      - name: Build Docker image (amd64 only, warms cache for docker-dev)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: arr-dashboard:ci-test
-          cache-from: type=registry,ref=${{ env.DOCKERHUB_IMAGE }}:buildcache-linux-amd64
-          cache-to: ${{ github.event_name == 'push' && github.actor != 'dependabot[bot]' && format('type=registry,ref={0}:buildcache-linux-amd64,mode=max', env.DOCKERHUB_IMAGE) || '' }}
-
-      - name: Validate runtime file layout
-        run: docker run --rm --entrypoint sh arr-dashboard:ci-test /app/api/validate-runtime.sh
+    name: Docker Smoke Test
+    needs: [scope, quality]
+    if: needs.scope.outputs.mode == 'full'
+    uses: ./.github/workflows/docker-smoke.yml
+    permissions:
+      contents: read
+    secrets:
+      DOCKERHUB_USERNAME: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]' && secrets.DOCKERHUB_USERNAME || '' }}
+      DOCKERHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]' && secrets.DOCKERHUB_TOKEN || '' }}

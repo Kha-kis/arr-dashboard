@@ -1,28 +1,32 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are intentional literals in this YAML contract.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "yaml";
 
 const root = new URL("../", import.meta.url);
 const workflow = parse(readFileSync(new URL(".github/workflows/ci.yml", root), "utf8"));
 const jobs = workflow.jobs;
+const smoke = parse(readFileSync(new URL(".github/workflows/docker-smoke.yml", root), "utf8"));
 const required = [
+	"scope",
 	"quality",
 	"database-contracts",
 	"api-sqlite",
 	"api-postgres",
 	"web-tests",
-	"shared-tests",
 	"contracts-and-heap",
 	"postgresql-contract",
+	"e2e-build",
 	"e2e",
 	"docker",
 ];
-const runs = (job) => jobs[job].steps.map((step) => step.run ?? "").join("\n");
+const runs = (job) => (jobs[job].steps ?? []).map((step) => step.run ?? "").join("\n");
 const step = (job, name) => {
-	const found = jobs[job]?.steps.find((item) => item.name === name);
+	const found = jobs[job]?.steps?.find((item) => item.name === name);
 	assert.ok(found, `${job}: ${name} is covered`);
 	return found;
 };
@@ -32,16 +36,14 @@ const expectedActions = new Set([
 	"actions/setup-node",
 	"actions/cache",
 	"actions/upload-artifact",
+	"actions/download-artifact",
 	"docker/setup-buildx-action",
 	"docker/login-action",
 	"docker/build-push-action",
 ]);
 
-test("Turbo cache steps target the default local cache directory", () => {
-	for (const job of ["quality", "e2e"]) {
-		const archive = step(job, "Cache Turbo build");
-		assert.equal(archive.with.path, ".turbo/cache", job);
-	}
+test("Quality's Turbo cache targets the default local cache directory", () => {
+	assert.equal(step("quality", "Cache Turbo build").with.path, ".turbo/cache");
 });
 
 test("only main pushes and existing eligible PR bases select qualification", () => {
@@ -66,24 +68,43 @@ test("required check waits for every qualification job in an acyclic graph", () 
 	assert.equal(jobs["lint-and-test"].if, "always()");
 	assert.deepEqual([...jobs["lint-and-test"].needs].sort(), [...required].sort());
 	for (const name of required) {
-		assert.deepEqual(jobs[name].needs ?? [], name === "quality" ? [] : ["quality"]);
+		const dependencies = {
+			scope: [],
+			quality: ["scope"],
+			"api-sqlite": ["scope"],
+			e2e: ["scope", "e2e-build"],
+		};
+		assert.deepEqual(jobs[name].needs ?? [], dependencies[name] ?? ["scope", "quality"]);
+		assert.equal(
+			jobs[name].if,
+			name === "scope" ? undefined : "needs.scope.outputs.mode == 'full'",
+		);
 		assert.equal(jobs[name]["continue-on-error"], undefined);
 	}
 });
 
-test("actual aggregate script succeeds only for the exact complete successful result map", () => {
+test("the required result validates both full and explicitly scoped documentation runs", () => {
 	const aggregate = step("lint-and-test", "Require every qualification job");
 	assert.equal(aggregate.env.NEEDS_JSON, "${{ toJSON(needs) }}");
 	const success = Object.fromEntries(required.map((name) => [name, { result: "success" }]));
-	const execute = (input) =>
+	success.scope.outputs = { mode: "full" };
+	const documentation = Object.fromEntries(required.map((name) => [name, { result: "skipped" }]));
+	documentation.scope = { result: "success", outputs: { mode: "docs" } };
+	const execute = (input, event = "pull_request") =>
 		spawnSync("bash", ["-e", "-o", "pipefail", "-c", aggregate.run], {
 			env: {
 				PATH: process.env.PATH,
+				GITHUB_EVENT_NAME: event,
 				NEEDS_JSON: typeof input === "string" ? input : JSON.stringify(input),
 			},
 			encoding: "utf8",
 		});
 	assert.equal(execute(success).status, 0);
+	assert.equal(execute(success, "push").status, 0);
+	assert.equal(execute(documentation).status, 0);
+	assert.equal(execute(documentation, "push").status, 1);
+	assert.equal(execute({ ...success, scope: documentation.scope }).status, 1);
+	assert.equal(execute({ ...documentation, quality: { result: "failure" } }).status, 1);
 	for (const name of required) {
 		for (const result of ["failure", "cancelled", "skipped", "", "unknown", null]) {
 			assert.equal(execute({ ...success, [name]: { result } }).status, 1, `${name}: ${result}`);
@@ -105,6 +126,142 @@ test("actual aggregate script succeeds only for the exact complete successful re
 	}
 });
 
+test("only verified edits to allowlisted prose use documentation mode", () => {
+	const directory = mkdtempSync(join(tmpdir(), "arr-ci-scope-"));
+	const eventPath = join(directory, "event.json");
+	const outputPath = join(directory, "output");
+	const git = (args, input) => {
+		const run = spawnSync("git", args, {
+			cwd: directory,
+			input,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "CI fixture",
+				GIT_AUTHOR_EMAIL: "ci-fixture@example.invalid",
+				GIT_COMMITTER_NAME: "CI fixture",
+				GIT_COMMITTER_EMAIL: "ci-fixture@example.invalid",
+			},
+		});
+		assert.equal(run.status, 0, run.stderr);
+		return run.stdout.trim();
+	};
+	const stage = (file, body, mode = "100644") => {
+		const blob = git(["hash-object", "-w", "--stdin"], body);
+		git(["update-index", "--add", "--cacheinfo", mode, blob, file]);
+	};
+	const commitTree = (tree, ...parents) =>
+		git(["commit-tree", tree, ...parents.flatMap((sha) => ["-p", sha]), "-m", "CI fixture"]);
+	const checkout = step("scope", "Checkout candidate and merge parents");
+	assert.deepEqual(checkout.with, { "fetch-depth": 2, "persist-credentials": false });
+	const select = step("scope", "Verify scope and check documentation changes");
+	assert.equal(select.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+
+	try {
+		git(["init", "--quiet", "--object-format=sha1"]);
+		stage("README.md", "Old prose\n");
+		stage("docs/API-ROUTES.md", "Old documented route\n");
+		stage("app.ts", "export {};\n");
+		const oldBase = commitTree(git(["write-tree"]));
+		stage("scripts/ci-scope.mjs", readFileSync(new URL("scripts/ci-scope.mjs", root), "utf8"));
+		const base = commitTree(git(["write-tree"]), oldBase);
+		const scenario = (
+			apply,
+			{
+				event = "pull_request",
+				fixtureBase = base,
+				eventBase = fixtureBase,
+				expectedHead,
+				input,
+			} = {},
+		) => {
+			git(["read-tree", fixtureBase]);
+			apply();
+			const tree = git(["write-tree"]);
+			const head = commitTree(tree, fixtureBase);
+			const preview = commitTree(tree, fixtureBase, head);
+			git(["update-ref", "HEAD", preview]);
+			writeFileSync(
+				eventPath,
+				input ??
+					JSON.stringify({
+						pull_request: { base: { sha: eventBase }, head: { sha: head } },
+					}),
+			);
+			writeFileSync(outputPath, "");
+			const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", select.run], {
+				cwd: directory,
+				encoding: "utf8",
+				env: {
+					...process.env,
+					GITHUB_EVENT_NAME: event,
+					GITHUB_EVENT_PATH: eventPath,
+					GITHUB_SHA: expectedHead ?? preview,
+					GITHUB_OUTPUT: outputPath,
+					PR_BASE_SHA: eventBase,
+					RUNNER_TEMP: directory,
+				},
+			});
+			assert.equal(run.error, undefined, run.stderr);
+			return [run.status, readFileSync(outputPath, "utf8")];
+		};
+		const prose = () => stage("README.md", "Updated prose.\n");
+		assert.deepEqual(scenario(prose), [0, "mode=docs\n"]);
+		assert.deepEqual(scenario(prose, { fixtureBase: oldBase }), [0, "mode=full\n"]);
+		assert.deepEqual(
+			scenario(() => {
+				prose();
+				stage("scripts/ci-scope.mjs", "throw new Error('untrusted selector');\n");
+			}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(scenario(prose, { event: "push" }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { input: "{bad" }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { eventBase: "1".repeat(40) }), [0, "mode=full\n"]);
+		assert.deepEqual(scenario(prose, { expectedHead: base }), [0, "mode=full\n"]);
+		assert.deepEqual(
+			scenario(() => {}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "Bad prose \n")),
+			[2, ""],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "Updated prose.\n", "100755")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("README.md", "other-target.md", "120000")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => {
+				prose();
+				stage("app.ts", "export const value = 1;\n");
+			}),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => stage("docs/API-ROUTES.md", "Different route\n")),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => git(["update-index", "--force-remove", "README.md"])),
+			[0, "mode=full\n"],
+		);
+		assert.deepEqual(
+			scenario(() => {
+				git(["update-index", "--force-remove", "README.md"]);
+				stage("CHANGELOG.md", "Old prose\n");
+			}),
+			[0, "mode=full\n"],
+		);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
 test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 	assert.deepEqual(jobs["api-sqlite"].strategy, {
 		"fail-fast": false,
@@ -113,7 +270,7 @@ test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 	const sqlite = step("api-sqlite", "Run API SQLite shard");
 	assert.equal(
 		sqlite.run,
-		"pnpm --filter @arr/api run test:sqlite --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}",
+		"pnpm --filter @arr/api run test:sqlite --balanced-sqlite-shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}",
 	);
 	assert.deepEqual(sqlite.env, { ARR_API_TEST_WORKERS: "1" });
 	assert.equal(
@@ -128,6 +285,58 @@ test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 			`no duplicate full suite in ${job}`,
 		);
 		assert.equal(jobs[job].env?.DATABASE_URL, undefined);
+	}
+});
+
+test("duration weighting covers the entire discovered SQLite set once in four nonempty shards", async () => {
+	const { partitionSqliteTests } = await import("../apps/api/scripts/sqlite-ci-sequencer.mjs");
+	const weights = new Map([
+		["src/heavy-a.test.ts", 40_000],
+		["src/heavy-b.test.ts", 39_000],
+		["src/heavy-c.test.ts", 38_000],
+		["src/heavy-d.test.ts", 37_000],
+		["src/stale-removed.test.ts", 99_000],
+	]);
+	const files = [
+		"src/new.test.ts",
+		"src/renamed.test.ts",
+		"src/heavy-b.test.ts",
+		"src/heavy-d.test.ts",
+		"src/heavy-a.test.ts",
+		"src/heavy-c.test.ts",
+	];
+	assert.deepEqual(partitionSqliteTests(files, weights, 4), [
+		["src/heavy-a.test.ts"],
+		["src/heavy-b.test.ts"],
+		["src/heavy-c.test.ts"],
+		["src/heavy-d.test.ts", "src/new.test.ts", "src/renamed.test.ts"],
+	]);
+	const uniform = partitionSqliteTests(files, new Map(), 4);
+	assert.deepEqual(uniform, partitionSqliteTests([...files].reverse(), new Map(), 4));
+	assert.deepEqual(uniform.flat().sort(), [...files].sort());
+	assert.deepEqual(
+		uniform.map((shard) => shard.length),
+		[2, 2, 1, 1],
+	);
+	assert.throws(() => partitionSqliteTests([...files, files[0]], weights, 4), /duplicate/i);
+	assert.throws(() => partitionSqliteTests(files.slice(0, 3), weights, 4), /nonempty/i);
+});
+
+test("the SQLite timing seed is optional and malformed data fails closed", async () => {
+	const { loadSqliteDurations } = await import("../apps/api/scripts/sqlite-ci-sequencer.mjs");
+	const directory = mkdtempSync(join(tmpdir(), "arr-sqlite-ci-contract-"));
+	try {
+		const seed = join(directory, "durations.json");
+		assert.deepEqual(await loadSqliteDurations(seed), new Map());
+		writeFileSync(seed, '{ "src/example.test.ts": 9230 }');
+		assert.deepEqual(await loadSqliteDurations(seed), new Map([["src/example.test.ts", 9230]]));
+		for (const data of ["[]", "null", '{ "src/example.test.ts": -1 }', "broken"]) {
+			writeFileSync(seed, data);
+			await assert.rejects(loadSqliteDurations(seed));
+		}
+		await assert.doesNotReject(loadSqliteDurations());
+	} finally {
+		rmSync(directory, { recursive: true });
 	}
 });
 
@@ -153,7 +362,7 @@ test("quality and partition jobs retain every baseline test family", () => {
 		"pnpm exec turbo run test --filter=@arr/web",
 	);
 	assert.equal(
-		step("shared-tests", "Run shared tests").run,
+		step("web-tests", "Run shared tests").run,
 		"pnpm exec turbo run test --filter=@arr/shared",
 	);
 	for (const command of [
@@ -200,12 +409,8 @@ test("explicit SQLite and PostgreSQL persistence contracts keep their native inp
 		POSTGRES_PASSWORD: "arr_backup_test",
 		POSTGRES_DB: "arr_backup_test",
 	});
+	assert.doesNotMatch(runs("database-contracts"), /deployment-state-persistence/);
 	const contracts = [
-		[
-			"Run deployment-state persistence contract",
-			"src/lib/trash-guides/__tests__/deployment-state-persistence.test.ts",
-			{ TEST_DB: "true" },
-		],
 		[
 			"Run override-route persistence contract (SQLite)",
 			"src/routes/trash-guides/__tests__/instance-quality-profile-routes.database.test.ts",
@@ -243,6 +448,9 @@ test("explicit SQLite and PostgreSQL persistence contracts keep their native inp
 			.OVERRIDE_ROUTE_DATABASE_URL,
 		"postgresql://arr_contract:arr_contract_test@127.0.0.1:5432/arr_contract_test",
 	);
+});
+
+test("three Playwright shards consume one build for the checked-out revision", () => {
 	assert.deepEqual(jobs.e2e.strategy, {
 		"fail-fast": false,
 		matrix: { shardIndex: [1, 2, 3], shardTotal: [3] },
@@ -252,33 +460,133 @@ test("explicit SQLite and PostgreSQL persistence contracts keep their native inp
 			"pnpm exec playwright test --project=chromium --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}",
 		),
 	);
-	assert.equal(
-		step("docker", "Validate runtime file layout").run,
-		"docker run --rm --entrypoint sh arr-dashboard:ci-test /app/api/validate-runtime.sh",
+	assert.equal(step("e2e-build", "Build all packages (production)").run, "pnpm run build");
+	assert.doesNotMatch(runs("e2e"), /pnpm run build|prisma generate/);
+	assert.equal(step("e2e", "Setup database").env.DATABASE_URL, "file:./test.db");
+
+	const archive = step("e2e-build", "Archive E2E build");
+	const upload = step("e2e-build", "Upload E2E build artifact");
+	const download = step("e2e", "Download E2E build artifact");
+	const restore = step("e2e", "Restore E2E build");
+	assert.deepEqual(upload.with, {
+		name: "e2e-build-${{ github.sha }}",
+		path: "${{ runner.temp }}/e2e-build.tar.gz",
+		"if-no-files-found": "error",
+		"compression-level": 0,
+		overwrite: true,
+		"retention-days": 30,
+	});
+	assert.deepEqual(download.with, {
+		name: upload.with.name,
+		path: "${{ runner.temp }}",
+	});
+	for (const command of [archive.run, restore.run]) {
+		assert.match(command, /test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
+		assert.match(command, /test -f apps\/api\/dist\/index\.js/);
+		assert.match(command, /test -f apps\/web\/\.next\/BUILD_ID/);
+		assert.match(command, /test -d packages\/shared\/dist/);
+	}
+});
+
+test("web and shared each keep their own failing step in one dependency setup", () => {
+	assert.equal(jobs["shared-tests"], undefined);
+	const steps = jobs["web-tests"].steps;
+	assert.equal(steps.filter((item) => item.name === "Install dependencies").length, 1);
+	const shared = step("web-tests", "Run shared tests");
+	const web = step("web-tests", "Run web tests");
+	assert.ok(steps.indexOf(shared) < steps.indexOf(web));
+	assert.equal(shared.id, "shared-tests");
+	assert.equal(web.if, "success() || steps.shared-tests.outcome == 'failure'");
+	assert.equal(shared["continue-on-error"], undefined);
+	assert.equal(web["continue-on-error"], undefined);
+});
+
+test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke checks", () => {
+	assert.equal(jobs.docker.uses, "./.github/workflows/docker-smoke.yml");
+	assert.equal(jobs.docker.steps, undefined);
+	assert.deepEqual(jobs.docker.permissions, { contents: "read" });
+	assert.deepEqual(smoke.permissions, { contents: "read" });
+	const cacheWriter =
+		"github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'";
+	assert.deepEqual(jobs.docker.secrets, {
+		DOCKERHUB_USERNAME: `\${{ ${cacheWriter} && secrets.DOCKERHUB_USERNAME || '' }}`,
+		DOCKERHUB_TOKEN: `\${{ ${cacheWriter} && secrets.DOCKERHUB_TOKEN || '' }}`,
+	});
+	assert.deepEqual(smoke.on.workflow_call.secrets, {
+		DOCKERHUB_USERNAME: { required: false },
+		DOCKERHUB_TOKEN: { required: false },
+	});
+	assert.deepEqual(smoke.on.push.branches, ["feat/v2.9"]);
+	assert.deepEqual(smoke.on.pull_request.branches, ["feat/v2.9"]);
+	assert.deepEqual(smoke.concurrency, {
+		group: "docker-smoke-${{ github.ref }}",
+		"cancel-in-progress": true,
+	});
+	const { build, "smoke-sqlite": sqlite, "smoke-postgres": postgres, supervision } = smoke.jobs;
+	assert.deepEqual(Object.keys(smoke.jobs).sort(), [
+		"build",
+		"smoke-postgres",
+		"smoke-sqlite",
+		"supervision",
+	]);
+	const buildSteps = build.steps.filter((item) =>
+		item.uses?.startsWith("docker/build-push-action@"),
 	);
+	assert.equal(buildSteps.length, 1);
+	assert.equal(buildSteps[0].with.platforms, "linux/amd64");
+	assert.equal(buildSteps[0].with.load, true);
+	assert.equal(buildSteps[0].with.tags, "arr-dashboard:smoke");
+	assert.ok(
+		build.steps.some(
+			(item) =>
+				item.run ===
+				"docker run --rm --entrypoint sh arr-dashboard:smoke /app/api/validate-runtime.sh",
+		),
+	);
+	const upload = build.steps.find((item) => item.name === "Upload image artifact");
+	for (const consumer of [sqlite, postgres, supervision]) {
+		assert.equal(consumer.needs, "build");
+		assert.equal(consumer["continue-on-error"], undefined);
+		assert.equal(
+			consumer.steps.find((item) => item.name === "Download image artifact").with.name,
+			upload.with.name,
+		);
+		assert.equal(
+			consumer.steps.find((item) => item.name === "Load image").run,
+			"docker load -i /tmp/smoke-image.tar",
+		);
+	}
+	assert.equal(postgres.strategy.matrix.postgres.length, 2);
 });
 
 test("actions stay immutable under expected owners and registry writes require trusted pushes", () => {
 	const seen = new Set();
-	for (const job of Object.values(jobs))
-		for (const item of job.steps) {
+	for (const job of [...Object.values(jobs), ...Object.values(smoke.jobs)]) {
+		for (const item of job.steps ?? []) {
 			if (!item.uses) continue;
 			assert.match(item.uses, /^[^@]+@[a-f0-9]{40}$/);
 			const [action] = item.uses.split("@");
 			assert.ok(expectedActions.has(action), `Expected action owner/repository: ${action}`);
 			seen.add(action);
 		}
+	}
 	assert.deepEqual([...seen].sort(), [...expectedActions].sort());
-	const login = step("docker", "Log in to Docker Hub (for cache)");
-	assert.equal(login.if, "github.event_name == 'push' && github.actor != 'dependabot[bot]'");
+	const trustedMain =
+		"github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor != 'dependabot[bot]'";
+	const login = smoke.jobs.build.steps.find(
+		(item) => item.name === "Log in to Docker Hub (for cache)",
+	);
+	assert.equal(login.if, trustedMain);
 	assert.deepEqual(login.with, {
 		username: "${{ secrets.DOCKERHUB_USERNAME }}",
 		password: "${{ secrets.DOCKERHUB_TOKEN }}",
 	});
-	const build = step("docker", "Build Docker image (amd64 only, warms cache for docker-dev)");
+	const build = smoke.jobs.build.steps.find((item) => item.name === "Build Docker image");
 	assert.equal(
 		build.with["cache-to"],
-		"${{ github.event_name == 'push' && github.actor != 'dependabot[bot]' && format('type=registry,ref={0}:buildcache-linux-amd64,mode=max', env.DOCKERHUB_IMAGE) || '' }}",
+		"${{ " +
+			trustedMain +
+			" && format('type=registry,ref={0}:buildcache-linux-amd64,mode=max', env.DOCKERHUB_IMAGE) || '' }}",
 	);
 	assert.equal(build.with.push, false);
 });
@@ -299,8 +607,14 @@ test("release staging has only a manual trigger and no stable alias operation", 
 	assert.equal(builder.with.provenance, "mode=max,version=v1");
 	const downloads = (job) =>
 		stage.jobs[job].steps.filter((step) => step.uses?.startsWith("actions/download-artifact@"));
-	assert.deepEqual(downloads("assemble").map((step) => step.with.pattern), ["build-*"]);
-	assert.deepEqual(downloads("qualify").map((step) => step.with.pattern), ["qualified-*"]);
+	assert.deepEqual(
+		downloads("assemble").map((step) => step.with.pattern),
+		["build-*"],
+	);
+	assert.deepEqual(
+		downloads("qualify").map((step) => step.with.pattern),
+		["qualified-*"],
+	);
 	const scanner = stage.jobs.verify.steps.find((step) =>
 		step.uses?.startsWith("aquasecurity/trivy-action@"),
 	);
@@ -310,14 +624,19 @@ test("release staging has only a manual trigger and no stable alias operation", 
 	const create = assembly.filter((line) => line.includes("imagetools create"));
 	assert.equal(create.length, 2);
 	assert.ok(create.every((line) => line.includes("--prefer-index=false")));
-	assert.ok(stage.jobs.verify.steps.some((step) =>
-		step.if === "always()" && step.with?.name?.startsWith("release-candidate-evidence-"),
-	));
+	assert.ok(
+		stage.jobs.verify.steps.some(
+			(step) =>
+				step.if === "always()" && step.with?.name?.startsWith("release-candidate-evidence-"),
+		),
+	);
 	assert.ok(!JSON.stringify(stage).includes("type=raw,value=latest"));
 });
 
 test("historical release workflow is an inert manual-only tombstone", () => {
-	const legacy = parse(readFileSync(new URL(".github/workflows/docker-combined.yml", root), "utf8"));
+	const legacy = parse(
+		readFileSync(new URL(".github/workflows/docker-combined.yml", root), "utf8"),
+	);
 	assert.equal(legacy.on, "workflow_dispatch");
 	assert.deepEqual(legacy.permissions, {});
 	assert.deepEqual(legacy.jobs.retired.steps, [{ run: "exit 1" }]);
