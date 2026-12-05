@@ -1,7 +1,9 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are intentional literals in this YAML contract.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "yaml";
 
@@ -113,7 +115,7 @@ test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 	const sqlite = step("api-sqlite", "Run API SQLite shard");
 	assert.equal(
 		sqlite.run,
-		"pnpm --filter @arr/api run test:sqlite --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}",
+		"pnpm --filter @arr/api run test:sqlite --balanced-sqlite-shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}",
 	);
 	assert.deepEqual(sqlite.env, { ARR_API_TEST_WORKERS: "1" });
 	assert.equal(
@@ -128,6 +130,58 @@ test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 			`no duplicate full suite in ${job}`,
 		);
 		assert.equal(jobs[job].env?.DATABASE_URL, undefined);
+	}
+});
+
+test("duration weighting covers the entire discovered SQLite set once in four nonempty shards", async () => {
+	const { partitionSqliteTests } = await import("../apps/api/scripts/sqlite-ci-sequencer.mjs");
+	const weights = new Map([
+		["src/heavy-a.test.ts", 40_000],
+		["src/heavy-b.test.ts", 39_000],
+		["src/heavy-c.test.ts", 38_000],
+		["src/heavy-d.test.ts", 37_000],
+		["src/stale-removed.test.ts", 99_000],
+	]);
+	const files = [
+		"src/new.test.ts",
+		"src/renamed.test.ts",
+		"src/heavy-b.test.ts",
+		"src/heavy-d.test.ts",
+		"src/heavy-a.test.ts",
+		"src/heavy-c.test.ts",
+	];
+	assert.deepEqual(partitionSqliteTests(files, weights, 4), [
+		["src/heavy-a.test.ts"],
+		["src/heavy-b.test.ts"],
+		["src/heavy-c.test.ts"],
+		["src/heavy-d.test.ts", "src/new.test.ts", "src/renamed.test.ts"],
+	]);
+	const uniform = partitionSqliteTests(files, new Map(), 4);
+	assert.deepEqual(uniform, partitionSqliteTests([...files].reverse(), new Map(), 4));
+	assert.deepEqual(uniform.flat().sort(), [...files].sort());
+	assert.deepEqual(
+		uniform.map((shard) => shard.length),
+		[2, 2, 1, 1],
+	);
+	assert.throws(() => partitionSqliteTests([...files, files[0]], weights, 4), /duplicate/i);
+	assert.throws(() => partitionSqliteTests(files.slice(0, 3), weights, 4), /nonempty/i);
+});
+
+test("the SQLite timing seed is optional and malformed data fails closed", async () => {
+	const { loadSqliteDurations } = await import("../apps/api/scripts/sqlite-ci-sequencer.mjs");
+	const directory = mkdtempSync(join(tmpdir(), "arr-sqlite-ci-contract-"));
+	try {
+		const seed = join(directory, "durations.json");
+		assert.deepEqual(await loadSqliteDurations(seed), new Map());
+		writeFileSync(seed, '{ "src/example.test.ts": 9230 }');
+		assert.deepEqual(await loadSqliteDurations(seed), new Map([["src/example.test.ts", 9230]]));
+		for (const data of ["[]", "null", '{ "src/example.test.ts": -1 }', "broken"]) {
+			writeFileSync(seed, data);
+			await assert.rejects(loadSqliteDurations(seed));
+		}
+		await assert.doesNotReject(loadSqliteDurations());
+	} finally {
+		rmSync(directory, { recursive: true });
 	}
 });
 

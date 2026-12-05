@@ -180,7 +180,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run API SQLite shard
-        run: pnpm --filter @arr/api run test:sqlite --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+        run: pnpm --filter @arr/api run test:sqlite --balanced-sqlite-shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
         env:
           ARR_API_TEST_WORKERS: "1"
 
