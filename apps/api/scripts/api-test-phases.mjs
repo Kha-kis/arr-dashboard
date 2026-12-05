@@ -1,6 +1,7 @@
 /** Select coverage before any native fixture is prepared. */
 export function selectApiTestPhases(argv, sqliteWorkers = "4") {
 	let phase;
+	let balancedSqliteShard;
 	const vitestArguments = [];
 	for (let index = 0; index < argv.length; index += 1) {
 		const argument = argv[index];
@@ -9,9 +10,15 @@ export function selectApiTestPhases(argv, sqliteWorkers = "4") {
 			phase = argument === "--phase" ? argv[++index] : argument.slice("--phase=".length);
 			if (!["all", "sqlite", "postgres"].includes(phase))
 				throw new Error("API test --phase must be all, sqlite, or postgres.");
+		} else if (/^--balanced-sqlite-shard(?:=|$)/.test(argument)) {
+			if (balancedSqliteShard !== undefined || !/^--balanced-sqlite-shard=[1-4]\/4$/.test(argument))
+				throw new Error("--balanced-sqlite-shard requires a single selection from 1/4 to 4/4.");
+			balancedSqliteShard = argument.slice("--balanced-sqlite-shard=".length);
 		} else if (!["run", "--run"].includes(argument)) vitestArguments.push(argument);
 	}
 	phase ??= "all";
+	if (balancedSqliteShard && (phase !== "sqlite" || vitestArguments.length > 0))
+		throw new Error("--balanced-sqlite-shard requires SQLite-only mode without Vitest arguments.");
 	if (
 		vitestArguments.some(
 			(argument) =>
@@ -27,6 +34,7 @@ export function selectApiTestPhases(argv, sqliteWorkers = "4") {
 	return {
 		phase,
 		vitestArguments,
+		...(balancedSqliteShard ? { balancedSqliteShard } : {}),
 		sqliteWorkers,
 		runSqlite: phase !== "postgres",
 		runPostgres: phase !== "sqlite",

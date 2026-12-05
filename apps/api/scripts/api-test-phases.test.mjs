@@ -41,6 +41,30 @@ test("explicit SQLite forwards legal Vitest selection and consumes only its phas
 	assert.equal(select(["--phase", "sqlite"]).phase, "sqlite");
 });
 
+test("balanced CI selection requires an unfiltered SQLite phase and one of four shards", () => {
+	assert.deepEqual(select(["--phase=sqlite", "--balanced-sqlite-shard=3/4"], "1"), {
+		phase: "sqlite",
+		vitestArguments: [],
+		balancedSqliteShard: "3/4",
+		sqliteWorkers: "1",
+		runSqlite: true,
+		runPostgres: false,
+	});
+	for (const args of [
+		["--balanced-sqlite-shard=3/4"],
+		["--phase=postgres", "--balanced-sqlite-shard=3/4"],
+		["--phase=sqlite", "--balanced-sqlite-shard"],
+		["--phase=sqlite", "--balanced-sqlite-shard=5/4"],
+		["--phase=sqlite", "--balanced-sqlite-shard=1/3"],
+		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "--balanced-sqlite-shard=1/4"],
+		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "--shard=2/4"],
+		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "src/one.test.ts"],
+		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "--passWithNoTests"],
+	]) {
+		assert.throws(() => select(args), /balanced.*SQLite|balanced-sqlite-shard/i);
+	}
+});
+
 test("explicit PostgreSQL selects only the serial native provider sequence", () => {
 	assert.deepEqual(select(["run", "--phase=postgres", "--run"]), {
 		phase: "postgres",
@@ -135,10 +159,12 @@ export async function prepareNativePostgresFixture() {
 		write(
 			join(directory, "node_modules/vitest/vitest.mjs"),
 			`${prelude}
+import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const config = args[args.indexOf("--config") + 1];
 const phase = config.endsWith("vitest.sqlite.mjs") ? "sqlite" : config;
-record({ event: "run:" + phase, args, engine: process.env.RESTORE_RUNTIME_ENGINE, pid: process.pid, tempDirectory: process.env.TMPDIR });
+const source = phase === "sqlite" ? readFileSync(config, "utf8") : undefined;
+record({ event: "run:" + phase, args, source, engine: process.env.RESTORE_RUNTIME_ENGINE, pid: process.pid, tempDirectory: process.env.TMPDIR });
 process.on("exit", () => record({ event: "exited:" + phase }));
 setTimeout(() => process.exit(process.env.FAIL_PHASE === phase ? 1 : 0), 10);
 `,
@@ -154,6 +180,7 @@ setTimeout(() => process.exit(process.env.FAIL_PHASE === phase ? 1 : 0), 10);
 					LANG: "C.UTF-8",
 					TZ: "UTC",
 					TMPDIR: directory,
+					...(process.platform === "win32" ? { TEMP: directory, TMP: directory } : {}),
 				},
 				encoding: "utf8",
 			},
@@ -204,6 +231,12 @@ for (const { name, args, failPhase, code, events } of [
 		events: [...sqliteSequence, "dispose-sqlite"],
 	},
 	{
+		name: "balanced SQLite CI uses native setup and only its requested shard",
+		args: ["--phase=sqlite", "--balanced-sqlite-shard=3/4"],
+		code: 0,
+		events: [...sqliteSequence, "dispose-sqlite"],
+	},
+	{
 		name: "PostgreSQL-only never prepares an unused SQLite fixture",
 		args: ["--phase=postgres"],
 		code: 0,
@@ -232,9 +265,18 @@ for (const { name, args, failPhase, code, events } of [
 			events,
 		);
 		if (args.includes("--phase=sqlite")) {
-			const sqliteArgs = result.calls.find((call) => call.event === "run:sqlite").args;
-			for (const argument of args.slice(1)) assert.ok(sqliteArgs.includes(argument), argument);
-			assert.ok(!sqliteArgs.some((argument) => argument.startsWith("--phase")));
+			const { args: sqliteArgs, source } = result.calls.find((call) => call.event === "run:sqlite");
+			if (args.includes("--balanced-sqlite-shard=3/4")) {
+				assert.ok(sqliteArgs.includes("--shard=3/4"));
+				assert.match(source, /sqlite-ci-sequencer[.]mjs/);
+				assert.match(source, /sequence: \{ sequencer \}/);
+			} else {
+				for (const argument of args.slice(1)) assert.ok(sqliteArgs.includes(argument), argument);
+				assert.doesNotMatch(source, /sqlite-ci-sequencer/);
+			}
+			assert.ok(
+				!sqliteArgs.some((argument) => /^--(?:phase|balanced-sqlite-shard)/.test(argument)),
+			);
 		}
 		const sqlite = result.calls.find((call) => call.event === "run:sqlite");
 		if (sqlite) assert.equal(sqlite.tempDirectory, result.directory);
