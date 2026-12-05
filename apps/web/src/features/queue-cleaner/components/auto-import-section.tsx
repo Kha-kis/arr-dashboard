@@ -9,6 +9,12 @@
 "use client";
 
 import {
+	AUTO_IMPORT_NEVER_KEYWORDS,
+	AUTO_IMPORT_SAFE_KEYWORDS,
+	findQueueCleanerStatusPattern,
+	parseAutoImportPatterns,
+} from "@arr/shared";
+import {
 	Ban,
 	CheckCircle2,
 	ChevronDown,
@@ -21,8 +27,6 @@ import {
 import { useState } from "react";
 import { Button } from "../../../components/ui";
 import {
-	AUTO_IMPORT_NEVER_PATTERNS,
-	AUTO_IMPORT_SAFE_PATTERNS,
 	MAX_AUTO_IMPORT_ATTEMPTS,
 	MAX_AUTO_IMPORT_COOLDOWN_MINS,
 	MIN_AUTO_IMPORT_ATTEMPTS,
@@ -60,6 +64,14 @@ export const AutoImportSection = ({
 	const savedNeverPatterns = readPatternList(formData.autoImportNeverPatterns);
 	const customSafePatterns = savedSafePatterns ?? [];
 	const customNeverPatterns = savedNeverPatterns ?? [];
+	const effectiveCustomNever = parseAutoImportPatterns(formData.autoImportNeverPatterns ?? null);
+	const safePatternConflicts = [...new Set(customSafePatterns)].flatMap((pattern) => {
+		const statusText = pattern.trim();
+		const neverPattern =
+			findQueueCleanerStatusPattern(statusText, AUTO_IMPORT_NEVER_KEYWORDS) ??
+			findQueueCleanerStatusPattern(statusText, effectiveCustomNever ?? []);
+		return neverPattern === undefined ? [] : [{ pattern, neverPattern }];
+	});
 
 	const updateCustomSafePatterns = (patterns: string[]) => {
 		updateField("autoImportCustomPatterns", patterns.length > 0 ? JSON.stringify(patterns) : null);
@@ -74,7 +86,7 @@ export const AutoImportSection = ({
 		if (
 			trimmed &&
 			!customSafePatterns.includes(trimmed) &&
-			!AUTO_IMPORT_SAFE_PATTERNS.includes(trimmed as (typeof AUTO_IMPORT_SAFE_PATTERNS)[number])
+			!AUTO_IMPORT_SAFE_KEYWORDS.includes(trimmed)
 		) {
 			updateCustomSafePatterns([...customSafePatterns, trimmed]);
 		}
@@ -89,7 +101,7 @@ export const AutoImportSection = ({
 		if (
 			trimmed &&
 			!customNeverPatterns.includes(trimmed) &&
-			!AUTO_IMPORT_NEVER_PATTERNS.includes(trimmed as (typeof AUTO_IMPORT_NEVER_PATTERNS)[number])
+			!AUTO_IMPORT_NEVER_KEYWORDS.includes(trimmed)
 		) {
 			updateCustomNeverPatterns([...customNeverPatterns, trimmed]);
 		}
@@ -124,7 +136,7 @@ export const AutoImportSection = ({
 							description={
 								(formData.autoImportSafeOnly ?? true)
 									? "ON: Only imports items matching safe patterns below (recommended)"
-									: "OFF: Attempts import on ANY pending/blocked item (use with caution)"
+									: "OFF: Pending or blocked items can qualify without a Safe pattern. Never patterns still block auto-import."
 							}
 							checked={formData.autoImportSafeOnly ?? true}
 							onChange={(v) => updateField("autoImportSafeOnly", v)}
@@ -141,7 +153,7 @@ export const AutoImportSection = ({
 							<div className="flex items-center gap-2">
 								<CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
 								<span className="text-xs font-medium text-foreground">
-									Safe Patterns ({AUTO_IMPORT_SAFE_PATTERNS.length + customSafePatterns.length})
+									Safe Patterns ({AUTO_IMPORT_SAFE_KEYWORDS.length + customSafePatterns.length})
 								</span>
 							</div>
 							{showSafePatterns ? (
@@ -154,8 +166,8 @@ export const AutoImportSection = ({
 						{showSafePatterns && (
 							<div className="p-2.5 space-y-3 border-t border-border/20 bg-card/20">
 								<p className="text-[10px] text-muted-foreground">
-									Items matching these patterns CAN be auto-imported. Built-in patterns are based on
-									common ARR status messages.
+									These patterns match ARR status messages. A Never pattern takes precedence over a
+									Safe pattern.
 								</p>
 
 								{/* Built-in patterns */}
@@ -164,7 +176,7 @@ export const AutoImportSection = ({
 										Built-in
 									</span>
 									<div className="flex flex-wrap gap-1">
-										{AUTO_IMPORT_SAFE_PATTERNS.map((pattern) => (
+										{AUTO_IMPORT_SAFE_KEYWORDS.map((pattern) => (
 											<span
 												key={pattern}
 												className="inline-flex items-center px-2 py-0.5 rounded text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
@@ -205,6 +217,23 @@ export const AutoImportSection = ({
 												: "No custom patterns added"}
 										</p>
 									)}
+
+									<div role="status" aria-label="Safe pattern conflicts">
+										{safePatternConflicts.length > 0 && (
+											<div className="space-y-1 rounded-md border border-border bg-muted/50 p-2 text-xs text-foreground">
+												<ul className="list-disc pl-4">
+													{safePatternConflicts.map(({ pattern, neverPattern }) => (
+														<li key={pattern}>
+															Safe pattern “{pattern}” is blocked by Never pattern “{neverPattern}”.
+														</li>
+													))}
+												</ul>
+												<p>
+													If ARR rejected the files, review them with Manual Import in the ARR app.
+												</p>
+											</div>
+										)}
+									</div>
 
 									{/* Add custom pattern input */}
 									<div className="flex gap-1.5 mt-2">
@@ -251,7 +280,7 @@ export const AutoImportSection = ({
 							<div className="flex items-center gap-2">
 								<Ban className="h-3.5 w-3.5 text-red-500" />
 								<span className="text-xs font-medium text-foreground">
-									Never Import ({AUTO_IMPORT_NEVER_PATTERNS.length + customNeverPatterns.length})
+									Never Import ({AUTO_IMPORT_NEVER_KEYWORDS.length + customNeverPatterns.length})
 								</span>
 							</div>
 							{showNeverPatterns ? (
@@ -274,7 +303,7 @@ export const AutoImportSection = ({
 										Built-in
 									</span>
 									<div className="flex flex-wrap gap-1">
-										{AUTO_IMPORT_NEVER_PATTERNS.map((pattern) => (
+										{AUTO_IMPORT_NEVER_KEYWORDS.map((pattern) => (
 											<span
 												key={pattern}
 												className="inline-flex items-center px-2 py-0.5 rounded text-[10px] bg-red-500/10 text-red-400 border border-red-500/20"
