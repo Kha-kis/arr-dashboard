@@ -276,6 +276,29 @@ describe("Keyword Arrays", () => {
 describe("Custom auto-import patterns", () => {
 	const now = new Date("2026-12-03T12:00:00Z");
 
+	it.each([
+		["SAMPLE FILE detected", false, "Cannot auto-import: SAMPLE FILE detected"],
+		[
+			"Awaiting Fixture Refusal review",
+			false,
+			"Blocked by custom pattern: Awaiting Fixture Refusal review",
+		],
+		["Sample queued for review", true, "Eligible for auto-import"],
+		["fixture.*refusal", true, "Eligible for auto-import"],
+		["fixture-random-refusal", false, "No safe pattern matched (safeOnly mode)"],
+	] as const)("keeps literal matching and Never precedence for %s", (status, eligible, reason) => {
+		const config = currentPolicyConfig({
+			autoImportCustomPatterns:
+				'["sample file","awaiting fixture refusal review","sample","fixture.*refusal"]',
+			autoImportNeverPatterns: '["  FIXTURE REFUSAL  "]',
+		});
+
+		expect(evaluateCurrentAutoImportEligibility([status], config, null, now)).toEqual({
+			eligible,
+			reason,
+		});
+	});
+
 	it("normalizes custom safe and never values using the real policy", () => {
 		const safeConfig = currentPolicyConfig({
 			autoImportCustomPatterns: '["  awaiting review  "]',
