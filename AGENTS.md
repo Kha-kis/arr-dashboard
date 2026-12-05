@@ -81,8 +81,9 @@ a pull request. The detailed guide is the durable source of truth.
 - Correct accepted in-scope findings together, then review only the correction
   delta.
 - A second broad review requires a maintainer-declared material scope change.
-- Codex is an additional reviewer. The maintainer owns scope, stopping, and
-  merge decisions.
+- CodeRabbit is the primary hosted reviewer for Standard and Safety-critical
+  PRs. Request GitHub Codex for a specific second opinion when useful. The
+  maintainer owns scope, stopping, and merge decisions.
 - The final gate requires exact-head CI, dispositioned findings, resolved
   in-scope threads, and maintainer approval.
 
@@ -105,9 +106,9 @@ entire repository gauntlet after every edit.
    current head. Every in-scope finding must be fixed, rejected with evidence,
    or explicitly deferred as safe follow-up, and actionable threads must be
    resolved. A finding on an older commit is not obsolete until its
-   applicability to the current head is checked. Wait for the configured
-   GitHub Codex review result and for every PR-triggered check to finish; do not
-   merge merely because the minimum branch-protection checks are green.
+   applicability to the current head is checked. Wait for every PR-triggered
+   CI check and the reviews required by the risk tier or selected in the PR's
+   review plan.
 6. Run focused local checks before opening a PR. Use the full GitHub CI
    result for the final code candidate, and repeat local qualification when a
    material change invalidates its coverage.

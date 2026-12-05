@@ -58,13 +58,13 @@ Use a standalone `Closes #N` only after reproducing and verifying the reporter's
 
 ## Review plan
 
-- Initial broad-reviewed head: <!-- SHA, or N/A for Trivial -->
+- Primary review: <!-- Reviewer and reviewed SHA, pending, draft skipped, or N/A for Trivial. -->
 - Correction head: <!-- SHA or N/A -->
 - Targeted delta range: <!-- reviewed-head..corrected-head, or N/A -->
 - Material-scope change declared? <!-- No, or Yes with maintainer decision and reason -->
 - Independent regression reviewer: <!-- reviewer/result, or N/A with reason -->
 - Independent data-safety reviewer, when required: <!-- reviewer/result, or N/A -->
-- GitHub Codex review head: <!-- SHA, pending, or N/A for Trivial -->
+- Targeted second review: <!-- Not requested, or reviewer, question, and reviewed SHA or pending. -->
 - Maintainer decision: <!-- Pending, merge, split, abandon/rebuild, or new review epoch -->
 
 ## Finding disposition

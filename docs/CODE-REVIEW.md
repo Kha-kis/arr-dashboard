@@ -11,10 +11,10 @@ criteria, and one risk tier. Reviewers test the implementation against that
 contract and the actual base branch. Every finding must be reproduced,
 classified, and dispositioned before it authorizes a code change.
 
-Codex is an additional reviewer. It does not set final scope, replace required
-human judgment, or decide whether to merge. A maintainer owns risk escalation,
-material-scope declarations, review-epoch changes, finding disposition, and the
-final stop or merge decision.
+CodeRabbit is the primary hosted reviewer. GitHub Codex is available for a
+targeted second opinion. The maintainer owns risk escalation, material-scope
+declarations, review-epoch changes, finding disposition, and the final stop or
+merge decision.
 
 Reviewer satisfaction means every finding is reproduced, classified, and
 dispositioned. It does not mean no future model invocation can think of another
@@ -46,9 +46,9 @@ Required:
 
 - declare acceptance criteria;
 - run focused tests;
-- perform one initial broad review;
+- obtain one initial broad review, normally from CodeRabbit at ready-for-review;
 - make one consolidated correction pass when needed;
-- perform one targeted delta review;
+- review the correction delta when there is one;
 - obtain exact-head CI;
 - obtain the maintainer stop decision.
 
@@ -84,11 +84,18 @@ It has a finite default lifecycle.
 
 ### Phase 2: initial broad review
 
-Review the complete coherent diff exactly once. Record the exact reviewed head
-SHA and every finding in the PR's finding-disposition table.
+Review the complete coherent diff once. For Standard and Safety-critical PRs,
+read CodeRabbit's review when the PR becomes ready. A draft skip or pending
+review supplies no coverage. Record the completed review's head, coverage, and
+findings. If CodeRabbit is unavailable or omits material lines, record the gap
+and the independent review that covered it.
 
-Allow the normal automatic GitHub Codex review when a PR becomes ready. Do not
-comment `@codex review` after every correction.
+Use a targeted second review for material changes to authorization, migrations,
+CI gates, or release workflows. Choose an independent specialist or GitHub Codex
+for the question. Record the reviewer, question, and reviewed head in the review
+plan. When selecting Codex, use `@codex review` with the question after checking for
+an existing matching review. Keep the independent reviews required by the risk
+tier.
 
 ### Phase 3: consolidated correction
 
@@ -242,8 +249,8 @@ definition of material scope.
 
 ## Exact-head and base rules
 
-Record full SHAs for the actual base, initial broad-reviewed head, correction
-head, GitHub Codex review head, and current PR head. Before the stop gate:
+Record full SHAs for the actual base, initial broad-reviewed head, applicable
+correction head, requested second review, and current PR head. Before the stop gate:
 
 1. fetch the base branch;
 2. compare the current merge base with the recorded base;
@@ -272,9 +279,10 @@ current head. Fix, reject with evidence, or explicitly defer every in-scope
 finding. Resolve actionable threads only after the correction is verified.
 Do not treat an older comment as obsolete merely because a new commit exists.
 
-Wait for the configured GitHub Codex result and every PR-triggered check. A
-minimum required check turning green is not enough while another configured
-review or check remains pending.
+Wait for every PR-triggered CI check and the reviews required by the risk tier
+or selected in the review plan. Record an unrequested Codex review as
+"Not requested". If an unsolicited review has posted findings, disposition
+them under the same contract.
 
 ## CI and live-validation expectations
 
@@ -309,7 +317,8 @@ The maintainer may approve merge only when all applicable conditions hold:
 - the reviewed head equals the current head, or the final delta was reviewed;
 - the base has not materially changed, or the overlap received the required
   decision;
-- all required risk-tier reviews and validation are complete;
+- applicable primary, independent, and selected second reviews are complete;
+- all risk-tier validation is complete;
 - the maintainer approves merge.
 
 A real reproduced in-scope blocker can always stop merge. The finite correction
