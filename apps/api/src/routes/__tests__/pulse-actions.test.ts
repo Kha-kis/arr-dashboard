@@ -194,6 +194,7 @@ beforeEach(async () => {
 		logController: new LogController({ disableRequestLogging: true }),
 	});
 	setupAuthGate(app);
+	app.decorate("huntingSchedulerEnabled", true);
 	app.decorate("schedulerRegistry", {
 		list: () => [],
 		markEnabled: markSchedulerEnabled,
@@ -291,6 +292,23 @@ describe("POST /pulse/:id/action — scheduler.enable", () => {
 		expect(huntingScheduler.start.mock.calls[0]?.[0].schedulerRegistry).toBe(app.schedulerRegistry);
 		expect(queueCleanerScheduler.start).not.toHaveBeenCalled();
 		expect(markSchedulerEnabled).toHaveBeenCalledExactlyOnceWith("hunting");
+	});
+
+	it("refuses to enable Hunting after failed initialization", async () => {
+		app.huntingSchedulerEnabled = false;
+		huntingScheduler.isRunning.mockReturnValue(false);
+
+		const res = await inject("POST", "/pulse/signal-1/action", {
+			body: { ...body, target: { jobId: "hunting" } },
+		});
+
+		expect(res.statusCode).toBe(409);
+		expect(res.json()).toMatchObject({
+			error: "ConflictError",
+			message: "Hunting scheduler is not initialized",
+		});
+		expect(huntingScheduler.start).not.toHaveBeenCalled();
+		expect(markSchedulerEnabled).not.toHaveBeenCalled();
 	});
 
 	it("refuses direct scheduler enablement when all Hunting searches are paused", async () => {
