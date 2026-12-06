@@ -20,6 +20,7 @@ import {
 	markSonarrMissingOffer,
 	offerMarkedSonarrMissingEpisode,
 	reserveSonarrMissingOffer,
+	retireAbandonedSonarrPreparation,
 } from "../../lib/hunting/hunt-sonarr-admission.js";
 import { readSonarrMissingDispatchWitness } from "../../lib/hunting/hunt-sonarr-witness.js";
 import { registerHuntingRoutes } from "../hunting.js";
@@ -189,10 +190,10 @@ describe("Hunting policy-to-wire ordering", () => {
 		await rm(directory, { recursive: true, force: true });
 	});
 
-	async function mark(origin: "manual" | "scheduled" = "manual") {
+	async function reserve(origin: "manual" | "scheduled" = "manual") {
 		const witness = await readSonarrMissingDispatchWitness(prisma, "owner", fixtureInstance);
 		if (!witness) throw new Error("Missing synthetic policy");
-		const reservation = await reserveSonarrMissingOffer(prisma, {
+		return await reserveSonarrMissingOffer(prisma, {
 			ownerId: "owner",
 			instanceId: fixtureInstance,
 			origin,
@@ -203,7 +204,10 @@ describe("Hunting policy-to-wire ordering", () => {
 			policyWitness: witness.policyWitness,
 			target: { seriesId: 12, seasonNumber: 1, episodeIds: [13, 14, 15] },
 		});
-		return await markSonarrMissingOffer(prisma, reservation);
+	}
+
+	async function mark(origin: "manual" | "scheduled" = "manual") {
+		return await markSonarrMissingOffer(prisma, await reserve(origin), runtime);
 	}
 
 	function offer(marker: Awaited<ReturnType<typeof mark>>) {
@@ -251,6 +255,75 @@ describe("Hunting policy-to-wire ordering", () => {
 			expect(outcome).toMatchObject({ kind: "not-offered" });
 			expect((await claim()).phase).toBe("PROVEN_NOT_OFFERED");
 			expect(await ledger()).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+		},
+	);
+
+	it("settles a known unsent preparation when a real settings save wins before mark", async () => {
+		const old = await reserve();
+		expect((await claim()).phase).toBe("PREPARED");
+		expect((await patch({ excludeTags: "[7]" })).statusCode).toBe(200);
+		await expect(markSonarrMissingOffer(prisma, old, runtime)).rejects.toThrow("policy changed");
+		expect(posts).toEqual([]);
+		expect(await claim()).toMatchObject({
+			operationId: old.operationId,
+			phase: "PROVEN_NOT_OFFERED",
+			providerCommandId: null,
+		});
+		expect(await ledger()).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+
+		expect(await offer(await mark())).toMatchObject({ kind: "acknowledged" });
+		expect(posts).toEqual([{ name: "SeasonSearch", seriesId: 12, seasonNumber: 1 }]);
+		expect(await ledger()).toMatchObject({ reservedReads: 4, reservedOffers: 2 });
+	});
+
+	it.each(["retire-first", "mark-first"] as const)(
+		"fences competing ownership of an abandoned preparation under native SQLite (%s)",
+		async (order) => {
+			const old = await reserve();
+			const reservedAtMs = BigInt(Date.now() - 90_000);
+			await prisma.huntDispatchClaim.update({
+				where: { operationId: old.operationId },
+				data: { reservedAtMs },
+			});
+			const witness = await readSonarrMissingDispatchWitness(prisma, "owner", fixtureInstance);
+			if (!witness) throw new Error("Missing synthetic policy");
+			const recover = () =>
+				retireAbandonedSonarrPreparation(
+					prisma,
+					runtime,
+					{
+						...witness,
+						ownerId: "owner",
+						instanceId: fixtureInstance,
+						incarnation: "hunting-destination",
+						authorityEpoch: 1n,
+						origin: "manual",
+						operationDeadline: performance.now() + 8000,
+					},
+					{ operationId: old.operationId, reservedAtMs },
+				);
+
+			if (order === "retire-first") {
+				await expect(recover()).resolves.toBe(true);
+				await expect(markSonarrMissingOffer(prisma, old, runtime)).rejects.toThrow(
+					"reservation changed",
+				);
+				expect(posts).toEqual([]);
+				expect(await claim()).toMatchObject({
+					phase: "PROVEN_NOT_OFFERED",
+					providerCommandId: null,
+				});
+				expect(await ledger()).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+				expect(await offer(await mark())).toMatchObject({ kind: "acknowledged" });
+			} else {
+				const owned = await markSonarrMissingOffer(prisma, old, runtime);
+				await expect(recover()).resolves.toBe(false);
+				expect(posts).toEqual([]);
+				expect(await claim()).toMatchObject({ phase: "DISPATCH_MARKED" });
+				expect(await ledger()).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+				expect(await offer(owned)).toMatchObject({ kind: "acknowledged" });
+			}
+			expect(posts).toEqual([{ name: "SeasonSearch", seriesId: 12, seasonNumber: 1 }]);
 		},
 	);
 
@@ -375,6 +448,18 @@ describe("Hunting policy-to-wire ordering", () => {
 			expect((await post(payload)).statusCode).toBe(400);
 			expect(trigger).not.toHaveBeenCalled();
 			expect(await ledger()).toEqual(before);
+			expect(posts).toHaveLength(0);
+		},
+	);
+
+	it.each([{ type: "typo" }, { type: null }, { type: 42 }, ["missing"]])(
+		"does not create first-use authority for malformed supplied mode %j",
+		async (payload) => {
+			await prisma.huntDispatchControl.delete({ where: { id: 1 } });
+			trigger.mockClear();
+			expect((await post(payload)).statusCode).toBe(400);
+			expect(await prisma.huntDispatchControl.findUnique({ where: { id: 1 } })).toBeNull();
+			expect(trigger).not.toHaveBeenCalled();
 			expect(posts).toHaveLength(0);
 		},
 	);

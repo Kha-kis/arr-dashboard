@@ -18,6 +18,8 @@ export function isWhollyWantedSonarrSeason(
 		!candidate.monitored ||
 		seasonNumber <= 0 ||
 		candidate.completion === "unproven" ||
+		(candidate.statistics.episodeFileCount !== undefined &&
+			candidate.statistics.episodeFileCount > 0) ||
 		episodes.length === 0 ||
 		episodes.length > 3000 ||
 		episodes.length !== candidate.statistics.totalEpisodeCount

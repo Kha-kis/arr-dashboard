@@ -63,6 +63,29 @@ describe("eligible Sonarr Missing season", () => {
 		churn.set(599, { seasonNumber: 2, episodeNumber: 2, airDateUtc: air });
 		expect(isWhollyWantedSonarrSeason(candidate, churn, filters)).toBe(false);
 	});
+	it("holds a target season when its provider statistics report any episode file", () => {
+		expect(
+			isWhollyWantedSonarrSeason(
+				{ ...candidate, statistics: { ...candidate.statistics, episodeFileCount: 1 } },
+				wanted,
+				filters,
+			),
+		).toBe(false);
+		expect(
+			isWhollyWantedSonarrSeason(
+				{ ...candidate, statistics: { ...candidate.statistics, episodeFileCount: 0 } },
+				wanted,
+				filters,
+			),
+		).toBe(true);
+		expect(
+			isWhollyWantedSonarrSeason(
+				{ ...candidate, statistics: { ...candidate.statistics, episodeFileCount: undefined } },
+				wanted,
+				filters,
+			),
+		).toBe(true);
+	});
 	it("holds mixed, filed, unmonitored and unconfirmed seasons", () => {
 		expect(
 			isWhollyWantedSonarrSeason({ ...candidate, completion: "unproven" }, wanted, filters),

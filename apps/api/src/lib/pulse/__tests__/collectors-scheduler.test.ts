@@ -52,8 +52,9 @@ function makeJob(overrides: Partial<JobStatus> = {}): JobStatus {
 	};
 }
 
-function makeApp(jobs: JobStatus[]): FastifyInstance {
+function makeApp(jobs: JobStatus[], huntingSchedulerEnabled = true): FastifyInstance {
 	return {
+		huntingSchedulerEnabled,
 		schedulerRegistry: { list: () => jobs },
 	} as unknown as FastifyInstance;
 }
@@ -248,6 +249,35 @@ describe("collectSchedulerHealth — disabled jobs", () => {
 			source: "system",
 			actionUrl: "/pulse#scheduler-disabled-hunting",
 		});
+		expect(items[0]).toHaveProperty("action.kind", "scheduler.enable");
+	});
+
+	it("does not offer Enable when Hunting plugin initialization failed", async () => {
+		const items = await collectSchedulerHealth(
+			makeApp(
+				[
+					makeJob({
+						id: "hunting",
+						label: "Hunting",
+						state: "disabled",
+						disabled: true,
+						disabledReason: "Failed to initialize hunting scheduler",
+					}),
+				],
+				false,
+			),
+			"user-1",
+			mockLog,
+		);
+
+		expect(items).toHaveLength(1);
+		expect(items[0]).toMatchObject({
+			severity: "warning",
+			title: "Hunting is disabled",
+			detail: "Failed to initialize hunting scheduler",
+			actionLabel: "View in Pulse",
+		});
+		expect(items[0]).not.toHaveProperty("action");
 	});
 
 	it("does NOT emit a separate failing item when a job is both disabled and failing", async () => {

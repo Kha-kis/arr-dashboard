@@ -19,6 +19,7 @@ import {
 	renewSonarrMissingBudget,
 	reserveSonarrMissingOffer,
 	reserveSonarrMissingRead,
+	retireAbandonedSonarrPreparation,
 	SonarrMissingOfferBudgetExhausted,
 	type SonarrRunAuthority,
 } from "./hunt-sonarr-admission.js";
@@ -28,7 +29,10 @@ import {
 	SONARR_INITIAL_SELECTION_HOLD,
 	sonarrBindingHold,
 } from "./hunt-sonarr-enrollment.js";
-import { readSonarrMissingDispatchContext } from "./hunt-sonarr-witness.js";
+import {
+	isScheduledSonarrMissingDue,
+	readSonarrMissingDispatchContext,
+} from "./hunt-sonarr-witness.js";
 import { isWhollyWantedSonarrSeason } from "./sonarr-missing-selection.js";
 import {
 	readSonarrSeasonInventory,
@@ -125,7 +129,12 @@ export async function getSonarrMissingAvailability(
 			if (!context) return { used: null, reason: allowanceHeldMessage };
 			const destination = await requireRestoreRuntimeDestination(app.restoreRuntime);
 			const { connectionWitness, hourlyApiCap } = context.witnesses;
-			const binding = { destination, instanceId: instance.id, connectionWitness };
+			const binding = {
+				destination,
+				ownerId: instance.userId,
+				instanceId: instance.id,
+				connectionWitness,
+			};
 			if (prepare) {
 				const result = await prepareSonarrMissingAllowance(app.prisma, binding);
 				if (result.kind === "held") {
@@ -208,7 +217,14 @@ export async function executeScopedSonarrMissing(
 		return await restoreRuntime.runIndependentOperation(async () => {
 			const context = await readSonarrMissingDispatchContext(prisma, instance.userId, instance.id);
 			if (!context) return result("Sonarr Missing authority or monitored-only policy unavailable.");
-			const { policy, witnesses } = context;
+			const { policy, witnesses, lastMissingHunt } = context;
+			if (
+				origin === "scheduled" &&
+				(!witnesses.scheduledMissingEnabled ||
+					!isScheduledSonarrMissingDue(lastMissingHunt, policy.missingIntervalMins))
+			) {
+				return result("Sonarr Missing is no longer due under the current settings.", "skipped");
+			}
 			if (
 				(policy.filterLogic !== "AND" && policy.filterLogic !== "OR") ||
 				!numericFilters.safeParse(policy).success ||
@@ -223,39 +239,49 @@ export async function executeScopedSonarrMissing(
 			const destination = await requireRestoreRuntimeDestination(restoreRuntime);
 			const current = await prepareSonarrMissingAllowance(prisma, {
 				destination,
+				ownerId: instance.userId,
 				instanceId: instance.id,
 				connectionWitness: witnesses.connectionWitness,
 			});
 			if (current.kind === "held") {
 				return { ...result(current.reason, "skipped"), nextEligibleAt: current.nextEligibleAt };
 			}
-			const nowMs = BigInt(Date.now());
-			const availability = readSeasonAllowance(current, witnesses.hourlyApiCap, nowMs);
-			if (availability.reason) {
-				return {
-					...result(availability.reason, "skipped"),
-					nextEligibleAt: availability.nextEligibleAt,
-				};
-			}
-			const budgetResetAtMs = nextAnchoredHuntResetAtMs(current.budgetResetAtMs, nowMs);
-			// Stop new transport at the anchored boundary; an entered offer can settle.
-			const entryDeadline = Math.min(deadline, performance.now() + Number(budgetResetAtMs - nowMs));
-			const authority = {
+			const observedAtMonotonic = performance.now();
+			const observedAtMs = BigInt(Date.now());
+			const baseAuthority = {
 				incarnation: current.incarnation,
 				authorityEpoch: current.authorityEpoch,
-				budgetResetAtMs,
 				ownerId: instance.userId,
 				instanceId: instance.id,
 				origin,
 				connectionWitness: witnesses.connectionWitness,
 				policyWitness: witnesses.policyWitness,
 				operationDeadline: deadline,
-				entryDeadline,
 			} satisfies SonarrRunAuthority;
-			if (current.budgetResetAtMs < budgetResetAtMs) {
+			let allowance = { ...current, observedAtMs, observedAtMonotonic };
+			let availability = readSeasonAllowance(allowance, witnesses.hourlyApiCap, observedAtMs);
+			if (!availability.reason && current.budgetResetAtMs < observedAtMs) {
 				await assertRestoreRuntimeOperation(restoreRuntime);
-				await renewSonarrMissingBudget(prisma, authority);
+				allowance = { ...current, ...(await renewSonarrMissingBudget(prisma, baseAuthority)) };
+				availability = readSeasonAllowance(
+					allowance,
+					witnesses.hourlyApiCap,
+					allowance.observedAtMs,
+				);
 			}
+			if (availability.reason) {
+				return {
+					...result(availability.reason, "skipped"),
+					nextEligibleAt: availability.nextEligibleAt,
+				};
+			}
+			const { budgetResetAtMs } = allowance;
+			// Commit-time latency consumes the originally observed window.
+			const entryDeadline = Math.min(
+				deadline,
+				allowance.observedAtMonotonic + Number(budgetResetAtMs - allowance.observedAtMs),
+			);
+			const authority = { ...baseAuthority, budgetResetAtMs, entryDeadline };
 			const discovery = await readSonarrMissingCursor(prisma, authority);
 			const readProvider = async (path: string, remaining: number) => {
 				const readDeadline = Math.min(entryDeadline, performance.now() + remaining);
@@ -351,9 +377,15 @@ export async function executeScopedSonarrMissing(
 						witnesses.researchAfterDays,
 						candidate.episodeIds,
 					),
-					select: { operationId: true },
+					select: { operationId: true, phase: true, reservedAtMs: true },
 				});
-				if (claim) continue;
+				if (
+					claim &&
+					(claim.phase !== "PREPARED" ||
+						!(await retireAbandonedSonarrPreparation(prisma, restoreRuntime, authority, claim)))
+				) {
+					continue;
+				}
 
 				// Legacy history may withhold a scope. Its absence cannot clear a durable claim.
 				const cutoff = new Date();
@@ -403,7 +435,7 @@ export async function executeScopedSonarrMissing(
 				...authority,
 				target: { seriesId: coverage.seriesId, seasonNumber, episodeIds },
 			});
-			const marker = await markSonarrMissingOffer(prisma, reservation);
+			const marker = await markSonarrMissingOffer(prisma, reservation, restoreRuntime);
 			const offer = await offerMarkedSonarrMissingEpisode(
 				prisma,
 				marker,

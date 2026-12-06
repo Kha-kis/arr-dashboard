@@ -1,9 +1,11 @@
-import type { Prisma, PrismaClient } from "../prisma.js";
+import { Prisma, type PrismaClient } from "../prisma.js";
 import { huntQuietWindowEndMs } from "./hunt-anchored-window.js";
+import { readSonarrMissingConnection } from "./hunt-sonarr-witness.js";
 
 type Database = Pick<PrismaClient, "$transaction">;
 type EnrollmentInput = Readonly<{
 	destination: string;
+	ownerId: string;
 	instanceId: string;
 	connectionWitness: string;
 }>;
@@ -187,7 +189,7 @@ export async function prepareSonarrMissingAllowance(
 	prisma: Database,
 	input: EnrollmentInput,
 ): Promise<SonarrMissingAllowance> {
-	if (!input.destination || !input.instanceId || !input.connectionWitness) {
+	if (!input.destination || !input.ownerId || !input.instanceId || !input.connectionWitness) {
 		return held("Sonarr destination binding is incomplete");
 	}
 
@@ -215,6 +217,23 @@ export async function prepareSonarrMissingAllowance(
 			});
 
 			if (!row) {
+				// When no singleton exists, its no-op update above cannot serialize
+				// first enrollment against a concurrent connection edit. Take the
+				// same owner-scoped ServiceInstance row lock used by connection
+				// mutation, then recompute the canonical witness from that row.
+				const lockedConnection = await tx.$executeRaw(Prisma.sql`
+					UPDATE "ServiceInstance" SET "id" = "id"
+					WHERE "id" = ${input.instanceId} AND "userId" = ${input.ownerId}
+				`);
+				if (lockedConnection !== 1)
+					return held("The saved Sonarr connection is unavailable for initial enrollment");
+				const currentConnection = await readSonarrMissingConnection(
+					tx,
+					input.ownerId,
+					input.instanceId,
+				);
+				if (!currentConnection || currentConnection.connectionWitness !== input.connectionWitness)
+					return held("The saved Sonarr connection changed before initial enrollment");
 				if (!(await isSoleSavedSonarrConnection(tx, input.instanceId)))
 					return held(SONARR_INITIAL_SELECTION_HOLD);
 				if (await hasClaims(tx)) return held("Historical Hunting claims prevent fresh enrollment");

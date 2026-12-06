@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { buildArrRawRequestUrl } from "../arr/client-factory.js";
 import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import { ConflictError } from "../errors.js";
 import type { Prisma, PrismaClientInstance, ServiceInstance } from "../prisma.js";
@@ -25,6 +26,22 @@ const SONARR_BINDING_FIELDS = [
 	"encryptedHttpAuthCredentials",
 	"httpAuthEncryptionIv",
 ] as const satisfies readonly (keyof ConnectionChanges)[];
+function sameSonarrCommandEndpoint(current: ConnectionSnapshot, baseUrl: string): boolean {
+	try {
+		const commandPath = "/api/v3/command";
+		// Bind the cosmetic exception to both the stored witness and the exact
+		// request path. The witness trims all trailing slashes; transport trims one.
+		return (
+			createArrServiceFingerprint(current) ===
+				createArrServiceFingerprint({ ...current, baseUrl }) &&
+			new URL(buildArrRawRequestUrl(current.baseUrl, commandPath)).href ===
+				new URL(buildArrRawRequestUrl(baseUrl, commandPath)).href
+		);
+	} catch {
+		return false;
+	}
+}
+
 const serializationRollback = z.object({
 	code: z.literal("P2010"),
 	meta: z.object({
@@ -97,8 +114,14 @@ export async function assertSearchGrabConnectionMutation(
 		const movesBinding =
 			options.deleting ||
 			SONARR_BINDING_FIELDS.some(
-				(field) => changes?.[field] !== undefined && changes[field] !== current[field],
-			);
+				(field) =>
+					field !== "baseUrl" &&
+					changes?.[field] !== undefined &&
+					changes[field] !== current[field],
+			) ||
+			(changes?.baseUrl !== undefined &&
+				changes.baseUrl !== current.baseUrl &&
+				!sameSonarrCommandEndpoint(current, changes.baseUrl));
 		if (movesBinding) {
 			const mark = await tx.huntDispatchClaim.findFirst({
 				where: {

@@ -971,10 +971,24 @@ describe("Hunting native installed-SDK dispatch", () => {
 				data: { reservedReads: config.hourlyApiCap - 2, reservedOffers: 1 },
 			});
 		});
+		const dispatchControlBefore = await run(() =>
+			native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } }),
+		);
+		const historyBefore = await run(() =>
+			native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "sonarr" } } }),
+		);
 		const result = await request("POST", "/api/hunting/trigger/sonarr", { type: "missing" });
 		expect(result.statusCode).toBe(429);
 		expect(result.json()).toMatchObject({ queued: false, nextEligibleAt: expect.any(String) });
 		expect(events).toHaveLength(start);
+		expect(
+			await run(() => native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } })),
+		).toEqual(dispatchControlBefore);
+		expect(
+			await run(() =>
+				native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "sonarr" } } }),
+			),
+		).toBe(historyBefore);
 	});
 
 	it("scheduled Sonarr entry refuses the exhausted durable allowance without provider work", async () => {
@@ -1010,6 +1024,12 @@ describe("Hunting native installed-SDK dispatch", () => {
 					},
 				});
 			});
+			const dispatchControlBefore = await run(() =>
+				native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } }),
+			);
+			const historyBefore = await run(() =>
+				native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "sonarr" } } }),
+			);
 			scheduler.start(app);
 			await vi.advanceTimersByTimeAsync(60_000);
 			const readScheduledLog = () =>
@@ -1025,10 +1045,144 @@ describe("Hunting native installed-SDK dispatch", () => {
 			expect(log).toMatchObject({ status: "skipped", itemsSearched: 0, itemsFound: 0 });
 			expect(log?.message).toContain("remaining shared Hunting allowance");
 			expect(events).toHaveLength(startedEvents);
+			expect(
+				await run(() => native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } })),
+			).toEqual(dispatchControlBefore);
+			expect(
+				await run(() =>
+					native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "sonarr" } } }),
+				),
+			).toBe(historyBefore);
 		} finally {
 			await scheduler.shutdown();
 			vi.useRealTimers();
 			await run(() => scheduler.initialize(app));
+		}
+	});
+
+	it("holds an extra due Sonarr schedule while the allowance is funded for the incumbent", async () => {
+		const extraInstanceId = "sonarr-scheduled-extra";
+		const realNow = Date.now();
+		vi.useFakeTimers({
+			now: new Date(realNow + 2 * 60 * 60 * 1000),
+			toFake: ["Date", "setInterval", "clearInterval"],
+		});
+		const startedEvents = events.length;
+		let extraCreated = false;
+		try {
+			const now = Date.now();
+			await run(async () => {
+				const key = encryptor.encrypt("another-synthetic-hunt-key");
+				await native.prisma.serviceInstance.create({
+					data: {
+						id: extraInstanceId,
+						userId: "owner",
+						service: "SONARR",
+						label: "Extra synthetic Sonarr",
+						enabled: true,
+						baseUrl: `${baseUrl}/sonarr`,
+						encryptedApiKey: key.value,
+						encryptionIv: key.iv,
+					},
+				});
+				extraCreated = true;
+				await native.prisma.huntConfig.create({
+					data: {
+						instanceId: extraInstanceId,
+						huntMissingEnabled: true,
+						huntUpgradesEnabled: false,
+						missingIntervalMins: 1,
+						lastMissingHunt: new Date(0),
+						hourlyApiCap: 100,
+						apiCallsResetAt: new Date(now + 30 * 60 * 1000),
+					},
+				});
+				await native.prisma.huntConfig.update({
+					where: { instanceId: "sonarr" },
+					data: {
+						huntMissingEnabled: false,
+						huntUpgradesEnabled: false,
+						missingIntervalMins: 1,
+						lastMissingHunt: new Date(0),
+						apiCallsResetAt: new Date(now + 30 * 60 * 1000),
+					},
+				});
+				await native.prisma.huntDispatchControl.update({
+					where: { id: 1 },
+					data: {
+						budgetResetAtMs: BigInt(now + 30 * 60 * 1000),
+						reservedReads: 11,
+						reservedOffers: 0,
+					},
+				});
+			});
+			const priorLogs = await run(() =>
+				native.prisma.huntLog.findMany({
+					where: { instanceId: { in: ["sonarr", extraInstanceId] } },
+					select: { id: true },
+				}),
+			);
+			const dispatchControlBefore = await run(() =>
+				native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } }),
+			);
+			const incumbentConfig = await run(() =>
+				native.prisma.huntConfig.findUniqueOrThrow({ where: { instanceId: "sonarr" } }),
+			);
+			expect(dispatchControlBefore).toMatchObject({
+				state: "ACTIVE",
+				boundInstanceId: "sonarr",
+				reservedReads: 11,
+				reservedOffers: 0,
+			});
+			expect(incumbentConfig.hourlyApiCap - 11).toBeGreaterThan(7);
+			const historyBefore = await run(() =>
+				native.prisma.huntSearchHistory.count({
+					where: { config: { instanceId: { in: ["sonarr", extraInstanceId] } } },
+				}),
+			);
+			scheduler.start(app);
+			await vi.advanceTimersByTimeAsync(60_000);
+			const newLogs = () =>
+				run(() =>
+					native.prisma.huntLog.findMany({
+						where: {
+							instanceId: { in: ["sonarr", extraInstanceId] },
+							id: { notIn: priorLogs.map(({ id }) => id) },
+						},
+					}),
+				);
+			await expect.poll(async () => (await newLogs()).length).toBe(1);
+			await expect.poll(async () => (await newLogs())[0]?.status).toBe("skipped");
+			const logs = await newLogs();
+			expect(logs).toHaveLength(1);
+			expect(logs[0]).toMatchObject({
+				instanceId: extraInstanceId,
+				status: "skipped",
+				itemsSearched: 0,
+				itemsFound: 0,
+				message: "Sonarr Missing is bound to a different saved connection.",
+			});
+			expect(events).toHaveLength(startedEvents);
+			expect(
+				await run(() => native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } })),
+			).toEqual(dispatchControlBefore);
+			expect(
+				await run(() =>
+					native.prisma.huntSearchHistory.count({
+						where: { config: { instanceId: { in: ["sonarr", extraInstanceId] } } },
+					}),
+				),
+			).toBe(historyBefore);
+		} finally {
+			await scheduler.shutdown();
+			vi.useRealTimers();
+			await run(() => scheduler.initialize(app));
+			if (extraCreated) {
+				await run(async () => {
+					await native.prisma.huntConfig.deleteMany({ where: { instanceId: extraInstanceId } });
+					await native.prisma.serviceInstance.deleteMany({ where: { id: extraInstanceId } });
+				});
+			}
 		}
 	});
 	it.each([

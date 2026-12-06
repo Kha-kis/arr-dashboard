@@ -1,14 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
-import type { RestoreRuntime } from "../../backup/restore-runtime-admission.js";
+import {
+	assertRestoreRuntimeOperation,
+	type RestoreRuntime,
+} from "../../backup/restore-runtime-admission.js";
 import type { HuntDispatchCursor, PrismaClient } from "../../prisma.js";
 import {
 	advanceSonarrMissingCursor,
 	type HuntAdmissionDatabase,
-	markSonarrMissingOffer,
+	markSonarrMissingOffer as markOffer,
 	offerMarkedSonarrMissingEpisode,
 	readSonarrMissingCursor,
 	renewSonarrMissingBudget,
 	reserveSonarrMissingOffer,
+	retireAbandonedSonarrPreparation,
 	SonarrMissingOfferBudgetExhausted,
 	type SonarrOfferRequest,
 } from "../hunt-sonarr-admission.js";
@@ -28,7 +32,14 @@ const runtime = {
 	runIndependentOperation: async <T>(operation: () => T | Promise<T>) => await operation(),
 } as RestoreRuntime;
 
-vi.mock("../hunt-sonarr-witness.js", () => ({
+const markSonarrMissingOffer = (
+	db: HuntAdmissionDatabase,
+	reservation: Parameters<typeof markOffer>[1],
+	ticket = runtime,
+) => markOffer(db, reservation, ticket);
+
+vi.mock(import("../hunt-sonarr-witness.js"), async (actual) => ({
+	...(await actual()),
 	readSonarrMissingDispatchContext: vi.fn(),
 	readSonarrMissingConnection: vi.fn(),
 }));
@@ -130,6 +141,7 @@ function fixture(input?: {
 				preferSeasonPacks: false,
 				researchAfterDays: 0,
 			},
+			lastMissingHunt: null,
 			queueThreshold: input?.queueThreshold ?? 25,
 			witnesses: {
 				connectionWitness: "connection",
@@ -178,6 +190,65 @@ describe("dormant Sonarr Missing admission", () => {
 		expect(f.mark).not.toHaveBeenCalled();
 	});
 
+	it("retires its exact PREPARED reservation after a known mark-acquisition failure", async () => {
+		const f = fixture();
+		const r = await reserveSonarrMissingOffer(f.db, request());
+		f.transaction.mockRejectedValueOnce(new Error("mark transaction did not open"));
+		await expect(markSonarrMissingOffer(f.db, r, runtime)).rejects.toThrow("did not open");
+		expect(f.mark).toHaveBeenCalledExactlyOnceWith({
+			where: expect.objectContaining({
+				operationId: r.operationId,
+				phase: "PREPARED",
+				markedAtMs: null,
+				ownerId: "owner",
+				connectionWitness: "connection",
+				policyWitness: "policy",
+			}),
+			data: { phase: "PROVEN_NOT_OFFERED" },
+		});
+		expect(f.updateControl.mock.calls.filter(([input]) => input.data.reservedReads)).toHaveLength(
+			1,
+		);
+		await expect(markSonarrMissingOffer(f.db, r, runtime)).rejects.toThrow(
+			"reservation unavailable",
+		);
+	});
+
+	it("keeps a mark held when its commit acknowledgment is lost", async () => {
+		const f = fixture();
+		const r = await reserveSonarrMissingOffer(f.db, request());
+		f.transaction.mockImplementationOnce(async (action) => {
+			await action(f.tx);
+			throw new Error("mark commit response lost");
+		});
+		await expect(markSonarrMissingOffer(f.db, r, runtime)).rejects.toThrow("response lost");
+		expect(f.mark).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				data: expect.objectContaining({ phase: "DISPATCH_MARKED" }),
+			}),
+		);
+	});
+
+	it("retires an acknowledged mark that arrives after its send deadline without offering", async () => {
+		const f = fixture();
+		const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+		try {
+			const r = await reserveSonarrMissingOffer(f.db, { ...request(), operationDeadline: 100 });
+			f.transaction.mockImplementationOnce(async (action) => {
+				const value = await action(f.tx);
+				clock.mockReturnValue(101);
+				return value;
+			});
+			await expect(markSonarrMissingOffer(f.db, r, runtime)).rejects.toThrow("deadline");
+			expect(f.mark).toHaveBeenLastCalledWith({
+				where: expect.objectContaining({ operationId: r.operationId, phase: "DISPATCH_MARKED" }),
+				data: { phase: "PROVEN_NOT_OFFERED" },
+			});
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	it("withholds mark on a different database and expired anchored allowance", async () => {
 		const initial = Date.now();
 		const clock = vi.spyOn(Date, "now").mockReturnValue(initial);
@@ -193,7 +264,15 @@ describe("dormant Sonarr Missing admission", () => {
 			await expect(markSonarrMissingOffer(original.db, reservation)).rejects.toThrow(
 				"Hunting allowance period changed",
 			);
-			expect(original.mark).not.toHaveBeenCalled();
+			expect(original.mark).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					where: expect.objectContaining({
+						operationId: reservation.operationId,
+						phase: "PREPARED",
+					}),
+					data: { phase: "PROVEN_NOT_OFFERED" },
+				}),
+			);
 		} finally {
 			clock.mockRestore();
 		}
@@ -208,11 +287,114 @@ describe("dormant Sonarr Missing admission", () => {
 		await expect(reserveSonarrMissingOffer(f.db, request())).resolves.toHaveProperty("operationId");
 	});
 
+	it("rechecks a recently completed scheduled Missing run under the same policy", async () => {
+		const f = fixture();
+		const current = await readSonarrMissingDispatchContext(f.tx as never, "owner", "sonarr");
+		if (!current) throw new Error("Missing fixture context");
+		vi.mocked(readSonarrMissingDispatchContext).mockResolvedValue({
+			...current,
+			lastMissingHunt: new Date(Date.now() - 30 * 60_000),
+		});
+		await expect(
+			reserveSonarrMissingOffer(f.db, { ...request(), origin: "scheduled" }),
+		).rejects.toThrow("policy changed");
+		expect(f.create).not.toHaveBeenCalled();
+		await expect(reserveSonarrMissingOffer(f.db, request())).resolves.toHaveProperty("operationId");
+	});
+
 	it("withholds expired input before attempting any database transaction", async () => {
 		const f = fixture();
 		const r = { ...request(), operationDeadline: performance.now() - 1 };
 		await expect(reserveSonarrMissingOffer(f.db, r)).rejects.toThrow("deadline");
 		expect(f.transaction).not.toHaveBeenCalled();
+	});
+});
+
+describe("no-send recovery isolation", () => {
+	it("retires only the expired PREPARED row for the current runtime authority", async () => {
+		const f = fixture();
+		const abandoned = { operationId: "older-prepared", reservedAtMs: BigInt(Date.now()) - 90_000n };
+		await expect(
+			retireAbandonedSonarrPreparation(f.db, runtime, request(), abandoned),
+		).resolves.toBe(true);
+		expect(f.mark).toHaveBeenCalledExactlyOnceWith({
+			where: {
+				...abandoned,
+				phase: "PREPARED",
+				incarnation: "destination",
+				authorityEpoch: 4n,
+				provider: "SONARR",
+				ownerId: "owner",
+				instanceId: "sonarr",
+				connectionWitness: "connection",
+				markedAtMs: null,
+				acknowledgedAtMs: null,
+				providerCommandId: null,
+				providerStatus: null,
+			},
+			data: { phase: "PROVEN_NOT_OFFERED" },
+		});
+		expect(f.updateControl.mock.calls.every(([input]) => !input.data.reservedReads)).toBe(true);
+	});
+
+	it("does not retire a live preparation or one that lost a competing mark or Restore ticket", async () => {
+		const f = fixture();
+		const current = { operationId: "current-prepared", reservedAtMs: BigInt(Date.now()) };
+		await expect(retireAbandonedSonarrPreparation(f.db, runtime, request(), current)).resolves.toBe(
+			false,
+		);
+		expect(f.transaction).not.toHaveBeenCalled();
+		const prior = { ...current, reservedAtMs: current.reservedAtMs - 90_000n };
+		f.mark.mockResolvedValueOnce({ count: 0 });
+		await expect(retireAbandonedSonarrPreparation(f.db, runtime, request(), prior)).resolves.toBe(
+			false,
+		);
+		vi.mocked(assertRestoreRuntimeOperation).mockRejectedValueOnce(
+			new Error("Restore ticket lost"),
+		);
+		await expect(retireAbandonedSonarrPreparation(f.db, runtime, request(), prior)).resolves.toBe(
+			false,
+		);
+		expect(f.mark).toHaveBeenCalledOnce();
+	});
+
+	it("retires a positively owned mark even when a final pre-send read reaches the send deadline", async () => {
+		const f = fixture();
+		const now = vi.spyOn(performance, "now").mockReturnValue(10);
+		try {
+			const r = await reserveSonarrMissingOffer(f.db, {
+				...request(),
+				target: { seriesId: 5, seasonNumber: 2, episodeIds: [521] },
+				operationDeadline: 100,
+			});
+			const marker = await markSonarrMissingOffer(f.db, r);
+			const rawRequest = vi.fn();
+			const result = await offerMarkedSonarrMissingEpisode(
+				f.db,
+				marker,
+				{ rawRequest },
+				runtime,
+				"independent",
+				async () => {
+					now.mockReturnValue(101);
+					return false;
+				},
+			);
+			expect(result).toEqual({
+				kind: "not-offered",
+				scopeEvidence: "unverifiable",
+				resetAtMs: undefined,
+			});
+			expect(rawRequest).not.toHaveBeenCalled();
+			expect(f.mark).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					where: expect.objectContaining({ operationId: r.operationId, phase: "DISPATCH_MARKED" }),
+					data: { phase: "PROVEN_NOT_OFFERED" },
+				}),
+			);
+		} finally {
+			now.mockRestore();
+		}
 	});
 });
 
@@ -311,12 +493,15 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 			f.db,
 			await reserveSonarrMissingOffer(f.db, request()),
 		);
-		f.transaction
-			.mockImplementationOnce((action) => action(f.tx))
-			.mockImplementationOnce((action) => action(f.tx));
-		f.transaction.mockImplementationOnce(async (action) => {
-			await action(f.tx);
-			throw new Error("lost settlement acknowledgment");
+		f.transaction.mockImplementation(async (action) => {
+			const before = f.mark.mock.calls.length;
+			const result = await action(f.tx);
+			if (
+				f.mark.mock.calls.slice(before).some(([change]) => change.data.phase === "ACKNOWLEDGED")
+			) {
+				throw new Error("lost settlement acknowledgment");
+			}
+			return result;
 		});
 		expect(await offer(f.db, marked, 201, matching)).toEqual({
 			kind: "unknown",
@@ -333,17 +518,24 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 			f.db,
 			await reserveSonarrMissingOffer(f.db, request()),
 		);
-		f.transaction
-			.mockImplementationOnce((action) => action(f.tx))
-			.mockImplementationOnce(async (action) => {
-				await action(f.tx);
-				throw new Error("Lost ordered-entry commit result");
-			});
+		let postStarted = false;
+		f.transaction.mockImplementation(async (action) => {
+			const before = postStarted;
+			const result = await action(f.tx);
+			if (!before && postStarted) throw new Error("Lost ordered-entry commit result");
+			return result;
+		});
 		let release!: (response: Response) => void;
 		const queued = new Promise<Response>((resolve) => {
 			release = resolve;
 		});
-		const rawRequest = vi.fn().mockResolvedValueOnce(activeQueue(0)).mockReturnValueOnce(queued);
+		const rawRequest = vi
+			.fn()
+			.mockResolvedValueOnce(activeQueue(0))
+			.mockImplementationOnce(() => {
+				postStarted = true;
+				return queued;
+			});
 		let done = false;
 		const finished = offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime).then(
 			(outcome) => {
@@ -372,12 +564,14 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 				f.db,
 				await reserveSonarrMissingOffer(f.db, { ...request(), operationDeadline: deadline }),
 			);
-			f.transaction
-				.mockImplementationOnce((action) => action(f.tx))
-				.mockImplementationOnce((action) => action(f.tx));
-			f.transaction.mockImplementationOnce(async (action) => {
+			f.transaction.mockImplementation(async (action) => {
+				const before = f.mark.mock.calls.length;
 				const committed = await action(f.tx);
-				clock.mockReturnValue(deadline);
+				if (
+					f.mark.mock.calls.slice(before).some(([change]) => change.data.phase === "ACKNOWLEDGED")
+				) {
+					clock.mockReturnValue(deadline);
+				}
 				return committed;
 			});
 			expect(await offer(f.db, marked, 201, matching)).toEqual({
@@ -398,11 +592,18 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 			f.db,
 			await reserveSonarrMissingOffer(f.db, request()),
 		);
-		// Permit the ordered send, then lose authority at settlement.
-		f.updateControl.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
-		expect(await offer(f.db, marked, 201, matching)).toEqual({
+		const rawRequest = vi
+			.fn()
+			.mockResolvedValueOnce(activeQueue(0))
+			.mockImplementationOnce(() => {
+				// The first entered POST loses the epoch before the receipt transaction opens.
+				f.updateControl.mockResolvedValueOnce({ count: 0 });
+				return Promise.resolve(Response.json(matching, { status: 201 }));
+			});
+		expect(await offerMarkedSonarrMissingEpisode(f.db, marked, { rawRequest }, runtime)).toEqual({
 			kind: "unknown",
 		});
+		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET", "POST"]);
 		expect(f.mark).toHaveBeenCalledTimes(1);
 	});
 });
@@ -519,10 +720,13 @@ describe("dormant queue resampling and no-send retirement", () => {
 				await reserveSonarrMissingOffer(f.db, request()),
 			);
 			const counter = { id: 1 };
-			f.control.mockResolvedValueOnce(counter).mockImplementationOnce(async () => {
-				clock.mockReturnValue(start + 1000);
-				return { id: 1 };
-			});
+			f.control
+				.mockResolvedValueOnce(counter)
+				.mockResolvedValueOnce(counter)
+				.mockImplementationOnce(async () => {
+					clock.mockReturnValue(start + 1000);
+					return { id: 1 };
+				});
 			const rawRequest = vi
 				.fn()
 				.mockResolvedValueOnce(activeQueue(2))
@@ -588,11 +792,13 @@ describe("dormant queue resampling and no-send retirement", () => {
 			);
 			f.control
 				.mockResolvedValueOnce({ id: 1 })
+				.mockResolvedValueOnce({ id: 1 })
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 1001);
 					return { id: 1 };
 				})
 				.mockResolvedValueOnce({ reservedReads: 2, reservedOffers: 1 })
+				.mockResolvedValueOnce({ id: 1 })
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 2002);
 					return { id: 1 };
@@ -624,10 +830,13 @@ describe("dormant queue resampling and no-send retirement", () => {
 				f.db,
 				await reserveSonarrMissingOffer(f.db, request()),
 			);
-			f.control.mockResolvedValueOnce({ id: 1 }).mockImplementationOnce(async () => {
-				clock.mockReturnValue(start + 1000);
-				return { id: 1 };
-			});
+			f.control
+				.mockResolvedValueOnce({ id: 1 })
+				.mockResolvedValueOnce({ id: 1 })
+				.mockImplementationOnce(async () => {
+					clock.mockReturnValue(start + 1000);
+					return { id: 1 };
+				});
 			const rawRequest = vi
 				.fn()
 				.mockResolvedValueOnce(activeQueue(0))
@@ -653,10 +862,17 @@ describe("dormant queue resampling and no-send retirement", () => {
 			);
 			if (outcome === "row-drift") f.mark.mockResolvedValueOnce({ count: 0 });
 			else {
-				f.transaction.mockImplementationOnce((action) => action(f.tx));
-				f.transaction.mockImplementationOnce(async (action) => {
-					await action(f.tx);
-					throw new Error("lost retirement commit acknowledgment");
+				f.transaction.mockImplementation(async (action) => {
+					const before = f.mark.mock.calls.length;
+					const result = await action(f.tx);
+					if (
+						f.mark.mock.calls
+							.slice(before)
+							.some(([change]) => change.data.phase === "PROVEN_NOT_OFFERED")
+					) {
+						throw new Error("lost retirement commit acknowledgment");
+					}
+					return result;
 				});
 			}
 			const rawRequest = vi.fn().mockResolvedValueOnce(activeQueue(25));
@@ -671,6 +887,47 @@ describe("dormant queue resampling and no-send retirement", () => {
 			expect(f.mark).toHaveBeenCalledTimes(2);
 		},
 	);
+
+	it("joins cancellation of an issued queue body when its ordering commit is lost", async () => {
+		const f = fixture();
+		const r = await reserveSonarrMissingOffer(f.db, {
+			...request(),
+			target: { seriesId: 5, seasonNumber: 2, episodeIds: [521] },
+		});
+		const marker = await markSonarrMissingOffer(f.db, r);
+		let finishCancel!: () => void;
+		const cancel = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					finishCancel = resolve;
+				}),
+		);
+		const rawRequest = vi.fn().mockResolvedValue(new Response(new ReadableStream({ cancel })));
+		f.transaction.mockImplementation(async (action) => {
+			const previouslyIssued = rawRequest.mock.calls.length;
+			const result = await action(f.tx);
+			if (rawRequest.mock.calls.length > previouslyIssued)
+				throw new Error("Lost queue ordering commit");
+			return result;
+		});
+		let settled = false;
+		const run = offerMarkedSonarrMissingEpisode(
+			f.db,
+			marker,
+			{ rawRequest },
+			runtime,
+			"independent",
+			async () => true,
+		).then((result) => {
+			settled = true;
+			return result;
+		});
+		await expect.poll(() => cancel.mock.calls.length).toBe(1);
+		expect(settled).toBe(false);
+		finishCancel();
+		await expect(run).resolves.toMatchObject({ kind: "not-offered" });
+		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET"]);
+	});
 
 	it("does not retire or refresh after crossing the POST boundary with no reply", async () => {
 		const f = fixture();
@@ -826,16 +1083,50 @@ describe("dormant Sonarr Missing budget rollover", () => {
 			const budgetResetAtMs = anchoredResetAt;
 			const f = fixture();
 			f.control.mockResolvedValueOnce({
-				budgetResetAtMs: scenario === 1 ? budgetResetAtMs + 1n : budgetResetAtMs,
+				budgetResetAtMs: scenario === 1 ? BigInt(Date.now()) + 7_200_000n : budgetResetAtMs,
 				reservedReads: scenario === 2 ? -1 : 4,
 				reservedOffers: 1,
 			});
 			const result = renewSonarrMissingBudget(f.db, { ...request(), budgetResetAtMs });
-			if (scenario === 0) await expect(result).resolves.toBeUndefined();
+			if (scenario === 0)
+				await expect(result).resolves.toMatchObject({
+					budgetResetAtMs,
+					reservedReads: 4,
+					reservedOffers: 1,
+				});
 			else await expect(result).rejects.toThrow("period unavailable");
 			expect(f.updateControl).toHaveBeenCalledTimes(1);
 		},
 	);
+
+	it("uses the clock observed under lock after long downtime", async () => {
+		const t = 1_800_000_000_000n;
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Number(t + 7n));
+		try {
+			const f = fixture();
+			f.control.mockResolvedValueOnce({
+				budgetResetAtMs: t - 7_200_000n,
+				reservedReads: 11,
+				reservedOffers: 2,
+			});
+			const renewed = await renewSonarrMissingBudget(f.db, {
+				...request(),
+				budgetResetAtMs: t + 3_600_000n,
+			});
+			expect(renewed).toMatchObject({
+				budgetResetAtMs: t + 3_600_007n,
+				reservedReads: 0,
+				reservedOffers: 0,
+			});
+			expect(f.updateControl).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					data: { budgetResetAtMs: t + 3_600_007n, reservedReads: 0, reservedOffers: 0 },
+				}),
+			);
+		} finally {
+			clock.mockRestore();
+		}
+	});
 
 	it("does not create a fresh allowance from a legacy row without an anchored timestamp", async () => {
 		const f = fixture();
@@ -1034,6 +1325,105 @@ describe("marked Sonarr season dispatch", () => {
 			expect(f.mark).toHaveBeenLastCalledWith(
 				expect.objectContaining({ data: { phase: "PROVEN_NOT_OFFERED" } }),
 			);
+		},
+	);
+
+	it("refuses conflicting scopes for the same episode across distinct downloads", async () => {
+		const f = fixture();
+		const r = await reserveSonarrMissingOffer(f.db, { ...request(), target: season });
+		const marker = await markSonarrMissingOffer(f.db, r);
+		const rawRequest = vi
+			.fn()
+			.mockResolvedValueOnce(activeQueue(0))
+			.mockResolvedValueOnce(page([queued(1, 501, 1, "d1"), queued(2, 501, 4, "d2")]))
+			.mockResolvedValueOnce(Response.json(response, { status: 201 }));
+		const outcome = await offerMarkedSonarrMissingEpisode(
+			f.db,
+			marker,
+			{ rawRequest },
+			runtime,
+			"independent",
+			async () => true,
+		);
+		expect(outcome).toEqual({ kind: "not-offered", queueEvidence: { kind: "unverifiable" } });
+		expect(rawRequest.mock.calls.map((call) => call[2]?.method)).toEqual(["GET", "GET"]);
+		expect(f.mark).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				data: { phase: "PROVEN_NOT_OFFERED" },
+			}),
+		);
+	});
+
+	it("allows distinct downloads reporting the same episode and consistent scope", async () => {
+		const f = fixture();
+		const r = await reserveSonarrMissingOffer(f.db, { ...request(), target: season });
+		const marker = await markSonarrMissingOffer(f.db, r);
+		const rawRequest = vi
+			.fn()
+			.mockResolvedValueOnce(activeQueue(0))
+			.mockResolvedValueOnce(page([queued(1, 501, 1, "d1"), queued(2, 501, 1, "d2")]))
+			.mockResolvedValueOnce(Response.json(response, { status: 201 }));
+		await expect(
+			offerMarkedSonarrMissingEpisode(
+				f.db,
+				marker,
+				{ rawRequest },
+				runtime,
+				"independent",
+				async () => true,
+			),
+		).resolves.toMatchObject({ kind: "acknowledged" });
+		expect(rawRequest.mock.calls.map((call) => call[2]?.method)).toEqual(["GET", "GET", "POST"]);
+	});
+
+	it.each(["first", "overlap"] as const)(
+		"refuses a %s queue GET after peer renewal and wall-clock rollback",
+		async (stage) => {
+			const clock = vi.spyOn(Date, "now").mockReturnValue(Number(anchoredResetAt - 100n));
+			const admissionCheck = vi.mocked(assertRestoreRuntimeOperation);
+			try {
+				const f = fixture();
+				const r = await reserveSonarrMissingOffer(f.db, { ...request(), target: season });
+				const marker = await markSonarrMissingOffer(f.db, r);
+				let checks = 0;
+				let retiredWindow = false;
+				admissionCheck.mockImplementation(async () => {
+					if (++checks === (stage === "first" ? 2 : 3)) {
+						clock.mockReturnValue(Number(anchoredResetAt + 1n));
+						retiredWindow = true;
+						clock.mockReturnValue(Number(anchoredResetAt - 100n));
+					}
+				});
+				f.control.mockImplementation(async ({ where }) => {
+					if (retiredWindow && where.budgetResetAtMs === anchoredResetAt) return null;
+					return {
+						budgetResetAtMs: retiredWindow ? anchoredResetAt + 3_600_000n : anchoredResetAt,
+						reservedReads: retiredWindow ? 0 : 3,
+						reservedOffers: retiredWindow ? 0 : 1,
+					};
+				});
+				const rawRequest = vi
+					.fn()
+					.mockResolvedValueOnce(activeQueue(0))
+					.mockResolvedValueOnce(page([]));
+				await expect(
+					offerMarkedSonarrMissingEpisode(
+						f.db,
+						marker,
+						{ rawRequest },
+						runtime,
+						"independent",
+						async () => true,
+					),
+				).resolves.toMatchObject({ kind: "not-offered" });
+				expect(retiredWindow).toBe(true);
+				expect(rawRequest.mock.calls.map((call) => call[2]?.method)).toEqual(
+					stage === "first" ? [] : ["GET"],
+				);
+			} finally {
+				clock.mockRestore();
+				admissionCheck.mockReset().mockResolvedValue(undefined);
+			}
 		},
 	);
 

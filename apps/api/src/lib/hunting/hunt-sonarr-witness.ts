@@ -81,6 +81,14 @@ export async function readSonarrMissingConnection(
 	};
 }
 
+export function isScheduledSonarrMissingDue(lastMissingHunt: Date | null, intervalMins: number) {
+	return (
+		Number.isSafeInteger(intervalMins) &&
+		intervalMins > 0 &&
+		Date.now() - (lastMissingHunt?.getTime() ?? 0) >= intervalMins * 60_000
+	);
+}
+
 /** Observe local authority inputs only. No remote identity or send permission is implied. */
 export async function readSonarrMissingDispatchContext(
 	client: HuntWitnessClient,
@@ -91,12 +99,14 @@ export async function readSonarrMissingDispatchContext(
 	if (!bound) return null;
 	const policy = await client.huntConfig.findUnique({
 		where: { instanceId },
-		select: missingPolicy,
+		select: { ...missingPolicy, lastMissingHunt: true },
 	});
 	if (!policy?.monitoredOnly) return null;
+	const { lastMissingHunt, ...settings } = policy;
 	return {
 		instance: bound.instance,
-		policy,
+		policy: settings,
+		lastMissingHunt,
 		queueThreshold: policy.queueThreshold,
 		witnesses: {
 			connectionWitness: bound.connectionWitness,

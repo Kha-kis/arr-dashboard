@@ -251,7 +251,7 @@ describe("registered connection mutation versus native durable Grab", () => {
 				target: { seriesId: 21, seasonNumber: 3, episodeIds: [31, 32] },
 			});
 		});
-		await fixture.run(() => markSonarrMissingOffer(prisma, first));
+		await fixture.run(() => markSonarrMissingOffer(prisma, first, fixture.runtime));
 		const before = await readConnection();
 		const changed = await update({ apiKey: "synthetic-sonarr-replacement-key" });
 		expect(changed.statusCode).toBe(409);

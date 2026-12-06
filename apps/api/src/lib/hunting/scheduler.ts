@@ -525,6 +525,24 @@ class HuntingScheduler {
 
 				if (getHuntingSearchPauseReason(config.instance.service, type)) return;
 
+				if (!isManual) {
+					const enabled =
+						type === "missing" ? config.huntMissingEnabled : config.huntUpgradesEnabled;
+					if (!enabled) return;
+
+					// The tick's config list is only a candidate snapshot. A prior
+					// manual/scheduled run or settings edit may have changed the
+					// persisted due time while this instance waited in the batch.
+					// Recheck the freshly loaded config immediately before admitting
+					// the scheduled run. Stop still allows work that already reached
+					// this guarded execution path to settle.
+					const lastRun = type === "missing" ? config.lastMissingHunt : config.lastUpgradeHunt;
+					const intervalMins =
+						type === "missing" ? config.missingIntervalMins : config.upgradeIntervalMins;
+					const nextRunAt = (lastRun?.getTime() ?? 0) + intervalMins * 60 * 1000;
+					if (Date.now() < nextRunAt) return;
+				}
+
 				// Create log entry with "running" status
 				const huntLogEntry = await this.app.prisma.huntLog.create({
 					data: {

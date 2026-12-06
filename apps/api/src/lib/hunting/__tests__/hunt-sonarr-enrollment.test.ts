@@ -1,13 +1,39 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PrismaClient } from "../../prisma.js";
+import { createArrServiceFingerprint } from "../../arr/service-fingerprint.js";
+import type { PrismaClient, ServiceInstance } from "../../prisma.js";
 import { prepareSonarrMissingAllowance } from "../hunt-sonarr-enrollment.js";
 
 const HOUR = 60 * 60 * 1000;
-const binding = (label: string) => ({
-	destination: `destination-${label}`,
-	instanceId: `sonarr-${label}`,
-	connectionWitness: `connection-${label}`,
-});
+function savedConnection(instanceId: string, userId = "owner"): ServiceInstance {
+	return {
+		id: instanceId,
+		userId,
+		service: "SONARR",
+		enabled: true,
+		connectionGeneration: 0,
+		baseUrl: `http://${instanceId}.invalid:8989`,
+		encryptedApiKey: `key-${instanceId}`,
+		encryptionIv: `iv-${instanceId}`,
+		encryptedHttpAuthCredentials: null,
+		httpAuthEncryptionIv: null,
+	} as ServiceInstance;
+}
+
+const binding = (label: string) => {
+	const instanceId = `sonarr-${label}`;
+	const connection = savedConnection(instanceId);
+	return {
+		destination: `destination-${label}`,
+		ownerId: "owner",
+		instanceId,
+		connectionWitness: createHash("sha256")
+			.update(
+				JSON.stringify([createArrServiceFingerprint(connection), connection.connectionGeneration]),
+			)
+			.digest("hex"),
+	};
+};
 
 type Control = {
 	id: number;
@@ -27,6 +53,7 @@ function fixture(
 	initial: Control | null = null,
 	claims: readonly { operationId: string; phase?: string }[] = [],
 	connectionIds: readonly string[] = initial?.boundInstanceId ? [initial.boundInstanceId] : [],
+	connectionRows: readonly ServiceInstance[] = connectionIds.map((id) => savedConnection(id)),
 ) {
 	let row = initial ? { ...initial } : null;
 	const lock = vi.fn();
@@ -71,8 +98,24 @@ function fixture(
 			),
 		);
 	const findConnections = vi.fn(async () => connectionIds.map((id) => ({ id })));
+	const lockConnection = vi.fn(async ({ values }: { values: readonly unknown[] }) => {
+		const [id, userId] = values;
+		return connectionRows.some((connection) => connection.id === id && connection.userId === userId)
+			? 1
+			: 0;
+	});
+	const findConnectionByOwner = vi.fn(
+		async ({ where }: { where: { id: string; userId: string; service: "SONARR" } }) =>
+			connectionRows.find(
+				(connection) =>
+					connection.id === where.id &&
+					connection.userId === where.userId &&
+					connection.service === where.service,
+			) ?? null,
+	);
 	const tx = {
-		serviceInstance: { findMany: findConnections },
+		$executeRaw: lockConnection,
+		serviceInstance: { findMany: findConnections, findUnique: findConnectionByOwner },
 		huntDispatchControl: { updateMany, findUnique, create },
 		huntDispatchClaim: { findMany: findClaims },
 	};
@@ -87,6 +130,8 @@ function fixture(
 		updateMany,
 		findClaims,
 		findConnections,
+		lockConnection,
+		findConnectionByOwner,
 		get row() {
 			return row;
 		},
@@ -266,6 +311,42 @@ describe("destination-local Sonarr allowance enrollment", () => {
 			}),
 		);
 		expect(f.findClaims).toHaveBeenCalledOnce();
+	});
+
+	it("revalidates the owner-scoped current connection witness before first enrollment", async () => {
+		const identity = binding("stale-witness");
+		const changed = savedConnection(identity.instanceId);
+		changed.baseUrl = "http://retargeted.invalid:8989";
+		const f = fixture(null, [], [identity.instanceId], [changed]);
+
+		await expect(prepareSonarrMissingAllowance(f.db, identity)).resolves.toMatchObject({
+			kind: "held",
+			reason: expect.stringContaining("connection changed"),
+		});
+		expect(f.lockConnection).toHaveBeenCalledBefore(f.findConnectionByOwner);
+		expect(f.findConnectionByOwner).toHaveBeenCalledWith({
+			where: { id: identity.instanceId, userId: identity.ownerId, service: "SONARR" },
+			select: expect.any(Object),
+		});
+		expect(f.create).not.toHaveBeenCalled();
+		expect(f.row).toBeNull();
+	});
+
+	it("does not enroll a same-named connection owned by another user", async () => {
+		const identity = { ...binding("foreign-owner"), ownerId: "foreign-owner" };
+		const f = fixture(
+			null,
+			[],
+			[identity.instanceId],
+			[savedConnection(identity.instanceId, "owner")],
+		);
+
+		await expect(prepareSonarrMissingAllowance(f.db, identity)).resolves.toMatchObject({
+			kind: "held",
+			reason: expect.stringContaining("connection is unavailable"),
+		});
+		expect(f.create).not.toHaveBeenCalled();
+		expect(f.row).toBeNull();
 	});
 
 	it("does not let an early or wall-clock jump complete the quiet window", async () => {

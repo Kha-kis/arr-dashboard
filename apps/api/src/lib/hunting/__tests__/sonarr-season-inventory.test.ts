@@ -132,6 +132,39 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		);
 	});
 
+	it("keeps episode-file statistics scoped to each season", async () => {
+		const rows = [
+			episode(101, 1, 1, { hasFile: true }),
+			episode(102, 1, 2),
+			episode(201, 2, 1),
+			episode(202, 2, 2),
+		];
+		const seriesWithFiles = {
+			...series,
+			seasons: [
+				{
+					seasonNumber: 1,
+					monitored: true,
+					statistics: { episodeCount: 2, totalEpisodeCount: 2, episodeFileCount: 1 },
+				},
+				{
+					seasonNumber: 2,
+					monitored: true,
+					statistics: { episodeCount: 2, totalEpisodeCount: 2, episodeFileCount: 0 },
+				},
+			],
+		};
+		const fixture = reader(seriesWithFiles, rows);
+		const result = await readSonarrSeasonInventory(fixture.request, 42, performance.now() + 5000);
+
+		expect(
+			result.map(({ seasonNumber, statistics }) => [seasonNumber, statistics.episodeFileCount]),
+		).toEqual([
+			[1, 1],
+			[2, 0],
+		]);
+	});
+
 	it("uses provider-backed ended, later aired season, or explicit finale evidence for completion", async () => {
 		const rows = [episode(101, 1, 1), episode(102, 1, 2, { finaleType: "season" })];
 		const seasonOne = series.seasons.find((season) => season.seasonNumber === 1)!;
@@ -149,16 +182,28 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		).resolves.toMatchObject([{ completion: "series-ended" }]);
 	});
 
-	it("rejects duplicate IDs, foreign series rows, incomplete statistics, changed snapshots, and unpinned versions", async () => {
-		const duplicate = reader(series, [episode(101, 1, 1), episode(101, 1, 2)]);
+	it("rejects duplicate episode identifiers in an otherwise complete inventory", async () => {
+		const duplicate = reader(series, [
+			episode(101, 1, 1),
+			episode(101, 1, 2),
+			episode(201, 2, 1),
+			episode(202, 2, 2),
+		]);
 		await expect(
 			readSonarrSeasonInventory(duplicate.request, 42, performance.now() + 5000),
-		).rejects.toThrow();
+		).rejects.toThrow("Unproven Sonarr episode identity");
+	});
 
-		const foreign = reader(series, [{ ...episode(101, 1, 1), seriesId: 99 }]);
+	it("rejects a foreign-series row when inventory counts otherwise match", async () => {
+		const foreign = reader(series, [
+			episode(101, 1, 1),
+			episode(102, 1, 2),
+			{ ...episode(201, 2, 1), seriesId: 99 },
+			episode(202, 2, 2),
+		]);
 		await expect(
 			readSonarrSeasonInventory(foreign.request, 42, performance.now() + 5000),
-		).rejects.toThrow();
+		).rejects.toThrow("Unproven Sonarr episode identity");
 
 		const incomplete = reader(
 			{
@@ -188,7 +233,9 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		await expect(
 			readSonarrSeasonInventory(changing.request, 42, performance.now() + 5000),
 		).rejects.toThrow();
+	});
 
+	it("rejects an unsupported Sonarr version using only the status response", async () => {
 		const wrongVersion = reader();
 		wrongVersion.request = vi.fn(async (path, _remainingMs) =>
 			path === "/api/v3/system/status"
@@ -197,6 +244,8 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		);
 		await expect(
 			readSonarrSeasonInventory(wrongVersion.request, 42, performance.now() + 5000),
-		).rejects.toThrow();
+		).rejects.toThrow("Unsupported Sonarr inventory version");
+		expect(wrongVersion.request).toHaveBeenCalledTimes(1);
+		expect(wrongVersion.request).toHaveBeenCalledWith("/api/v3/system/status", expect.any(Number));
 	});
 });

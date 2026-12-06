@@ -9,6 +9,7 @@ import type { HuntDispatchCursor, Prisma, PrismaClient } from "../prisma.js";
 import { huntQuietWindowEndMs, nextAnchoredHuntResetAtMs } from "./hunt-anchored-window.js";
 import { huntSonarrBlockingClaims, normalizeHuntSonarrTarget } from "./hunt-dispatch-target.js";
 import {
+	isScheduledSonarrMissingDue,
 	readSonarrMissingConnection,
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
@@ -149,7 +150,12 @@ async function loadCurrentSonarrContext(tx: Prisma.TransactionClient, request: S
 		!context ||
 		!witnesses ||
 		(request.origin !== "manual" &&
-			(request.origin !== "scheduled" || !witnesses.scheduledMissingEnabled)) ||
+			(request.origin !== "scheduled" ||
+				!witnesses.scheduledMissingEnabled ||
+				!isScheduledSonarrMissingDue(
+					context.lastMissingHunt,
+					context.policy.missingIntervalMins,
+				))) ||
 		witnesses.connectionWitness !== request.connectionWitness ||
 		witnesses.policyWitness !== request.policyWitness
 	) {
@@ -159,8 +165,12 @@ async function loadCurrentSonarrContext(tx: Prisma.TransactionClient, request: S
 	return context;
 }
 
-async function lockSonarrHuntParent(tx: Prisma.TransactionClient, request: SonarrRunAuthority) {
-	remainingMs(request.operationDeadline);
+async function lockSonarrHuntParent(
+	tx: Prisma.TransactionClient,
+	request: SonarrRunAuthority,
+	deadline = request.operationDeadline,
+) {
+	remainingMs(deadline);
 	// Take the current singleton's write lock before reading any application rows
 	// in this transaction. Advancing the authority epoch would invalidate peers.
 	const locked = await tx.huntDispatchControl.updateMany({
@@ -175,45 +185,52 @@ async function acquireSonarrHuntParent(tx: Prisma.TransactionClient, request: So
 	return await loadCurrentSonarrContext(tx, request);
 }
 
-/** Renew an older window exactly once. The parent lock protects counters, not provider effects. */
+/** Observe and renew the shared allowance while holding the authority row lock. */
 export async function renewSonarrMissingBudget(
 	prisma: HuntAdmissionDatabase,
-	request: SonarrRunAuthority & { budgetResetAtMs: bigint },
+	request: SonarrRunAuthority,
 ) {
-	const { budgetResetAtMs } = request;
 	const deadline = entryDeadline(request);
-	await prisma.$transaction(async (tx) => {
+	const observation = await prisma.$transaction(async (tx) => {
 		await acquireSonarrHuntParent(tx, request);
 		const previous = await tx.huntDispatchControl.findUnique({
 			where: controlIdentity(request),
 			select: { budgetResetAtMs: true, reservedReads: true, reservedOffers: true },
 		});
+		const observedAtMonotonic = performance.now();
+		const observedAtMs = BigInt(Date.now());
 		if (
 			!previous ||
 			previous.budgetResetAtMs === null ||
 			previous.budgetResetAtMs <= 0n ||
-			nextAnchoredHuntResetAtMs(previous.budgetResetAtMs, BigInt(Date.now())) !== budgetResetAtMs ||
+			previous.budgetResetAtMs > huntQuietWindowEndMs(observedAtMs) ||
 			!Number.isSafeInteger(previous.reservedReads + previous.reservedOffers) ||
 			!Number.isSafeInteger(previous.reservedReads) ||
 			!Number.isSafeInteger(previous.reservedOffers) ||
 			previous.reservedReads < 0 ||
-			previous.reservedOffers < 0 ||
-			!canEnterSonarrMissingTransport(request, budgetResetAtMs)
+			previous.reservedOffers < 0
 		) {
 			throw new Error("Hunting budget period unavailable");
 		}
-		if (previous.budgetResetAtMs === budgetResetAtMs) return;
+		const budgetResetAtMs = nextAnchoredHuntResetAtMs(previous.budgetResetAtMs, observedAtMs);
+		const clock = { observedAtMs, observedAtMonotonic };
+		remainingMs(deadline);
+		if (previous.budgetResetAtMs === budgetResetAtMs) {
+			return { ...previous, ...clock, budgetResetAtMs };
+		}
+		const current = { budgetResetAtMs, reservedReads: 0, reservedOffers: 0 };
 		const renewed = await tx.huntDispatchControl.updateMany({
 			where: { ...controlIdentity(request), ...previous },
-			data: { budgetResetAtMs, reservedReads: 0, reservedOffers: 0 },
+			data: current,
 		});
-		if (renewed.count !== 1 || !canEnterSonarrMissingTransport(request, budgetResetAtMs)) {
-			throw new Error("Hunting budget period changed");
-		}
+		if (renewed.count !== 1) throw new Error("Hunting budget period changed");
+		remainingMs(deadline);
+		return { ...current, ...clock };
 	}, transactionOptions(deadline));
-	if (!canEnterSonarrMissingTransport(request, budgetResetAtMs)) {
+	if (!canEnterSonarrMissingTransport(request, observation.budgetResetAtMs)) {
 		throw new Error("Hunting budget period changed");
 	}
+	return observation;
 }
 
 // No provider series has ID zero. The existing catalog key holds the Wanted discovery hint.
@@ -384,50 +401,167 @@ export async function reserveSonarrMissingOffer(
 		},
 		transactionOptions(entryDeadline(request)),
 	);
-	remainingMs(entryDeadline(request));
+	// Even a late acknowledged preparation can be handed to its owner for
+	// retirement. Marking still uses the original entry deadline.
 	const reservation = Object.freeze({ operationId }) as Reservation;
 	knownReservations.set(reservation, { prisma, request, budgetResetAtMs });
 	return reservation;
+}
+
+const NO_SEND_CLEANUP_MS = 1000;
+const ABANDONED_PREPARATION_AGE_MS = 60_000n;
+
+const preparedWithoutReceipt = {
+	phase: "PREPARED",
+	markedAtMs: null,
+	acknowledgedAtMs: null,
+	providerCommandId: null,
+	providerStatus: null,
+} as const satisfies Prisma.HuntDispatchClaimWhereInput;
+
+/**
+ * An exact claim can retire after its send deadline. This operation owns no
+ * transport. Recheck the admitted Restore ticket and current binding under the
+ * same lock as marking. A lost retirement result remains held to its caller.
+ */
+async function retireNoSendClaim(
+	prisma: HuntAdmissionDatabase,
+	runtime: RestoreRuntime,
+	request: SonarrRunAuthority,
+	where: Prisma.HuntDispatchClaimWhereInput,
+	deadline: number,
+	eligibleAfterMs?: bigint,
+) {
+	let open = true;
+	try {
+		await assertRestoreRuntimeOperation(runtime);
+		await prisma.$transaction(async (tx) => {
+			await lockSonarrHuntParent(tx, request, deadline);
+			const binding = await readSonarrMissingConnection(tx, request.ownerId, request.instanceId);
+			if (
+				binding?.connectionWitness !== request.connectionWitness ||
+				!open ||
+				(eligibleAfterMs !== undefined && BigInt(Date.now()) <= eligibleAfterMs)
+			) {
+				throw new Error("Hunting no-send authority changed");
+			}
+			assertRestoreRuntimeTicket(runtime);
+			remainingMs(deadline);
+			const retired = await tx.huntDispatchClaim.updateMany({
+				where,
+				data: { phase: "PROVEN_NOT_OFFERED" },
+			});
+			if (retired.count !== 1) throw new Error("Hunting claim changed");
+			assertRestoreRuntimeTicket(runtime);
+			remainingMs(deadline);
+		}, transactionOptions(deadline));
+		assertRestoreRuntimeTicket(runtime);
+		remainingMs(deadline);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		open = false;
+	}
+}
+
+/** Retire only an aged, exact PREPARED row before attempting an overlapping reservation. */
+export async function retireAbandonedSonarrPreparation(
+	prisma: HuntAdmissionDatabase,
+	runtime: RestoreRuntime,
+	request: SonarrRunAuthority,
+	claim: Readonly<{ operationId: string; reservedAtMs: bigint }>,
+) {
+	const nowMs = BigInt(Date.now());
+	if (claim.reservedAtMs <= 0n || claim.reservedAtMs + ABANDONED_PREPARATION_AGE_MS >= nowMs) {
+		return false;
+	}
+	// A surviving worker can advance PREPARED only under this parent lock.
+	// Exactly one of marking or retirement can win, even on a wall-clock step.
+	return await retireNoSendClaim(
+		prisma,
+		runtime,
+		request,
+		{
+			operationId: claim.operationId,
+			incarnation: request.incarnation,
+			authorityEpoch: request.authorityEpoch,
+			provider: "SONARR",
+			ownerId: request.ownerId,
+			instanceId: request.instanceId,
+			connectionWitness: request.connectionWitness,
+			reservedAtMs: claim.reservedAtMs,
+			...preparedWithoutReceipt,
+		},
+		Math.min(entryDeadline(request), performance.now() + NO_SEND_CLEANUP_MS),
+		claim.reservedAtMs + ABANDONED_PREPARATION_AGE_MS,
+	);
 }
 
 /** Set the durable pre-send marker once. This function makes no provider request. */
 export async function markSonarrMissingOffer(
 	prisma: HuntAdmissionDatabase,
 	reservation: Reservation,
+	runtime: RestoreRuntime,
 ) {
 	const prepared = knownReservations.get(reservation);
 	if (!prepared || prepared.prisma !== prisma || !knownReservations.delete(reservation)) {
 		throw new Error("Hunting reservation unavailable");
 	}
 	const { request, budgetResetAtMs } = prepared;
-	const markedAtMs = await prisma.$transaction(
-		async (tx) => {
-			await acquireSonarrHuntParent(tx, request);
-			const nowMs = BigInt(Date.now());
-			const control = await tx.huntDispatchControl.findUnique({
-				where: { id: 1 },
-				select: { budgetResetAtMs: true },
-			});
-			if (
-				!canEnterSonarrMissingTransport(request, budgetResetAtMs) ||
-				control?.budgetResetAtMs !== budgetResetAtMs
-			) {
-				throw new Error("Hunting allowance period changed");
-			}
-			const marked = await tx.huntDispatchClaim.updateMany({
-				where: {
-					...claimIdentity(reservation.operationId, request),
-					phase: "PREPARED",
+	const identity = claimIdentity(reservation.operationId, request);
+	let markOpen = true;
+	let bodyCompleted = false;
+	let markedAtMs: bigint | undefined;
+	try {
+		markedAtMs = await prisma.$transaction(
+			async (tx) => {
+				await acquireSonarrHuntParent(tx, request);
+				const nowMs = BigInt(Date.now());
+				const control = await tx.huntDispatchControl.findUnique({
+					where: { id: 1 },
+					select: { budgetResetAtMs: true },
+				});
+				if (
+					!markOpen ||
+					!canEnterSonarrMissingTransport(request, budgetResetAtMs) ||
+					control?.budgetResetAtMs !== budgetResetAtMs
+				) {
+					throw new Error("Hunting allowance period changed");
+				}
+				const marked = await tx.huntDispatchClaim.updateMany({
+					where: { ...identity, ...preparedWithoutReceipt },
+					data: { phase: "DISPATCH_MARKED", markedAtMs: nowMs },
+				});
+				if (marked.count !== 1) throw new Error("Hunting reservation changed");
+				remainingMs(entryDeadline(request));
+				bodyCompleted = true;
+				return nowMs;
+			},
+			transactionOptions(entryDeadline(request)),
+		);
+		remainingMs(entryDeadline(request));
+	} catch (error) {
+		markOpen = false;
+		// No token for provider entry escaped. When the transaction body
+		// completed without a commit receipt, preserve the unknown result.
+		if (markedAtMs !== undefined || !bodyCompleted) {
+			await retireNoSendClaim(
+				prisma,
+				runtime,
+				request,
+				{
+					...identity,
+					...preparedWithoutReceipt,
+					...(markedAtMs === undefined ? {} : { phase: "DISPATCH_MARKED", markedAtMs }),
 				},
-				data: { phase: "DISPATCH_MARKED", markedAtMs: nowMs },
-			});
-			if (marked.count !== 1) throw new Error("Hunting reservation changed");
-			remainingMs(entryDeadline(request));
-			return nowMs;
-		},
-		transactionOptions(entryDeadline(request)),
-	);
-	remainingMs(entryDeadline(request));
+				performance.now() + NO_SEND_CLEANUP_MS,
+			);
+		}
+		throw error;
+	} finally {
+		markOpen = false;
+	}
 	const marker = Object.freeze({
 		operationId: reservation.operationId,
 	}) as CommittedSonarrDispatchMarker;
@@ -531,6 +665,7 @@ function checkSeasonQueue(
 	}
 	const seen = new Set<number>();
 	const downloadScopes = new Map<string, string>();
+	const episodeScopes = new Map<number, string>();
 	const members = new Set(target.episodeIds);
 	let conflict = false;
 	for (const entry of records) {
@@ -563,9 +698,16 @@ function checkSeasonQueue(
 		}
 		const scope = `${series}/${season}`;
 		const knownScope = downloadScopes.get(download);
-		if (knownScope !== undefined && knownScope !== scope) return "unverifiable";
+		const knownEpisodeScope = episodeScopes.get(episode);
+		if (
+			(knownScope !== undefined && knownScope !== scope) ||
+			(knownEpisodeScope !== undefined && knownEpisodeScope !== scope)
+		) {
+			return "unverifiable";
+		}
 		seen.add(id);
 		downloadScopes.set(download, scope);
+		episodeScopes.set(episode, scope);
 		if (members.has(episode) || (series === target.seriesId && season === target.seasonNumber)) {
 			conflict = true;
 		}
@@ -600,6 +742,45 @@ async function checkCurrentOffer(tx: Prisma.TransactionClient, marked: Committed
 	return await loadCurrentSonarrContext(tx, marked.request);
 }
 
+async function readFinalQueue(
+	prisma: HuntAdmissionDatabase,
+	marked: CommittedOffer,
+	runtime: RestoreRuntime,
+	factory: Pick<ArrClientFactory, "rawRequest">,
+	instance: Awaited<ReturnType<typeof checkCurrentOffer>>["instance"],
+	path: string,
+	deadline: number,
+) {
+	let reply: Promise<Response> | undefined;
+	let open = true;
+	try {
+		await prisma.$transaction(async (tx) => {
+			await lockSonarrHuntParent(tx, marked.request, deadline);
+			await assertOfferControl(tx, marked);
+			assertRestoreRuntimeTicket(runtime);
+			if (!open) return;
+			reply = factory.rawRequest(instance, path, {
+				method: "GET",
+				redirect: "error",
+				timeout: remainingMs(deadline),
+			});
+			// A quick failed response can precede database settlement.
+			void reply.catch(() => {});
+		}, transactionOptions(deadline));
+	} catch (error) {
+		open = false;
+		// No caller will consume this response after an unconfirmed ordering
+		// transaction. Close its stream before releasing Restore admission.
+		const discarded = await reply?.catch(() => undefined);
+		await discarded?.body?.cancel().catch(() => {});
+		throw error;
+	} finally {
+		open = false;
+	}
+	if (!reply) throw new Error("Hunting queue entry ended");
+	return await reply;
+}
+
 /**
  * Offer once under an independent native Restore operation. Replacement can
  * refuse a new operation or drain an admitted one through transport settlement.
@@ -620,43 +801,17 @@ export async function offerMarkedSonarrMissingEpisode(
 	let attempted = false;
 	// Reporting only. Capture evidence from this attempt's final queue read.
 	let queueEvidence: FinalQueueEvidence | undefined;
-	// This closure only belongs to the consumer of this in-memory mark.
-	// A persisted mark, an absent receipt, or another caller cannot invoke it.
-	let retiring = false;
+	// Only the consumer of this in-memory marker has no-send evidence.
 	const retireUnsent = async () => {
 		if (attempted) return unknown;
-		if (retiring) return held;
-		retiring = true;
-		let retirementOpen = true;
-		try {
-			await assertRestoreRuntimeOperation(runtime);
-			await prisma.$transaction(async (tx) => {
-				await lockSonarrHuntParent(tx, request);
-				const binding = await readSonarrMissingConnection(tx, request.ownerId, request.instanceId);
-				if (binding?.connectionWitness !== request.connectionWitness) {
-					throw new Error("Hunting connection changed");
-				}
-				remainingMs(request.operationDeadline);
-				assertRestoreRuntimeTicket(runtime);
-				if (!retirementOpen) throw new Error("Hunting retirement operation ended");
-				// Retire the original mark. Policy changes or a new budget
-				// window do not invalidate no-send proof under the same binding.
-				const retired = await tx.huntDispatchClaim.updateMany({
-					where: unsettledMarkedClaim(marker, marked),
-					data: { phase: "PROVEN_NOT_OFFERED" },
-				});
-				if (retired.count !== 1) throw new Error("Hunting claim changed");
-				assertRestoreRuntimeTicket(runtime);
-				remainingMs(request.operationDeadline);
-			}, transactionOptions(request.operationDeadline));
-			assertRestoreRuntimeTicket(runtime);
-			remainingMs(request.operationDeadline);
-			return { kind: "not-offered" } as const;
-		} catch {
-			return held;
-		} finally {
-			retirementOpen = false;
-		}
+		const retired = await retireNoSendClaim(
+			prisma,
+			runtime,
+			request,
+			unsettledMarkedClaim(marker, marked),
+			performance.now() + NO_SEND_CLEANUP_MS,
+		);
+		return retired ? ({ kind: "not-offered" } as const) : held;
 	};
 	try {
 		const work = async () => {
@@ -692,15 +847,18 @@ export async function offerMarkedSonarrMissingEpisode(
 				);
 				await assertRestoreRuntimeOperation(runtime);
 				if (!canEnterSonarrMissingTransport(request, budgetResetAtMs)) return await retireUnsent();
-				const queueTimeout = remainingMs(queueDeadline);
 				queueEvidence = { kind: season ? "active-unverifiable" : "unverifiable" };
 				let count: number | undefined;
 				try {
-					const response = await factory.rawRequest(instance, ACTIVE_QUEUE_PATH, {
-						method: "GET",
-						redirect: "error",
-						timeout: queueTimeout,
-					});
+					const response = await readFinalQueue(
+						prisma,
+						marked,
+						runtime,
+						factory,
+						instance,
+						ACTIVE_QUEUE_PATH,
+						queueDeadline,
+					);
 					const body = await readBoundedHuntSonarrResponse(
 						response,
 						200,
@@ -726,11 +884,15 @@ export async function offerMarkedSonarrMissingEpisode(
 						return await retireUnsent();
 					if (performance.now() >= queueDeadline) continue;
 					queueEvidence = { kind: "unverifiable" };
-					const overlapResponse = await factory.rawRequest(instance, SEASON_OVERLAP_QUEUE_PATH, {
-						method: "GET",
-						redirect: "error",
-						timeout: remainingMs(queueDeadline),
-					});
+					const overlapResponse = await readFinalQueue(
+						prisma,
+						marked,
+						runtime,
+						factory,
+						instance,
+						SEASON_OVERLAP_QUEUE_PATH,
+						queueDeadline,
+					);
 					const overlap = await readBoundedHuntSonarrResponse(
 						overlapResponse,
 						200,

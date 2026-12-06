@@ -48,12 +48,13 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 			prisma: {
 				huntConfig: {
 					findMany: vi.fn().mockResolvedValue([]),
+					findUnique: vi.fn(),
 					update: vi.fn().mockResolvedValue({}),
 				},
 				huntLog: {
 					findMany: vi.fn().mockResolvedValue([]),
 					updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-					create: vi.fn(),
+					create: vi.fn().mockResolvedValue({ id: "hunt-log" }),
 					update: vi.fn(),
 				},
 			} as any,
@@ -80,6 +81,56 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 		(getHuntingScheduler() as any).inFlightTick = null;
 		(getHuntingScheduler() as any).skippedTicksWhileBusy = 0;
 	});
+
+	it.each([
+		{
+			name: "a newer persisted interval",
+			instanceId: "interval-changed-instance",
+			freshConfig: (now: number) => ({
+				lastMissingHunt: new Date(now - 30 * 60_000),
+				missingIntervalMins: 60,
+			}),
+		},
+		{
+			name: "a newer persisted last-run time",
+			instanceId: "last-run-changed-instance",
+			freshConfig: (now: number) => ({
+				lastMissingHunt: new Date(now - 5 * 60_000),
+				missingIntervalMins: 15,
+			}),
+		},
+	])(
+		"declines a stale scheduled decision when $name is no longer due",
+		async ({ freshConfig, instanceId }) => {
+			const scheduler = getHuntingScheduler() as any;
+			const now = Date.now();
+			const staleConfig = {
+				id: "config-1",
+				instanceId,
+				instance: { id: instanceId, service: "RADARR" },
+				huntMissingEnabled: true,
+				huntUpgradesEnabled: false,
+				apiCallsThisHour: 0,
+				hourlyApiCap: 10,
+				lastMissingHunt: new Date(now - 30 * 60_000),
+				missingIntervalMins: 15,
+			};
+			const currentConfig = { ...staleConfig, ...freshConfig(now) };
+			const huntConfig = (mockApp as any).prisma.huntConfig;
+			huntConfig.findMany
+				.mockResolvedValueOnce([]) // No legacy counter reset is due.
+				.mockResolvedValueOnce([staleConfig]); // The scheduled snapshot says due.
+			huntConfig.findUnique.mockResolvedValue(currentConfig);
+
+			await scheduler.processScheduledHunts();
+
+			expect(huntConfig.findUnique).toHaveBeenCalledWith({
+				where: { instanceId },
+				include: { instance: true },
+			});
+			expect((mockApp as any).prisma.huntLog.create).not.toHaveBeenCalled();
+		},
+	);
 
 	it("skips a second tick while the first is still in flight", async () => {
 		const scheduler = getHuntingScheduler() as any;
