@@ -26,6 +26,7 @@ import {
 	Tv,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { type Control, useForm } from "react-hook-form";
 import { PlexQueryEvidenceNotice } from "@/components/presentational/plex-evidence-notice";
 import {
 	Dialog,
@@ -50,6 +51,11 @@ import {
 	buildParams as buildParamsPure,
 	splitCsv,
 } from "../lib/rule-dialog-logic";
+import {
+	DEFAULT_SIZE_RULE_FIELDS,
+	SizeRuleFields,
+	type SizeRuleFormValues,
+} from "./size-rule-fields";
 
 // ============================================================================
 // Constants
@@ -956,8 +962,15 @@ export function CleanupRuleDialog({
 	// ── Params (varies by ruleType) ─────────────────────────────────
 	const [days, setDays] = useState(180);
 	const [ageOp, setAgeOp] = useState("older_than");
-	const [sizeGb, setSizeGb] = useState(50);
-	const [sizeOp, setSizeOp] = useState("greater_than");
+	const {
+		control: sizeControl,
+		getValues: getSizeValues,
+		reset: resetSize,
+	} = useForm<SizeRuleFormValues>({
+		defaultValues: DEFAULT_SIZE_RULE_FIELDS,
+		// Switching rule types within the create dialog keeps the Size draft.
+		shouldUnregister: false,
+	});
 	const [score, setScore] = useState(5);
 	const [scoreOp, setScoreOp] = useState("less_than");
 	const [statuses, setStatuses] = useState("ended,deleted");
@@ -1196,8 +1209,10 @@ export function CleanupRuleDialog({
 					setDays((p.days as number) ?? 180);
 					break;
 				case "size":
-					setSizeOp((p.operator as string) ?? "greater_than");
-					setSizeGb((p.sizeGb as number) ?? 50);
+					resetSize({
+						sizeOp: (p.operator as string) ?? DEFAULT_SIZE_RULE_FIELDS.sizeOp,
+						sizeGb: (p.sizeGb as number) ?? DEFAULT_SIZE_RULE_FIELDS.sizeGb,
+					});
 					break;
 				case "rating":
 					setScoreOp((p.operator as string) ?? "less_than");
@@ -1415,8 +1430,7 @@ export function CleanupRuleDialog({
 			setExpandedCategories(new Set(["content"]));
 			setDays(180);
 			setAgeOp("older_than");
-			setSizeGb(50);
-			setSizeOp("greater_than");
+			resetSize(DEFAULT_SIZE_RULE_FIELDS);
 			setScore(5);
 			setScoreOp("less_than");
 			setStatuses("ended,deleted");
@@ -1593,15 +1607,13 @@ export function CleanupRuleDialog({
 				}
 			}
 		}
-	}, [open, editRule, templateData, positiveTautulliOnly]);
+	}, [open, editRule, templateData, positiveTautulliOnly, resetSize]);
 
 	// ── Build parameters (delegates to extracted pure function) ─────
-	const buildParamsState: BuildParamsState = {
+	const buildParamsState: Omit<BuildParamsState, "sizeOp" | "sizeGb"> = {
 		ruleType,
 		ageOp,
 		days,
-		sizeOp,
-		sizeGb,
 		scoreOp,
 		score,
 		statuses,
@@ -1682,7 +1694,7 @@ export function CleanupRuleDialog({
 		jellyfinAddedAtDays,
 		behaviorParams,
 	};
-	const buildParams = () => buildParamsPure(buildParamsState);
+	const buildParams = () => buildParamsPure({ ...buildParamsState, ...getSizeValues() });
 
 	const selectTargetScope = (scope: "series" | "episode") => {
 		// Scope determines the rule's supported type, filters, and action
@@ -2406,10 +2418,7 @@ export function CleanupRuleDialog({
 								setDays={setDays}
 								ageOp={ageOp}
 								setAgeOp={setAgeOp}
-								sizeGb={sizeGb}
-								setSizeGb={setSizeGb}
-								sizeOp={sizeOp}
-								setSizeOp={setSizeOp}
+								sizeControl={sizeControl}
 								score={score}
 								setScore={setScore}
 								scoreOp={scoreOp}
@@ -2788,10 +2797,7 @@ interface ParamsFieldsProps {
 	setDays: (v: number) => void;
 	ageOp: string;
 	setAgeOp: (v: string) => void;
-	sizeGb: number;
-	setSizeGb: (v: number) => void;
-	sizeOp: string;
-	setSizeOp: (v: string) => void;
+	sizeControl: Control<SizeRuleFormValues>;
 	score: number;
 	setScore: (v: number) => void;
 	scoreOp: string;
@@ -2975,10 +2981,7 @@ function ParamsFields(props: ParamsFieldsProps) {
 		setDays,
 		ageOp,
 		setAgeOp,
-		sizeGb,
-		setSizeGb,
-		sizeOp,
-		setSizeOp,
+		sizeControl,
 		score,
 		setScore,
 		scoreOp,
@@ -3168,29 +3171,7 @@ function ParamsFields(props: ParamsFieldsProps) {
 			);
 		case "size":
 			return (
-				<div className="flex gap-2">
-					<label className="block flex-1">
-						<span className={labelClass}>Operator</span>
-						<select
-							value={sizeOp}
-							onChange={(e) => setSizeOp(e.target.value)}
-							className={inputClass}
-						>
-							<option value="greater_than">Greater than</option>
-							<option value="less_than">Less than</option>
-						</select>
-					</label>
-					<label className="block w-24">
-						<span className={labelClass}>Size (GB)</span>
-						<input
-							type="number"
-							value={sizeGb}
-							onChange={(e) => setSizeGb(Number(e.target.value))}
-							min={0}
-							className={inputClass}
-						/>
-					</label>
-				</div>
+				<SizeRuleFields control={sizeControl} inputClass={inputClass} labelClass={labelClass} />
 			);
 		case "rating":
 			return (
