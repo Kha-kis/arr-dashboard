@@ -13,6 +13,7 @@ import type { RadarrClient } from "arr-sdk/radarr";
 import type { ReadarrClient } from "arr-sdk/readarr";
 import type { SonarrClient } from "arr-sdk/sonarr";
 import type { FastifyInstance } from "fastify";
+import { z } from "zod";
 import type { HuntConfig, ServiceInstance } from "../../lib/prisma.js";
 import type { ArrClientFactory, QueueCapableClient } from "../arr/client-factory.js";
 import { streamLibraryItems } from "../arr/library-stream.js";
@@ -21,10 +22,10 @@ import { getErrorMessage } from "../utils/error-message.js";
 import { getHuntingSearchPauseReason } from "./command-pause.js";
 import { SEARCH_DELAY_MS, SEASON_SEARCH_THRESHOLD } from "./constants.js";
 import {
+	type AlbumOrBookGrabObservation,
 	detectGrabbedItemsFromHistoryWithSdk,
-	detectLidarrGrabbedItems,
-	detectReadarrGrabbedItems,
 	type GrabbedItem,
+	observeAlbumOrBookGrabs,
 } from "./grab-detector.js";
 import {
 	type HuntLogger,
@@ -41,11 +42,13 @@ import {
 	type SearchedItem,
 	type SearchHistoryManager,
 } from "./search-history.js";
+import { executeScopedSonarrMissing } from "./sonarr-missing-run.js";
 
 // Re-export for external consumers
 export type { GrabbedItem } from "./grab-detector.js";
 
 export interface HuntResult {
+	nextEligibleAt?: string;
 	itemsSearched: number;
 	itemsGrabbed: number;
 	searchedItems: string[]; // Names of items we searched for
@@ -55,6 +58,8 @@ export interface HuntResult {
 	apiCallsMade: number; // Actual count of API calls made to the arr instance
 	/** True when grab detection failed entirely — itemsGrabbed is unreliable */
 	grabDetectionFailed?: boolean;
+	/** A command may have reached the provider, but its outcome is unknown. */
+	commandOutcomeUnknown?: boolean;
 }
 
 // Internal type for sub-functions (apiCallsMade added by executeHunt)
@@ -319,7 +324,7 @@ export function projectBook(raw: Record<string, unknown>): SlimBook | null {
 // ============================================================================
 
 function requireHuntingSearchAvailable(): void {
-	const pauseReason = getHuntingSearchPauseReason();
+	const pauseReason = getHuntingSearchPauseReason("legacy");
 	if (pauseReason) throw new Error(pauseReason);
 }
 
@@ -331,8 +336,9 @@ export async function executeHuntWithSdk(
 	instance: ServiceInstance,
 	config: HuntConfig,
 	type: "missing" | "upgrade",
+	origin: "manual" | "scheduled" = "scheduled",
 ): Promise<HuntResult> {
-	const pauseReason = getHuntingSearchPauseReason();
+	const pauseReason = getHuntingSearchPauseReason(instance.service, type);
 	if (pauseReason) {
 		return {
 			itemsSearched: 0,
@@ -343,6 +349,9 @@ export async function executeHuntWithSdk(
 			status: "skipped",
 			apiCallsMade: 0,
 		};
+	}
+	if (instance.service === "SONARR" && type === "missing") {
+		return executeScopedSonarrMissing(app, instance, origin);
 	}
 	const logger = app.log.child({
 		huntConfigId: config.id,
@@ -1016,6 +1025,16 @@ async function executeSonarrHuntWithSdk(
 /**
  * Execute Radarr hunt using SDK
  */
+const radarrMissingCommandResponse = z.object({
+	id: z.number().int().positive(),
+	name: z.literal("MoviesSearch"),
+	status: z.enum(["queued", "started", "completed", "failed", "aborted", "cancelled", "orphaned"]),
+	body: z.object({
+		name: z.literal("MoviesSearch"),
+		movieIds: z.tuple([z.number().int().positive()]),
+	}),
+});
+
 async function executeRadarrHuntWithSdk(
 	client: RadarrClient,
 	type: "missing" | "upgrade",
@@ -1170,6 +1189,7 @@ async function executeRadarrHuntWithSdk(
 		const searchedMovieIds = moviesToSearch.map((m) => m.id);
 
 		let searchErrors = 0;
+		let matchingResponses = 0;
 		for (let i = 0; i < moviesToSearch.length; i++) {
 			const movie = moviesToSearch[i];
 			if (!movie) continue;
@@ -1181,10 +1201,14 @@ async function executeRadarrHuntWithSdk(
 			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
-				await client.command.execute({
+				const response = await client.command.execute({
 					name: "MoviesSearch",
 					movieIds: [movie.id],
 				});
+				if (type === "missing") {
+					const receipt = radarrMissingCommandResponse.safeParse(response);
+					if (receipt.success && receipt.data.body.movieIds[0] === movie.id) matchingResponses++;
+				}
 			} catch (error) {
 				searchErrors++;
 				logger.error(
@@ -1212,6 +1236,45 @@ async function executeRadarrHuntWithSdk(
 			logger,
 		);
 
+		if (type === "missing") {
+			const unknown = moviesToSearch.length - matchingResponses;
+			const message: string[] = [];
+			if (matchingResponses === 1) {
+				message.push(
+					"1 matching Radarr command response received. It may refer to an existing command.",
+				);
+			} else if (matchingResponses > 1) {
+				message.push(
+					`${matchingResponses} matching Radarr command responses received. They may refer to existing commands.`,
+				);
+			}
+			if (unknown === 1) message.push("1 Radarr command outcome remains unknown.");
+			else if (unknown > 1) message.push(`${unknown} Radarr command outcomes remain unknown.`);
+			if (grabResult.source === "history") {
+				const count = grabResult.observedCount;
+				message.push(
+					`The inspected provider history page showed ${count} matching dated grab ${count === 1 ? "event" : "events"}.`,
+				);
+			} else if (grabResult.source === "queue") {
+				const count = grabResult.observedCount;
+				message.push(
+					`Provider history was unavailable. The inspected queue page contained ${count} matching ${count === 1 ? "entry" : "entries"}.`,
+				);
+			} else {
+				message.push("Provider grab activity could not be verified.");
+			}
+			message.push("Command attribution, download completion, and import remain unconfirmed.");
+			return {
+				itemsSearched: 0,
+				itemsGrabbed: 0,
+				searchedItems: [],
+				grabbedItems: [],
+				grabDetectionFailed: grabResult.failed || undefined,
+				message: message.join(" "),
+				status: "partial",
+			};
+		}
+
 		const grabSummary = grabResult.items.length > 0 ? ` - ${grabResult.items.length} grabbed` : "";
 		const errorSummary = searchErrors > 0 ? ` (${searchErrors} search errors)` : "";
 
@@ -1235,6 +1298,76 @@ async function executeRadarrHuntWithSdk(
 			status: "error",
 		};
 	}
+}
+
+const albumOrBookCommandId = z.number().int().positive().max(2147483647);
+const albumOrBookCommandStatus = z.enum([
+	"queued",
+	"started",
+	"completed",
+	"failed",
+	"aborted",
+	"cancelled",
+	"orphaned",
+]);
+const lidarrAlbumSearchResponse = z.object({
+	id: albumOrBookCommandId,
+	name: z.literal("AlbumSearch"),
+	status: albumOrBookCommandStatus,
+	body: z.object({
+		name: z.literal("AlbumSearch"),
+		albumIds: z.tuple([albumOrBookCommandId]),
+	}),
+});
+
+function reportAlbumOrBookOffer(
+	provider: "Lidarr" | "Readarr",
+	attempted: number,
+	matchingResponses: number,
+	observation: AlbumOrBookGrabObservation,
+): HuntResultWithoutApiCount {
+	const unknown = attempted - matchingResponses;
+	const message: string[] = [];
+	if (matchingResponses > 0) {
+		message.push(
+			matchingResponses === 1
+				? `1 matching ${provider} command response received. It may refer to an existing command.`
+				: `${matchingResponses} matching ${provider} command responses received. They may refer to existing commands.`,
+		);
+	}
+	if (unknown > 0) {
+		message.push(
+			unknown === 1
+				? `1 ${provider} command outcome remains unknown.`
+				: `${unknown} ${provider} command outcomes remain unknown.`,
+		);
+	}
+	if (observation.source === "history") {
+		const count = observation.observedCount;
+		message.push(
+			`The inspected provider history page showed ${count} matching dated grab ${count === 1 ? "event" : "events"}.`,
+		);
+	} else if (observation.source === "queue") {
+		const count = observation.observedCount;
+		message.push(
+			`Provider history was unavailable. The inspected queue page contained ${count} matching ${count === 1 ? "entry" : "entries"}.`,
+		);
+	} else {
+		message.push("Provider grab activity could not be verified.");
+	}
+	message.push(
+		"Command attribution, search completion, download completion, and import remain unconfirmed.",
+	);
+
+	return {
+		itemsSearched: 0,
+		itemsGrabbed: 0,
+		searchedItems: [],
+		grabbedItems: [],
+		message: message.join(" "),
+		status: "partial",
+		...(observation.source === "unavailable" && { grabDetectionFailed: true }),
+	};
 }
 
 /**
@@ -1413,15 +1546,8 @@ async function executeLidarrHuntWithSdk(
 		}
 
 		const albumsToSearch = notRecentlySearched.slice(0, batchSize);
-		const searchedItemNames = albumsToSearch.map((album) => {
-			const artist = artistMap.get(album.artistId);
-			const artistName = artist?.artistName ?? "Unknown Artist";
-			return `${artistName} - ${album.title}`;
-		});
-
 		const searchStartTime = new Date();
-		const searchedAlbumIds: number[] = [];
-		let searchErrors = 0;
+		let matchingResponses = 0;
 		for (let i = 0; i < albumsToSearch.length; i++) {
 			const album = albumsToSearch[i];
 			if (!album) continue;
@@ -1433,14 +1559,19 @@ async function executeLidarrHuntWithSdk(
 			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
-				await client.command.execute({
+				const response = await client.command.execute({
 					name: "AlbumSearch",
 					albumIds: [album.id],
 				});
-				searchedAlbumIds.push(album.id);
+				// Only this attempt's response can identify its requested command.
+				// A matching response can refer to an older equivalent command.
+				const receipt = lidarrAlbumSearchResponse.safeParse(response);
+				if (receipt.success && receipt.data.body.albumIds[0] === album.id) matchingResponses++;
 			} catch (error) {
-				searchErrors++;
-				logger.error({ err: error, title: album.title }, "Failed to execute album search");
+				logger.error(
+					{ err: error, title: album.title },
+					"Lidarr album search response unavailable",
+				);
 			}
 		}
 
@@ -1456,26 +1587,14 @@ async function executeLidarrHuntWithSdk(
 			}),
 		);
 
-		const grabResult = await detectLidarrGrabbedItems(
-			client,
+		const observation = await observeAlbumOrBookGrabs(
+			{ provider: "Lidarr", client },
 			searchStartTime,
-			searchedAlbumIds,
+			albumsToSearch.map((album) => album.id),
 			counter,
 			logger,
 		);
-
-		const grabSummary = grabResult.items.length > 0 ? ` - ${grabResult.items.length} grabbed` : "";
-		const errorSummary = searchErrors > 0 ? ` (${searchErrors} search errors)` : "";
-
-		return {
-			itemsSearched: albumsToSearch.length - searchErrors,
-			itemsGrabbed: grabResult.items.length,
-			searchedItems: searchedItemNames,
-			grabbedItems: grabResult.items,
-			message: `Triggered search for ${albumsToSearch.length} albums${grabSummary}${errorSummary}`,
-			status: searchErrors > 0 ? "partial" : "completed",
-			...(grabResult.failed && { grabDetectionFailed: true }),
-		};
+		return reportAlbumOrBookOffer("Lidarr", albumsToSearch.length, matchingResponses, observation);
 	} catch (error) {
 		const message = getErrorMessage(error, "Unknown error");
 		return {
@@ -1488,6 +1607,16 @@ async function executeLidarrHuntWithSdk(
 		};
 	}
 }
+
+const readarrBookSearchResponse = z.object({
+	id: albumOrBookCommandId,
+	name: z.literal("BookSearch"),
+	status: albumOrBookCommandStatus,
+	body: z.object({
+		name: z.literal("BookSearch"),
+		bookIds: z.tuple([albumOrBookCommandId]),
+	}),
+});
 
 /**
  * Execute Readarr hunt using SDK.
@@ -1660,15 +1789,8 @@ async function executeReadarrHuntWithSdk(
 		}
 
 		const booksToSearch = notRecentlySearched.slice(0, batchSize);
-		const searchedItemNames = booksToSearch.map((book) => {
-			const author = authorMap.get(book.authorId);
-			const authorName = author?.authorName ?? "Unknown Author";
-			return `${authorName} - ${book.title}`;
-		});
-
 		const searchStartTime = new Date();
-		const searchedBookIds: number[] = [];
-		let searchErrors = 0;
+		let matchingResponses = 0;
 		for (let i = 0; i < booksToSearch.length; i++) {
 			const book = booksToSearch[i];
 			if (!book) continue;
@@ -1680,14 +1802,14 @@ async function executeReadarrHuntWithSdk(
 			requireHuntingSearchAvailable();
 			try {
 				counter.count++;
-				await client.command.execute({
+				const response = await client.command.execute({
 					name: "BookSearch",
 					bookIds: [book.id],
 				});
-				searchedBookIds.push(book.id);
+				const receipt = readarrBookSearchResponse.safeParse(response);
+				if (receipt.success && receipt.data.body.bookIds[0] === book.id) matchingResponses++;
 			} catch (error) {
-				searchErrors++;
-				logger.error({ err: error, title: book.title }, "Failed to execute book search");
+				logger.error({ err: error, title: book.title }, "Readarr book search response unavailable");
 			}
 		}
 
@@ -1703,26 +1825,14 @@ async function executeReadarrHuntWithSdk(
 			}),
 		);
 
-		const grabResult = await detectReadarrGrabbedItems(
-			client,
+		const observation = await observeAlbumOrBookGrabs(
+			{ provider: "Readarr", client },
 			searchStartTime,
-			searchedBookIds,
+			booksToSearch.map((book) => book.id),
 			counter,
 			logger,
 		);
-
-		const grabSummary = grabResult.items.length > 0 ? ` - ${grabResult.items.length} grabbed` : "";
-		const errorSummary = searchErrors > 0 ? ` (${searchErrors} search errors)` : "";
-
-		return {
-			itemsSearched: booksToSearch.length - searchErrors,
-			itemsGrabbed: grabResult.items.length,
-			searchedItems: searchedItemNames,
-			grabbedItems: grabResult.items,
-			message: `Triggered search for ${booksToSearch.length} books${grabSummary}${errorSummary}`,
-			status: searchErrors > 0 ? "partial" : "completed",
-			...(grabResult.failed && { grabDetectionFailed: true }),
-		};
+		return reportAlbumOrBookOffer("Readarr", booksToSearch.length, matchingResponses, observation);
 	} catch (error) {
 		const message = getErrorMessage(error, "Unknown error");
 		return {

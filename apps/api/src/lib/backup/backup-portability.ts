@@ -41,6 +41,18 @@ export const BACKUP_MODEL_DISPOSITIONS = {
 		preserveOnRestore: true,
 		reason: "Original destination coordination identity; source evidence cannot replace it",
 	},
+	HuntDispatchControl: {
+		disposition: "installation-local",
+		preserveOnRestore: true,
+		reason: "Only the destination can hold or authorize Hunting across a Restore",
+	},
+	HuntDispatchClaim: {
+		disposition: "installation-local",
+		preserveOnRestore: true,
+		reason:
+			"Destination Hunting claims are independent of portable provider configuration and history",
+	},
+	HuntDispatchCursor: disposable("A restored connection and policy require a new Hunt selection"),
 	User: portable("users", "Authentication and encrypted user credentials"),
 	Session: portable(
 		"sessions",

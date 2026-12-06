@@ -1031,12 +1031,26 @@ async function createRuntimeActor(
 	}
 }
 
+/** Check the admitted local ticket without another await at an ordered effect boundary. */
+export function assertRestoreRuntimeTicket(runtime: RestoreRuntime): void {
+	const state = stateOf(runtime);
+	if (!validTicket(state) || state.lost) throw new RestoreRuntimeAdmissionError();
+}
+
 export async function assertRestoreRuntimeOperation(runtime: RestoreRuntime): Promise<void> {
 	const state = stateOf(runtime);
 	const ticket = validTicket(state);
 	if (!ticket || state.lost) throw new RestoreRuntimeAdmissionError();
 	await assertCurrent(state);
 	if (!ticket.active || state.lost) throw new RestoreRuntimeAdmissionError();
+}
+
+/** Return the installation identity of the currently admitted destination. */
+export async function requireRestoreRuntimeDestination(runtime: RestoreRuntime): Promise<string> {
+	const state = stateOf(runtime);
+	await assertRestoreRuntimeOperation(runtime);
+	if (!state.destinationInstallationId) throw new RestoreRuntimeAdmissionError();
+	return state.destinationInstallationId;
 }
 
 /** Preserve an accepted queue obligation without extending the parent's ticket. */

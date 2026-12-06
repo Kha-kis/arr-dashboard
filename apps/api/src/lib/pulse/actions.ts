@@ -112,6 +112,9 @@ async function dispatchSchedulerEnable(
 ): Promise<PulseActionResult> {
 	const pauseReason = jobId === "hunting" ? getHuntingSearchPauseReason() : null;
 	if (pauseReason) throw new ConflictError(pauseReason);
+	if (jobId === "hunting" && !app.huntingSchedulerEnabled) {
+		throw new ConflictError("Hunting scheduler is not initialized");
+	}
 
 	const scheduler = jobId === "hunting" ? getHuntingScheduler() : getQueueCleanerScheduler();
 

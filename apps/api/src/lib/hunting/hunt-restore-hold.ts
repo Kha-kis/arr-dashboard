@@ -1,0 +1,84 @@
+import type { Prisma } from "../prisma.js";
+
+export type HuntRestoreTransaction = Pick<
+	Prisma.TransactionClient,
+	"huntDispatchControl" | "huntDispatchClaim"
+>;
+
+const controlSelection = {
+	id: true,
+	protocolVersion: true,
+	incarnation: true,
+	state: true,
+	authorityEpoch: true,
+	boundInstanceId: true,
+	boundConnectionWitness: true,
+	lastRestoreId: true,
+	budgetResetAtMs: true,
+} as const satisfies Prisma.HuntDispatchControlSelect;
+
+const maximumEpoch = 9223372036854775807n;
+
+function refuse(): never {
+	throw new Error("Hunting Restore hold could not be recorded");
+}
+
+/** Runtime-less replacements may only proceed while Hunting has no local authority records. */
+export async function assertNoHuntRestoreAuthority(tx: HuntRestoreTransaction): Promise<void> {
+	const controls = await tx.huntDispatchControl.findMany({ select: { id: true }, take: 1 });
+	if (controls.length > 0) refuse();
+	const claims = await tx.huntDispatchClaim.findMany({ select: { operationId: true }, take: 1 });
+	if (claims.length > 0) refuse();
+}
+
+/** Write within the admitted Restore replacement transaction, before its commit marker. */
+export async function writeHuntRestoreHold(
+	tx: HuntRestoreTransaction,
+	destination: string,
+	restoreId: string,
+): Promise<void> {
+	if (!destination || !restoreId) refuse();
+
+	const rows = await tx.huntDispatchControl.findMany({ select: controlSelection, take: 2 });
+	const current = rows[0];
+	if (!current) {
+		const claims = await tx.huntDispatchClaim.findMany({ select: { operationId: true }, take: 1 });
+		if (claims.length > 0) refuse();
+		const result = await tx.huntDispatchControl.create({
+			data: {
+				id: 1,
+				protocolVersion: 1,
+				incarnation: destination,
+				state: "HELD",
+				authorityEpoch: 1n,
+				lastRestoreId: restoreId,
+			},
+			select: { id: true },
+		});
+		if (result.id !== 1) refuse();
+		return;
+	}
+
+	if (
+		rows.length !== 1 ||
+		current.id !== 1 ||
+		(current.protocolVersion !== 1 && current.protocolVersion !== 2) ||
+		current.incarnation !== destination ||
+		current.authorityEpoch < 0n ||
+		current.authorityEpoch >= maximumEpoch ||
+		current.lastRestoreId === restoreId ||
+		(current.state === "ACTIVE" &&
+			(!current.boundInstanceId ||
+				!current.boundConnectionWitness ||
+				(current.protocolVersion === 2 &&
+					(typeof current.budgetResetAtMs !== "bigint" || current.budgetResetAtMs <= 0n))))
+	) {
+		refuse();
+	}
+
+	const result = await tx.huntDispatchControl.updateMany({
+		where: current,
+		data: { state: "HELD", authorityEpoch: { increment: 1n }, lastRestoreId: restoreId },
+	});
+	if (result.count !== 1) refuse();
+}

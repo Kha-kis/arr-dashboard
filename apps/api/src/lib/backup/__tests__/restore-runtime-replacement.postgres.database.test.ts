@@ -1291,7 +1291,7 @@ describe("real PostgreSQL replacement reservation and terminal drain", () => {
 						])
 					).rows[0].count,
 				),
-			).toBe(101);
+			).toBe(104);
 			expect(
 				(
 					await fixture.query(

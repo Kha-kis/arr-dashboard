@@ -126,6 +126,7 @@ beforeEach(async () => {
 
 	app = Fastify({ logger: false });
 	setupAuthGate(app, `e2e-user-${userCounter}`);
+	app.decorate("huntingSchedulerEnabled", true);
 	// Live registry stub: `markEnabled` mutates the `jobs` array in place so
 	// a subsequent call to `list()` reflects the post-action state. This is
 	// what proves the dispatcher's write-through genuinely lets the
@@ -149,9 +150,9 @@ afterEach(async () => {
 });
 
 describe("Pulse actionability — end-to-end (PR 1 + PR 2)", () => {
-	it("disabled hunting scheduler → button-bearing item → successful enable → cache invalidation → double-click yields 409", async () => {
+	it("enables initialized Hunting from a disabled registry signal, invalidates the cache, and rejects a duplicate", async () => {
 		// -------------------------------------------------------------------
-		// 1. Collector emits a disabled item with an action envelope.
+		// 1. Seed a disabled registry row and check the collector's action envelope.
 		// -------------------------------------------------------------------
 		jobs = [
 			makeJob({
@@ -159,7 +160,7 @@ describe("Pulse actionability — end-to-end (PR 1 + PR 2)", () => {
 				label: "Hunting",
 				state: "disabled",
 				disabled: true,
-				disabledReason: "Init failed: cannot reach hunting config table",
+				disabledReason: "Disabled in the scheduler registry",
 			}),
 		];
 		huntingScheduler.isRunning.mockReturnValue(false); // the scheduler is down, matching the disabled state

@@ -102,6 +102,21 @@ export function expandStatusFilters(statuses: string[], service: HuntService): S
 	return expanded;
 }
 
+type FilterConfig = Pick<
+	HuntConfig,
+	| "id"
+	| "filterLogic"
+	| "monitoredOnly"
+	| "includeTags"
+	| "excludeTags"
+	| "includeQualityProfiles"
+	| "excludeQualityProfiles"
+	| "includeStatuses"
+	| "yearMin"
+	| "yearMax"
+	| "ageThresholdDays"
+>;
+
 /**
  * Create a ParsedFilters object from a HuntConfig by parsing JSON-encoded arrays
  * and expanding statuses for the target service.
@@ -112,7 +127,7 @@ export function expandStatusFilters(statuses: string[], service: HuntService): S
  * @returns A ParsedFilters object with parsed filter arrays and expanded statuses
  */
 export function parseFilters(
-	config: HuntConfig,
+	config: FilterConfig,
 	service: HuntService,
 	logger: HuntLogger,
 ): ParsedFilters {

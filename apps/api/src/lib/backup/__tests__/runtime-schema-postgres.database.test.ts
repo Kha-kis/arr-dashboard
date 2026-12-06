@@ -8,41 +8,12 @@ import {
 import {
 	loadRuntimeSchemaRegistry,
 	prepareRuntimeSchemaExecution,
+	readRuntimeSchemaRegistryTargets,
 } from "../runtime-schema-registry.js";
 
 const connectionString = process.env.RUNTIME_SCHEMA_TEST_DATABASE_URL;
 const expectedEnums: readonly RuntimeSchemaPostgresEnum[] = [
 	{ name: "State", values: ["ready", "pending"] },
-];
-const applicationEnums: readonly RuntimeSchemaPostgresEnum[] = [
-	{
-		name: "ServiceType",
-		values: [
-			"SONARR",
-			"RADARR",
-			"PROWLARR",
-			"LIDARR",
-			"READARR",
-			"SEERR",
-			"TAUTULLI",
-			"PLEX",
-			"JELLYFIN",
-			"EMBY",
-			"QUI",
-		],
-	},
-	{
-		name: "ProviderIdentityKind",
-		values: [
-			"plex-machine-identifier",
-			"jellyfin-server-id",
-			"emby-server-id",
-			"tautulli-pms-identifier",
-		],
-	},
-	{ name: "ProviderIdentityStatus", values: ["unverified", "verified", "mismatch"] },
-	{ name: "LibraryItemType", values: ["movie", "series", "artist", "author"] },
-	{ name: "BackupIntervalType", values: ["DISABLED", "HOURLY", "DAILY", "WEEKLY"] },
 ];
 let sequence = 0;
 
@@ -198,34 +169,20 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 
 	it("executes the complete packaged PostgreSQL target in the actual custom-schema transaction", async () => {
 		const registry = loadRuntimeSchemaRegistry("postgresql");
-		const names = registry.tables.map((definition) => definition.target.name);
-		const indexes = registry.tables.flatMap((definition) =>
-			definition.target.indexes.map((index) => index.name),
-		);
+		const { tables, enums, indexes } = readRuntimeSchemaRegistryTargets(registry);
 		await database.query("BEGIN");
-		const empty = await readPostgresRuntimeSchemaCatalog(
-			database,
-			names,
-			applicationEnums,
-			indexes,
-		);
+		const empty = await readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		const prepared = prepareRuntimeSchemaExecution(registry, empty.catalog, empty.missingEnums);
-		// Two Outbox tables, seven indexes and four same-owner foreign keys.
-		expect(prepared.statementCount).toBe(453);
+		expect(prepared.statementCount).toBe(463);
 		await prepared.execute(async (sql) => {
 			await database.query(sql);
 		});
-		const result = await readPostgresRuntimeSchemaCatalog(
-			database,
-			names,
-			applicationEnums,
-			indexes,
-		);
+		const result = await readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		expect(result.namespace).toBe(namespace);
 		expect(result.missingEnums).toEqual([]);
-		expect(result.catalog.tables).toHaveLength(102);
+		expect(result.catalog.tables).toHaveLength(105);
 		expect(result.catalog.tables.reduce((count, table) => count + table.columns.length, 0)).toBe(
-			1352,
+			1391,
 		);
 		expect(
 			result.catalog.tables.reduce((count, table) => count + table.foreignKeys.length, 0),
@@ -314,10 +271,8 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 	});
 	it("adds only nullable watch diagnostics on populated legacy tables and preserves physical identities", async () => {
 		const registry = loadRuntimeSchemaRegistry("postgresql");
-		const names = registry.tables.map((d) => d.target.name);
-		const indexes = registry.tables.flatMap((d) => d.target.indexes.map((i) => i.name));
-		const catalog = () =>
-			readPostgresRuntimeSchemaCatalog(database, names, applicationEnums, indexes);
+		const { tables, enums, indexes } = readRuntimeSchemaRegistryTargets(registry);
+		const catalog = () => readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		const table = "jellyfin_native_watch_scope_receipts";
 		await database.query("BEGIN");
 		const empty = await catalog();
@@ -368,17 +323,10 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 	});
 	it("replaces only exact stricter native list-cache indexes before allowing cross-media rows", async () => {
 		const registry = loadRuntimeSchemaRegistry("postgresql");
-		const names = registry.tables.map((definition) => definition.target.name);
-		const indexes = registry.tables.flatMap((definition) =>
-			definition.target.indexes.map((index) => index.name),
-		);
+		const { tables, enums, indexes } = readRuntimeSchemaRegistryTargets(registry);
+		const catalog = () => readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		await database.query("BEGIN");
-		const empty = await readPostgresRuntimeSchemaCatalog(
-			database,
-			names,
-			applicationEnums,
-			indexes,
-		);
+		const empty = await catalog();
 		await prepareRuntimeSchemaExecution(registry, empty.catalog, empty.missingEnums).execute(
 			async (sql) => {
 				await database.query(sql);
@@ -404,12 +352,7 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 				"ROLLBACK TO SAVEPOINT duplicate_probe;RELEASE SAVEPOINT duplicate_probe",
 			);
 		}
-		const current = await readPostgresRuntimeSchemaCatalog(
-			database,
-			names,
-			applicationEnums,
-			indexes,
-		);
+		const current = await catalog();
 		const prepared = prepareRuntimeSchemaExecution(registry, current.catalog, current.missingEnums);
 		expect(prepared.statementCount).toBe(4);
 		const executed: string[] = [];
@@ -434,13 +377,7 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 				{ n: 2 },
 			]);
 		}
-		expect(
-			planRuntimeSchema(
-				(await readPostgresRuntimeSchemaCatalog(database, names, applicationEnums, indexes))
-					.catalog,
-				registry,
-			).atomIds,
-		).toEqual([]);
+		expect(planRuntimeSchema((await catalog()).catalog, registry).atomIds).toEqual([]);
 		await database.query("ROLLBACK");
 	});
 

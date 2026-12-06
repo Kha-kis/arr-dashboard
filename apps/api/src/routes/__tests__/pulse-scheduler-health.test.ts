@@ -15,7 +15,7 @@
 
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getHuntingSearchPauseReason } from "../../lib/hunting/command-pause.js";
+import * as huntingPause from "../../lib/hunting/command-pause.js";
 import type { JobStatus } from "../../lib/scheduler-registry/scheduler-registry.js";
 
 // Swap the collectors module to expose ONLY the real collectSchedulerHealth
@@ -134,7 +134,10 @@ describe("GET /pulse — scheduler health signals", () => {
 		expect(item.category).toBe("operations");
 		expect(item.title).toBe("Hunting is disabled");
 		expect(item.detail).toContain("Init failed");
-		expect(item.action).toBeUndefined();
+		expect(item.action).toMatchObject({
+			kind: "scheduler.enable",
+			target: { jobId: "hunting" },
+		});
 		expect(item.source).toBe("system");
 		// Deep-link includes the item id as a hash so /pulse can scroll + highlight
 		// the matching row for operators arriving from the Needs Attention panel.
@@ -172,29 +175,35 @@ describe("GET /pulse — scheduler health signals", () => {
 	});
 
 	it("shows the intentional Hunting pause without offering an Enable action", async () => {
-		const pauseReason = getHuntingSearchPauseReason();
-		expect(pauseReason).toBeTruthy();
-		jobs = [
-			makeJob({
-				id: "hunting",
-				label: "Hunting",
-				state: "disabled",
-				disabled: true,
-				disabledReason: pauseReason,
-			}),
-		];
+		const pauseReason = "Hunting searches are paused in this release.";
+		const pause = vi
+			.spyOn(huntingPause, "getHuntingSearchPauseReason")
+			.mockReturnValue(pauseReason);
+		try {
+			jobs = [
+				makeJob({
+					id: "hunting",
+					label: "Hunting",
+					state: "disabled",
+					disabled: true,
+					disabledReason: pauseReason,
+				}),
+			];
 
-		const res = await injectAuthenticated("GET", "/pulse");
-		expect(res.statusCode).toBe(200);
-		const body = JSON.parse(res.payload);
-		const item = body.items.find((i: { id: string }) => i.id === "scheduler-disabled-hunting");
+			const res = await injectAuthenticated("GET", "/pulse");
+			expect(res.statusCode).toBe(200);
+			const body = JSON.parse(res.payload);
+			const item = body.items.find((i: { id: string }) => i.id === "scheduler-disabled-hunting");
 
-		expect(item).toMatchObject({
-			severity: "info",
-			title: "Hunting searches are paused",
-			detail: pauseReason,
-		});
-		expect(item.action).toBeUndefined();
+			expect(item).toMatchObject({
+				severity: "info",
+				title: "Hunting searches are paused",
+				detail: pauseReason,
+			});
+			expect(item.action).toBeUndefined();
+		} finally {
+			pause.mockRestore();
+		}
 	});
 
 	it("emits a scheduler.enable action on a disabled queue-cleaner scheduler", async () => {

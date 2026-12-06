@@ -36,6 +36,8 @@ const TABLE_NAMES = [
 	"huntConfig",
 	"huntLog",
 	"huntSearchHistory",
+	"huntDispatchControl",
+	"huntDispatchClaim",
 	"trashBackup",
 	"notificationChannel",
 	"notificationSubscription",

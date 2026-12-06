@@ -7,8 +7,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { Toaster, toast } from "../../../../components/ui/toast";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
 import { ColorThemeProvider } from "../../../../providers/color-theme-provider";
-import type { HuntConfigWithInstance } from "../../lib/hunting-types";
+import type { HuntConfigWithInstance, InstanceHuntStatus } from "../../lib/hunting-types";
 import { HuntingConfig } from "../hunting-config";
+import { HuntingOverview } from "../hunting-overview";
 
 type Request = { url: string; method: string; body: unknown };
 const json = (body: unknown, status = 200) =>
@@ -168,10 +169,12 @@ const baseConfig: HuntConfigWithInstance = {
 let responseMode: "success" | "cooldown" | "refused";
 let gate: ReturnType<typeof hold> | null;
 let searchPauseReason: string | undefined;
+let statusInstances: InstanceHuntStatus[];
 beforeEach(() => {
 	responseMode = "success";
 	gate = null;
 	searchPauseReason = undefined;
+	statusInstances = [];
 	respond = async ({ url, method }) => {
 		if (method === "GET" && url === "/api/hunting/configs")
 			return json({
@@ -185,7 +188,7 @@ beforeEach(() => {
 			return json({
 				schedulerRunning: !searchPauseReason,
 				searchPauseReason,
-				instances: [],
+				instances: statusInstances,
 				recentActivityCount: 0,
 			});
 		if (method === "GET" && url === "/api/hunting/filter-options/source-b")
@@ -200,6 +203,101 @@ beforeEach(() => {
 	};
 });
 describe("H2 maintained Hunting manual transport", () => {
+	it("counts only runnable instances when a single Hunt mode is available", () => {
+		const sonarr: InstanceHuntStatus = {
+			instanceId: "bound-sonarr",
+			instanceName: "Bound Sonarr",
+			service: "sonarr",
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: true,
+			lastMissingHunt: null,
+			lastUpgradeHunt: null,
+			searchesToday: 0,
+			itemsFoundToday: 0,
+			apiCallsThisHour: 11,
+			hourlyApiCap: 100,
+			upgradePauseReason: "Upgrade is paused.",
+		};
+		const instances: InstanceHuntStatus[] = [
+			sonarr,
+			{
+				...sonarr,
+				instanceId: "alias",
+				instanceName: "Held alias",
+				missingHoldReason: "Bound elsewhere",
+			},
+			{ ...sonarr, instanceId: "upgrade", instanceName: "Upgrade only", huntMissingEnabled: false },
+			{
+				...sonarr,
+				instanceId: "legacy",
+				instanceName: "Legacy Radarr",
+				service: "radarr",
+				missingPauseReason: "Missing is paused.",
+			},
+		];
+		show(
+			<HuntingOverview
+				onRefresh={vi.fn()}
+				status={{ schedulerRunning: true, recentActivityCount: 0, instances }}
+			/>,
+		);
+		expect(screen.getAllByText("Active")).toHaveLength(1);
+		expect(screen.getAllByText("Paused")).toHaveLength(2);
+		expect(screen.getByText("Held")).toBeVisible();
+		expect(screen.getByText("Bound elsewhere")).toBeVisible();
+		expect(screen.getByText("Active Instances").parentElement).toHaveTextContent("1");
+		expect(writes()).toEqual([]);
+	});
+
+	it("shows a durable hold after the operator tries Missing and keeps Upgrade paused", async () => {
+		const next = new Date(Date.now() + 3600_000).toISOString();
+		const reason = "Sonarr enrollment quiet window is not complete";
+		const instance: InstanceHuntStatus = {
+			instanceId: "source-b",
+			instanceName: "Synthetic B",
+			service: "sonarr",
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: true,
+			lastMissingHunt: null,
+			lastUpgradeHunt: null,
+			searchesToday: 0,
+			itemsFoundToday: 0,
+			apiCallsThisHour: null,
+			hourlyApiCap: 100,
+			upgradePauseReason: "Upgrade is paused.",
+		};
+		statusInstances = [instance];
+		const normalResponse = respond;
+		respond = async (request) => {
+			if (request.method === "GET" && request.url === "/api/hunting/configs") {
+				return json({
+					configs: [{ ...baseConfig, service: "sonarr" }],
+					instances: [{ id: "source-b", label: "Synthetic B", service: "sonarr" }],
+				});
+			}
+			if (request.method === "POST" && request.url === "/api/hunting/trigger/source-b") {
+				statusInstances = [{ ...instance, missingHoldReason: reason, nextMissingEligibleAt: next }];
+				return json({ queued: false, message: reason, nextEligibleAt: next }, 429);
+			}
+			return normalResponse(request);
+		};
+		const { container } = show(<HuntingConfig />);
+		const missing = await screen.findByRole("button", { name: "Run Missing Hunt" });
+		const upgrade = screen.getByRole("button", { name: "Run Upgrade Hunt" });
+		expect(upgrade).toBeDisabled();
+		expect(missing).toBeEnabled();
+		expect(screen.getByText(/only complete wanted standard seasons/i)).toBeVisible();
+		expect(screen.queryByText("Prefer Season Packs")).not.toBeInTheDocument();
+		fireEvent.click(missing);
+		await waitFor(() => expect(container.querySelector(`time[datetime="${next}"]`)).toBeVisible());
+		expect(missing).toBeDisabled();
+		expect(screen.getAllByText(reason).length).toBeGreaterThan(0);
+		fireEvent.click(missing);
+		fireEvent.click(upgrade);
+		expect(writes()).toEqual([
+			{ url: "/api/hunting/trigger/source-b", method: "POST", body: { type: "missing" } },
+		]);
+	});
 	it("explains the server pause and keeps the saved settings and controls in place", async () => {
 		searchPauseReason = "Hunting searches are paused in this release.";
 		show(<HuntingConfig />);

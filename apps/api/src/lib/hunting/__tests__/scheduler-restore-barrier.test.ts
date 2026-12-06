@@ -20,7 +20,7 @@ describe("hunting background restore barrier", () => {
 				releaseHunt = resolve;
 			}),
 		);
-		const instance = { id: "hunt-instance", label: "Radarr", service: "RADARR" };
+		const instance = { id: "hunt-instance", label: "Sonarr", service: "SONARR" };
 		const app = {
 			prisma: {
 				huntConfig: {
@@ -74,7 +74,7 @@ describe("hunting background restore barrier", () => {
 					releaseHunt = resolve;
 				}),
 			);
-			const instance = { id: "timed-hunt", label: "Radarr", service: "RADARR" };
+			const instance = { id: "timed-hunt", label: "Sonarr", service: "SONARR" };
 			const app = {
 				prisma: {
 					huntConfig: {
@@ -103,7 +103,7 @@ describe("hunting background restore barrier", () => {
 			await vi.advanceTimersByTimeAsync(MAX_HUNT_DURATION_MS + 1);
 			await run;
 
-			expect(scheduler.triggerManualHunt(instance.id, "missing")).toMatchObject({
+			expect(scheduler.triggerManualHunt(instance.id, "missing", instance.service)).toMatchObject({
 				queued: false,
 				message: expect.stringContaining("in progress"),
 			});
@@ -131,7 +131,10 @@ describe("hunting background restore barrier", () => {
 		}
 	});
 
-	it("reserves the instance before an asynchronous config lookup", async () => {
+	it.each([
+		{ eligibility: "due", due: true, dispatches: 1 },
+		{ eligibility: "not yet due", due: false, dispatches: 0 },
+	])("holds the lease during $eligibility config lookup", async ({ due, dispatches }) => {
 		mocks.executeHuntWithSdk.mockReset();
 		mocks.executeHuntWithSdk.mockResolvedValue({
 			itemsSearched: 0,
@@ -149,14 +152,26 @@ describe("hunting background restore barrier", () => {
 					releaseConfig = resolve;
 				}),
 		);
-		const instance = { id: "lookup-race", label: "Radarr", service: "RADARR" };
+		const instance = {
+			id: due ? "lookup-race-due" : "lookup-race-not-due",
+			label: "Sonarr",
+			service: "SONARR",
+		};
+		const config = {
+			id: "config-race",
+			instance,
+			huntMissingEnabled: true,
+			missingIntervalMins: 60,
+			lastMissingHunt: due ? null : new Date(),
+		};
+		const createHuntLog = vi.fn().mockResolvedValue({ id: "log-race" });
 		const app = {
 			prisma: {
 				huntConfig: { findUnique, update: vi.fn().mockResolvedValue({}) },
 				huntLog: {
 					findMany: vi.fn().mockResolvedValue([]),
 					updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-					create: vi.fn().mockResolvedValue({ id: "log-race" }),
+					create: createHuntLog,
 					update: vi.fn().mockResolvedValue({}),
 				},
 			},
@@ -173,15 +188,33 @@ describe("hunting background restore barrier", () => {
 		).runHunt(instance.id, "missing", false);
 		await vi.waitFor(() => expect(findUnique).toHaveBeenCalledTimes(1));
 
-		expect(scheduler.triggerManualHunt(instance.id, "missing")).toMatchObject({
-			queued: false,
-			message: expect.stringContaining("in progress"),
-		});
-		expect(mocks.executeHuntWithSdk).not.toHaveBeenCalled();
+		try {
+			expect(scheduler.triggerManualHunt(instance.id, "missing", instance.service)).toMatchObject({
+				queued: false,
+				message: expect.stringContaining("in progress"),
+			});
+			await expect(withCleanupMaintenanceGuard(async () => undefined)).rejects.toMatchObject({
+				statusCode: 409,
+			});
+			expect(createHuntLog).not.toHaveBeenCalled();
+			expect(mocks.executeHuntWithSdk).not.toHaveBeenCalled();
+		} finally {
+			releaseConfig(config);
+			await scheduled;
+		}
 
-		releaseConfig({ id: "config-race", instance });
-		await scheduled;
-		expect(mocks.executeHuntWithSdk).toHaveBeenCalledTimes(1);
+		expect(createHuntLog).toHaveBeenCalledTimes(dispatches);
+		expect(mocks.executeHuntWithSdk).toHaveBeenCalledTimes(dispatches);
+		if (due) {
+			expect(mocks.executeHuntWithSdk).toHaveBeenCalledWith(
+				app,
+				instance,
+				config,
+				"missing",
+				"scheduled",
+			);
+		}
+		await expect(withCleanupMaintenanceGuard(async () => "restored")).resolves.toBe("restored");
 		expect(
 			(
 				scheduler as unknown as {
@@ -191,6 +224,3 @@ describe("hunting background restore barrier", () => {
 		).toBe(false);
 	});
 });
-
-// Exercise the existing execution behavior with the release pause lifted.
-vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

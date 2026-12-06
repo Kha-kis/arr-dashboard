@@ -28,6 +28,11 @@ export interface GrabDetectionResult {
 	failed: boolean;
 }
 
+interface SonarrRadarrGrabDetectionResult extends GrabDetectionResult {
+	source: "history" | "queue" | "unavailable";
+	observedCount: number;
+}
+
 /**
  * Detect grabbed items from history using SDK.
  * Checks the instance's history for "grabbed" events that occurred after
@@ -43,7 +48,7 @@ export async function detectGrabbedItemsFromHistoryWithSdk(
 	searchedEpisodeIds: number[],
 	counter: ApiCallCounter,
 	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
+): Promise<SonarrRadarrGrabDetectionResult> {
 	try {
 		await delay(GRAB_CHECK_DELAY_MS);
 
@@ -62,6 +67,8 @@ export async function detectGrabbedItemsFromHistoryWithSdk(
 		});
 
 		const grabbedItems: GrabbedItem[] = [];
+		const observedIds = new Set<number>();
+		const observedAt = Date.now();
 
 		for (const record of history.records ?? []) {
 			// Defensive guard (belt-and-suspenders with the server-side filter
@@ -84,6 +91,16 @@ export async function detectGrabbedItemsFromHistoryWithSdk(
 				recordAny.episodeId && searchedEpisodeIds.includes(recordAny.episodeId as number);
 
 			if (isMatchingMovie || isMatchingSeries || isMatchingEpisode) {
+				const id = record.id;
+				if (
+					typeof id === "number" &&
+					Number.isSafeInteger(id) &&
+					id > 0 &&
+					Number.isFinite(eventDate.getTime()) &&
+					eventDate.getTime() <= observedAt
+				) {
+					observedIds.add(id);
+				}
 				const dataObj = (recordAny.data ?? {}) as Record<string, unknown>;
 
 				let size: number | undefined;
@@ -117,7 +134,12 @@ export async function detectGrabbedItemsFromHistoryWithSdk(
 			}
 		}
 
-		return { items: grabbedItems, failed: false };
+		return {
+			items: grabbedItems,
+			failed: false,
+			source: Array.isArray(history.records) ? "history" : "unavailable",
+			observedCount: observedIds.size,
+		};
 	} catch (error) {
 		logger.warn(
 			{ err: error },
@@ -147,7 +169,7 @@ export async function detectGrabbedItemsFromQueueWithSdk(
 	searchedEpisodeIds: number[],
 	counter: ApiCallCounter,
 	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
+): Promise<SonarrRadarrGrabDetectionResult> {
 	try {
 		counter.count++;
 		const queue = await client.queue.get({ pageSize: 1000 });
@@ -173,209 +195,111 @@ export async function detectGrabbedItemsFromQueueWithSdk(
 			}
 		}
 
-		return { items: grabbedItems, failed: false };
+		return {
+			items: grabbedItems,
+			failed: false,
+			source: Array.isArray(queue.records) ? "queue" : "unavailable",
+			observedCount: grabbedItems.length,
+		};
 	} catch (error) {
 		// Both history and queue detection failed - log as error since this is unexpected
 		logger.error(
 			{ err: error },
 			"Grab detection failed completely (both history and queue methods) - grabbed items count will be inaccurate",
 		);
-		return { items: [], failed: true };
+		return { items: [], failed: true, source: "unavailable", observedCount: 0 };
 	}
 }
 
-// ============================================================================
-// Shared helper for extracting grab metadata from a history record
-// ============================================================================
+export type AlbumOrBookGrabObservation =
+	| { source: "history" | "queue"; observedCount: number }
+	| { source: "unavailable" };
 
-function extractGrabMetadata(recordAny: Record<string, unknown>): GrabbedItem {
-	const dataObj = (recordAny.data ?? {}) as Record<string, unknown>;
+type AlbumOrBookProvider =
+	| { provider: "Lidarr"; client: LidarrClient }
+	| { provider: "Readarr"; client: ReadarrClient };
 
-	let size: number | undefined;
-	const sizeValue = dataObj.size ?? recordAny.size;
-	if (typeof sizeValue === "number") {
-		size = sizeValue;
-	} else if (typeof sizeValue === "string") {
-		const parsed = Number.parseInt(sizeValue, 10);
-		if (!Number.isNaN(parsed)) {
-			size = parsed;
-		}
-	}
-
-	const qualityObj = recordAny.quality as Record<string, unknown> | undefined;
-	const qualityName =
-		((qualityObj?.quality as Record<string, unknown>)?.name as string | undefined) ??
-		(qualityObj?.name as string | undefined);
-
-	const indexer = (dataObj.indexer ?? recordAny.indexer) as string | undefined;
-	const title = (recordAny.sourceTitle ??
-		dataObj.releaseTitle ??
-		dataObj.title ??
-		"Unknown") as string;
-
-	return { title, quality: qualityName, indexer, size };
+function providerTargetId(
+	record: { albumId?: number | null; bookId?: number | null },
+	idField: "albumId" | "bookId",
+): number | null | undefined {
+	return record[idField];
 }
 
-// ============================================================================
-// Lidarr grab detection (album-based)
-// ============================================================================
-
-/**
- * Detect grabbed items from Lidarr history after album searches.
- * Matches history records by albumId.
- */
-export async function detectLidarrGrabbedItems(
-	client: LidarrClient,
+/** Inspect one page for the offered targets. A matching row does not establish attribution. */
+export async function observeAlbumOrBookGrabs(
+	source: AlbumOrBookProvider,
 	searchStartTime: Date,
-	searchedAlbumIds: number[],
+	offeredIds: number[],
 	counter: ApiCallCounter,
 	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
+): Promise<AlbumOrBookGrabObservation> {
+	const { provider, client } = source;
+	const idField = provider === "Lidarr" ? "albumId" : "bookId";
 	try {
 		await delay(GRAB_CHECK_DELAY_MS);
-
 		counter.count++;
-		// Server-side filter via `eventType=grabbed`. arr-sdk 0.7.0+ translates
-		// the string event type to its numeric .NET enum value before sending
-		// to upstream Lidarr (issue #472 fix).
 		const history = await client.history.get({
 			pageSize: 100,
 			sortKey: "date",
 			sortDirection: "descending",
-			eventType: "grabbed",
+			eventType: "grabbed", // SDK encodes the numeric provider filter (issue #472).
 		});
+		if (!Array.isArray(history.records)) return { source: "unavailable" };
 
-		const grabbedItems: GrabbedItem[] = [];
-
-		for (const record of history.records ?? []) {
-			// Defensive guard against silent SDK filter-drop (see Sonarr/Radarr
-			// version above for the full rationale).
-			if (record.eventType !== "grabbed") continue;
-			const eventDate = new Date(record.date ?? "");
-			if (eventDate < searchStartTime) continue;
-
-			const recordAny = record as Record<string, unknown>;
-			if (recordAny.albumId && searchedAlbumIds.includes(recordAny.albumId as number)) {
-				grabbedItems.push(extractGrabMetadata(recordAny));
+		const observed = new Set<number>();
+		const latest = Date.now();
+		for (const record of history.records.slice(0, 100)) {
+			if (
+				record?.eventType !== "grabbed" ||
+				!offeredIds.includes(providerTargetId(record, idField) ?? -1)
+			)
+				continue;
+			const date = Date.parse(record.date ?? "");
+			if (
+				date >= searchStartTime.getTime() &&
+				date <= latest &&
+				typeof record.id === "number" &&
+				Number.isSafeInteger(record.id) &&
+				record.id > 0
+			) {
+				observed.add(record.id);
 			}
 		}
-
-		return { items: grabbedItems, failed: false };
+		return { source: "history", observedCount: observed.size };
 	} catch (error) {
-		logger.warn({ err: error }, "Lidarr history-based grab detection failed, trying queue");
-		return detectLidarrGrabbedItemsFromQueue(client, searchedAlbumIds, counter, logger);
+		logger.warn({ err: error }, `${provider} history unavailable, inspecting the queue`);
+		return observeAlbumOrBookQueue(source, idField, offeredIds, counter, logger);
 	}
 }
 
-async function detectLidarrGrabbedItemsFromQueue(
-	client: LidarrClient,
-	searchedAlbumIds: number[],
+async function observeAlbumOrBookQueue(
+	{ provider, client }: AlbumOrBookProvider,
+	idField: "albumId" | "bookId",
+	offeredIds: number[],
 	counter: ApiCallCounter,
 	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
+): Promise<AlbumOrBookGrabObservation> {
 	try {
 		counter.count++;
 		const queue = await client.queue.get({ pageSize: 1000 });
-		const grabbedItems: GrabbedItem[] = [];
+		if (!Array.isArray(queue.records)) return { source: "unavailable" };
 
-		for (const item of queue.records ?? []) {
-			const itemAny = item as Record<string, unknown>;
-			if (itemAny.albumId && searchedAlbumIds.includes(itemAny.albumId as number)) {
-				const qualityObj = itemAny.quality as Record<string, unknown> | undefined;
-				grabbedItems.push({
-					title: itemAny.title as string,
-					quality: (qualityObj?.quality as Record<string, unknown>)?.name as string | undefined,
-					indexer: itemAny.indexer as string | undefined,
-					size: itemAny.size as number | undefined,
-				});
+		const observed = new Set<number>();
+		for (const item of queue.records.slice(0, 1000)) {
+			if (
+				item &&
+				offeredIds.includes(providerTargetId(item, idField) ?? -1) &&
+				typeof item.id === "number" &&
+				Number.isSafeInteger(item.id) &&
+				item.id > 0
+			) {
+				observed.add(item.id);
 			}
 		}
-
-		return { items: grabbedItems, failed: false };
+		return { source: "queue", observedCount: observed.size };
 	} catch (error) {
-		logger.error({ err: error }, "Lidarr grab detection failed completely");
-		return { items: [], failed: true };
-	}
-}
-
-// ============================================================================
-// Readarr grab detection (book-based)
-// ============================================================================
-
-/**
- * Detect grabbed items from Readarr history after book searches.
- * Matches history records by bookId.
- */
-export async function detectReadarrGrabbedItems(
-	client: ReadarrClient,
-	searchStartTime: Date,
-	searchedBookIds: number[],
-	counter: ApiCallCounter,
-	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
-	try {
-		await delay(GRAB_CHECK_DELAY_MS);
-
-		counter.count++;
-		// Server-side filter via `eventType=grabbed`. arr-sdk 0.7.0+ translates
-		// the string event type to its numeric .NET enum value before sending
-		// to upstream Readarr (issue #472 fix).
-		const history = await client.history.get({
-			pageSize: 100,
-			sortKey: "date",
-			sortDirection: "descending",
-			eventType: "grabbed",
-		});
-
-		const grabbedItems: GrabbedItem[] = [];
-
-		for (const record of history.records ?? []) {
-			// Defensive guard against silent SDK filter-drop (see Sonarr/Radarr
-			// version above for the full rationale).
-			if (record.eventType !== "grabbed") continue;
-			const eventDate = new Date(record.date ?? "");
-			if (eventDate < searchStartTime) continue;
-
-			const recordAny = record as Record<string, unknown>;
-			if (recordAny.bookId && searchedBookIds.includes(recordAny.bookId as number)) {
-				grabbedItems.push(extractGrabMetadata(recordAny));
-			}
-		}
-
-		return { items: grabbedItems, failed: false };
-	} catch (error) {
-		logger.warn({ err: error }, "Readarr history-based grab detection failed, trying queue");
-		return detectReadarrGrabbedItemsFromQueue(client, searchedBookIds, counter, logger);
-	}
-}
-
-async function detectReadarrGrabbedItemsFromQueue(
-	client: ReadarrClient,
-	searchedBookIds: number[],
-	counter: ApiCallCounter,
-	logger: HuntLogger,
-): Promise<GrabDetectionResult> {
-	try {
-		counter.count++;
-		const queue = await client.queue.get({ pageSize: 1000 });
-		const grabbedItems: GrabbedItem[] = [];
-
-		for (const item of queue.records ?? []) {
-			const itemAny = item as Record<string, unknown>;
-			if (itemAny.bookId && searchedBookIds.includes(itemAny.bookId as number)) {
-				const qualityObj = itemAny.quality as Record<string, unknown> | undefined;
-				grabbedItems.push({
-					title: itemAny.title as string,
-					quality: (qualityObj?.quality as Record<string, unknown>)?.name as string | undefined,
-					indexer: itemAny.indexer as string | undefined,
-					size: itemAny.size as number | undefined,
-				});
-			}
-		}
-
-		return { items: grabbedItems, failed: false };
-	} catch (error) {
-		logger.error({ err: error }, "Readarr grab detection failed completely");
-		return { items: [], failed: true };
+		logger.error({ err: error }, `${provider} history and queue observations unavailable`);
+		return { source: "unavailable" };
 	}
 }

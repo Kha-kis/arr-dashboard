@@ -120,6 +120,7 @@ const cacheStatusUpsert = vi.fn();
 const tautulliInstance = { service: "TAUTULLI" as const, connectionGeneration: 11 };
 
 const fakeApp = {
+	huntingSchedulerEnabled: true,
 	log: fakeLog,
 	prisma: {
 		serviceInstance: {
@@ -160,6 +161,7 @@ const fakeApp = {
 } as unknown as FastifyInstance;
 
 beforeEach(() => {
+	(fakeApp as any).huntingSchedulerEnabled = true;
 	huntingScheduler.isRunning.mockReset();
 	huntingScheduler.start.mockReset();
 	queueCleanerScheduler.isRunning.mockReset();
@@ -246,6 +248,22 @@ describe("dispatchPulseAction — scheduler.enable", () => {
 		// from the scheduler class — so markEnabled must fire for the row
 		// to actually drop on the next poll.
 		expect(markEnabled).toHaveBeenCalledWith("hunting");
+	});
+
+	it("does not claim Hunting was enabled after plugin initialization failed", async () => {
+		(fakeApp as any).huntingSchedulerEnabled = false;
+
+		await expect(dispatchPulseAction(fakeApp, "user-1", huntAction, fakeLog)).rejects.toMatchObject(
+			{
+				name: "ConflictError",
+				statusCode: 409,
+				message: "Hunting scheduler is not initialized",
+			},
+		);
+
+		expect(huntingScheduler.isRunning).not.toHaveBeenCalled();
+		expect(huntingScheduler.start).not.toHaveBeenCalled();
+		expect(markEnabled).not.toHaveBeenCalled();
 	});
 
 	it("starts the queue-cleaner scheduler when it is not running", async () => {

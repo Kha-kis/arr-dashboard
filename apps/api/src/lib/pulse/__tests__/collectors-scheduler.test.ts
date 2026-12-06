@@ -15,7 +15,7 @@
 
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import { describe, expect, it, vi } from "vitest";
-import { getHuntingSearchPauseReason } from "../../hunting/command-pause.js";
+import * as huntingPause from "../../hunting/command-pause.js";
 import type { JobStatus } from "../../scheduler-registry/scheduler-registry.js";
 import { collectSchedulerHealth } from "../collectors.js";
 
@@ -52,8 +52,9 @@ function makeJob(overrides: Partial<JobStatus> = {}): JobStatus {
 	};
 }
 
-function makeApp(jobs: JobStatus[]): FastifyInstance {
+function makeApp(jobs: JobStatus[], huntingSchedulerEnabled = true): FastifyInstance {
 	return {
+		huntingSchedulerEnabled,
 		schedulerRegistry: { list: () => jobs },
 	} as unknown as FastifyInstance;
 }
@@ -201,22 +202,26 @@ describe("collectSchedulerHealth — failing jobs", () => {
 
 describe("collectSchedulerHealth — disabled jobs", () => {
 	it("shows the release pause without offering to enable Hunting", async () => {
-		const reason = getHuntingSearchPauseReason();
-		expect(reason).toBeTruthy();
-		const items = await collectSchedulerHealth(
-			makeApp([
-				makeJob({ id: "hunting", state: "disabled", disabled: true, disabledReason: reason }),
-			]),
-			"user-1",
-			mockLog,
-		);
-		expect(items).toHaveLength(1);
-		expect(items[0]).toMatchObject({
-			severity: "info",
-			title: "Hunting searches are paused",
-			detail: reason,
-		});
-		expect(items[0]).not.toHaveProperty("action");
+		const reason = "Hunting searches are paused in this release.";
+		const pause = vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(reason);
+		try {
+			const items = await collectSchedulerHealth(
+				makeApp([
+					makeJob({ id: "hunting", state: "disabled", disabled: true, disabledReason: reason }),
+				]),
+				"user-1",
+				mockLog,
+			);
+			expect(items).toHaveLength(1);
+			expect(items[0]).toMatchObject({
+				severity: "info",
+				title: "Hunting searches are paused",
+				detail: reason,
+			});
+			expect(items[0]).not.toHaveProperty("action");
+		} finally {
+			pause.mockRestore();
+		}
 	});
 
 	it("emits a warning when a job is disabled with a reason", async () => {
@@ -244,6 +249,35 @@ describe("collectSchedulerHealth — disabled jobs", () => {
 			source: "system",
 			actionUrl: "/pulse#scheduler-disabled-hunting",
 		});
+		expect(items[0]).toHaveProperty("action.kind", "scheduler.enable");
+	});
+
+	it("does not offer Enable when Hunting plugin initialization failed", async () => {
+		const items = await collectSchedulerHealth(
+			makeApp(
+				[
+					makeJob({
+						id: "hunting",
+						label: "Hunting",
+						state: "disabled",
+						disabled: true,
+						disabledReason: "Failed to initialize hunting scheduler",
+					}),
+				],
+				false,
+			),
+			"user-1",
+			mockLog,
+		);
+
+		expect(items).toHaveLength(1);
+		expect(items[0]).toMatchObject({
+			severity: "warning",
+			title: "Hunting is disabled",
+			detail: "Failed to initialize hunting scheduler",
+			actionLabel: "View in Pulse",
+		});
+		expect(items[0]).not.toHaveProperty("action");
 	});
 
 	it("does NOT emit a separate failing item when a job is both disabled and failing", async () => {

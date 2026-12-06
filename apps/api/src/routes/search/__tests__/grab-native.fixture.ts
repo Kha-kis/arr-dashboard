@@ -237,6 +237,13 @@ export async function createNativeGrabFixture(options: { services?: boolean } = 
 			await app.register(lifecyclePlugin);
 			await app.register(registerSearchRoutes, { prefix: "/api" });
 			if (options.services) {
+				const { DeploymentExecutorService } = await import(
+					"../../../lib/trash-guides/deployment-executor.js"
+				);
+				app.decorate(
+					"deploymentExecutor",
+					new DeploymentExecutorService(native.prisma, app.arrClientFactory),
+				);
 				const { registerServiceRoutes } = await import("../../services.js");
 				await app.register(registerServiceRoutes, { prefix: "/api" });
 			}

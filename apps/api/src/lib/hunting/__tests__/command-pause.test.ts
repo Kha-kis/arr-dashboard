@@ -23,10 +23,17 @@ describe("release Hunting command pause", () => {
 	afterEach(async () => {
 		await scheduler.shutdown();
 		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("enables the scheduler and the scoped Sonarr Missing path for this candidate", () => {
+		expect(pause.getHuntingSearchPauseReason()).toBeNull();
+		expect(pause.getHuntingSearchPauseReason("SONARR", "missing")).toBeNull();
+		expect(pause.getHuntingSearchPauseReason(undefined, "missing")).toBeTruthy();
 	});
 
 	it.each(services)(
-		"blocks %s in both modes before any provider or history access",
+		"blocks unqualified %s modes before any provider or history access",
 		async (service) => {
 			const execute = vi.fn();
 			const create = vi.fn(() => ({
@@ -39,7 +46,7 @@ describe("release Hunting command pause", () => {
 				prisma: { huntSearchHistory: { findMany } },
 				log: { child: () => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn() }) },
 			} as unknown as FastifyInstance;
-			for (const type of modes) {
+			for (const type of service === "SONARR" ? (["upgrade"] as const) : modes) {
 				const result = await executeHuntWithSdk(
 					app,
 					{ id: "test", service } as Parameters<typeof executeHuntWithSdk>[1],
@@ -126,6 +133,7 @@ describe("release Hunting command pause", () => {
 	});
 
 	it("keeps the Pulse scheduler action from reporting that paused Hunting was enabled", async () => {
+		vi.spyOn(pause, "getHuntingSearchPauseReason").mockReturnValue("Hunting searches are paused");
 		const markEnabled = vi.fn();
 		const app = Fastify();
 		app.decorate("schedulerRegistry", {
@@ -155,6 +163,7 @@ describe("release Hunting command pause", () => {
 	});
 
 	it("starts the actual plugin in a paused state while leaving saved settings readable", async () => {
+		vi.spyOn(pause, "getHuntingSearchPauseReason").mockReturnValue("Hunting searches are paused");
 		const app = Fastify();
 		const now = new Date("2026-10-25T12:00:00Z");
 		const settings = {
@@ -230,6 +239,7 @@ describe("release Hunting command pause", () => {
 	});
 
 	it("reports the pause and refuses both modes even after restart with enabled settings", async () => {
+		vi.spyOn(pause, "getHuntingSearchPauseReason").mockReturnValue("Hunting searches are paused");
 		const settings = { id: "config", huntMissingEnabled: true, huntUpgradesEnabled: true };
 		const huntConfig = {
 			findMany: vi.fn().mockResolvedValue([settings]),
