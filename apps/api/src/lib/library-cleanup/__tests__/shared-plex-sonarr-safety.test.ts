@@ -1,10 +1,12 @@
 import { NotFoundError } from "arr-sdk";
 import { describe, expect, it, vi } from "vitest";
-import { Prisma } from "../../prisma.js";
 import { evidenceFingerprint } from "../../evidence-fingerprint.js";
+import { Prisma } from "../../prisma.js";
 import { EPISODE_CACHE_PUBLICATION_WARNING } from "../episode-cache-publication.js";
 
 const positiveEpisodeEvidence = vi.hoisted(() => new Map<string, unknown>());
+const positiveEpisodeEvidenceByPrisma = vi.hoisted(() => new WeakMap<object, unknown>());
+const positiveEpisodeReaderClients = vi.hoisted(() => [] as object[]);
 const exactEpisodeEvidenceUnavailable = vi.hoisted(() => ({ value: false }));
 
 vi.mock("../../plex/plex-authority-service.js", async (importOriginal) => {
@@ -83,7 +85,9 @@ vi.mock("../../plex/plex-authority-service.js", async (importOriginal) => {
 			}
 
 			async readPositiveEpisodeEvidence(input: { instanceId: string }) {
+				positiveEpisodeReaderClients.push(this.deps.prisma as object);
 				return (
+					positiveEpisodeEvidenceByPrisma.get(this.deps.prisma as object) ??
 					positiveEpisodeEvidence.get(input.instanceId) ?? {
 						available: false as const,
 						instanceId: input.instanceId,
@@ -165,6 +169,45 @@ const POSITIVE_RULE_FINGERPRINT = evidenceFingerprint({
 	parameters: JSON.stringify({ operator: "greater_than", count: 0 }),
 	action: "delete",
 });
+
+function positiveEpisodeAuthorityFixture(observedAt: Date) {
+	const soleParentTarget = {
+		instanceId: "plex-1",
+		generationId: "parent-v4",
+		showTmdbId: 456,
+		sectionId: "shows",
+		sectionUuid: "shows-uuid",
+		mediaType: "series" as const,
+		tvdbId: 123,
+		ratingKey: "show-123",
+	};
+	return {
+		available: true as const,
+		instanceId: "plex-1",
+		connectionGeneration: 1,
+		identityGeneration: 1,
+		provenance: {
+			publicationLevel: "positive-only" as const,
+			completeness: "partial" as const,
+			parentPlexGenerationId: "parent-v4",
+			parentTargetDigest: POSITIVE_PARENT_DIGEST,
+			episodeGenerationId: "episode-v3",
+			episodeDigest: POSITIVE_EPISODE_DIGEST,
+			publishedAt: observedAt.toISOString(),
+		},
+		rows: [
+			{
+				showTmdbId: 456,
+				seasonNumber: 1,
+				episodeNumber: 1,
+				ratingKey: "episode-1",
+				lowerBound: 2,
+				sourceFingerprint: PLEX_SOURCE_FINGERPRINT,
+				soleParentTarget,
+			},
+		],
+	};
+}
 
 const TEST_PLEX_PROVIDER_EVIDENCE = createSanitizedProviderEvidence(
 	["plex_episode"],
@@ -1192,6 +1235,116 @@ describe("shared Plex deletion safety for Sonarr", () => {
 		});
 		positiveEpisodeEvidence.clear();
 	});
+
+	it.each(["changed", "unchanged"] as const)(
+		"rechecks bounded positive Plex approval evidence in its transaction when it is %s",
+		async (evidenceState) => {
+			const fixture = makeSonarrDeps();
+			const observedAt = new Date();
+			const currentEvidence = positiveEpisodeAuthorityFixture(observedAt);
+			const changedEvidence = {
+				...currentEvidence,
+				provenance: {
+					...currentEvidence.provenance,
+					episodeDigest: "6".repeat(64),
+				},
+			};
+			positiveEpisodeEvidence.clear();
+			const rootPrisma = fixture.deps.prisma;
+			positiveEpisodeEvidence.set("plex-1", currentEvidence);
+			const transactionCreate = vi.fn().mockResolvedValue({ id: "transaction-approval" });
+			const transactionPrisma = {
+				...rootPrisma,
+				libraryCleanupApproval: {
+					...rootPrisma.libraryCleanupApproval,
+					create: transactionCreate,
+				},
+			};
+			positiveEpisodeEvidenceByPrisma.set(
+				transactionPrisma,
+				evidenceState === "changed" ? changedEvidence : currentEvidence,
+			);
+			const transaction = vi.fn(
+				async (callback: (tx: typeof transactionPrisma) => Promise<unknown>, _options?: unknown) =>
+					callback(transactionPrisma),
+			);
+			Object.assign(rootPrisma, { $transaction: transaction });
+			vi.mocked(fixture.deps.prisma.libraryCleanupConfig.findUnique).mockResolvedValue({
+				id: "config-1",
+				userId: "user-1",
+				enabled: true,
+				dryRunMode: false,
+				requireApproval: true,
+				maxRemovalsPerRun: 10,
+				respectQuiSeeding: false,
+				rules: [episodeCleanupRule()],
+			} as never);
+			vi.mocked(fixture.deps.prisma.serviceInstance.findMany).mockImplementation(((args: {
+				where?: { service?: string | { in?: string[] } };
+			}) => {
+				const service = args.where?.service;
+				const services = typeof service === "string" ? [service] : (service?.in ?? []);
+				if (services.includes("PLEX")) return Promise.resolve([fixture.plexInstance]);
+				if (services.includes("QUI")) return Promise.resolve([fixture.quiInstance]);
+				if (services.length > 0) return Promise.resolve([fixture.targetInstance]);
+				return Promise.resolve([fixture.targetInstance, fixture.plexInstance]);
+			}) as never);
+			setSonarrMutationRules(fixture.deps, []);
+			vi.mocked(fixture.deps.prisma.libraryCache.findMany).mockImplementation((async (args?: {
+				cursor?: unknown;
+			}) =>
+				args?.cursor
+					? []
+					: [
+							{
+								id: "cache-series",
+								instanceId: fixture.targetInstance.id,
+								arrItemId: 201,
+								itemType: "series",
+								title: fixture.series.title,
+								monitored: true,
+								hasFile: true,
+								status: "continuing",
+								sizeOnDisk: 4_003n,
+								cachedAt: new Date(),
+								data: JSON.stringify({
+									remoteIds: { tvdbId: 123, tmdbId: 456 },
+									path: fixture.series.path,
+									_arrDashboardSource: { serviceFingerprint: sonarrServiceFingerprint },
+								}),
+							},
+						]) as never);
+			const readerStart = positiveEpisodeReaderClients.length;
+			try {
+				vi.stubEnv("DATABASE_URL", "file:positive-episode-approval-test.db");
+				const result = await executeCleanupRun(fixture.deps, "user-1");
+
+				expect(result.itemsFlagged).toBe(1);
+				expect(fixture.deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
+				expect(transaction).toHaveBeenCalledOnce();
+				expect(transaction.mock.calls[0]?.[1]).toEqual({ isolationLevel: "Serializable" });
+				expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+				expect(fixture.bulkDelete).not.toHaveBeenCalled();
+				expect(fixture.deleteSeries).not.toHaveBeenCalled();
+				const positiveReads = positiveEpisodeReaderClients.slice(readerStart);
+				expect(positiveReads.slice(-2)).toEqual([rootPrisma, transactionPrisma]);
+				if (evidenceState === "changed") {
+					expect(result).toMatchObject({ status: "partial", itemsSkipped: 1 });
+					expect(transactionCreate).not.toHaveBeenCalled();
+					expect(result.details).toEqual(
+						expect.arrayContaining([expect.objectContaining({ action: "skipped" })]),
+					);
+				} else {
+					expect(result).toMatchObject({ status: "completed", itemsSkipped: 0 });
+					expect(transactionCreate).toHaveBeenCalledOnce();
+				}
+			} finally {
+				vi.unstubAllEnvs();
+				positiveEpisodeEvidence.clear();
+				positiveEpisodeEvidenceByPrisma.delete(transactionPrisma);
+			}
+		},
+	);
 
 	it("matches the exact episode path across duplicate Plex show copies", async () => {
 		const fixture = makeSonarrDeps({
