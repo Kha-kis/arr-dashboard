@@ -1,11 +1,11 @@
 {
 	"formatVersion": 1,
-	"schemaSourceSha256": "a5362c90c3bf41291f6e6db4d3a3984c29ee6011a93f1af70c7b2fe1e416bb01",
-	"applicationModelCount": 101,
+	"schemaSourceSha256": "ef5f7289d44998efdc3f33598654afc7942c0ecc06702545d25b1ecb81c6861a",
+	"applicationModelCount": 104,
 	"registry": {
 		"provider": "sqlite",
 		"version": 1,
-		"targetDigest": "216749936986954439dfa957ef409895a20bce6ffc2eef4c802d9c9d51d6e50b",
+		"targetDigest": "de1f82946d10dc11b8834afccb961c4dc2a2f8e122481a4e4efc9fe06e400761",
 		"tables": [
 			{
 				"target": {
@@ -66,6 +66,188 @@
 				},
 				"createAtom": "table:e28d5706bfe0e8a5520250b3b8d0702b7828edde420e139e7c6d486ee6d611ce",
 				"addColumnAtoms": {},
+				"addIndexAtoms": {},
+				"addForeignKeyAtoms": {}
+			},
+			{
+				"target": {
+					"name": "HuntDispatchClaim",
+					"columns": [
+						{ "name": "operationId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "incarnation", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "authorityEpoch", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{ "name": "provider", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "ownerId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "instanceId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{
+							"name": "connectionWitness",
+							"type": "TEXT",
+							"nullable": false,
+							"defaultValue": null
+						},
+						{ "name": "policyWitness", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "target", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "seriesId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "seasonNumber", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "episodeId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "phase", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "reservedAtMs", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{ "name": "markedAtMs", "type": "BIGINT", "nullable": true, "defaultValue": null },
+						{
+							"name": "acknowledgedAtMs",
+							"type": "BIGINT",
+							"nullable": true,
+							"defaultValue": null
+						},
+						{
+							"name": "providerCommandId",
+							"type": "INTEGER",
+							"nullable": true,
+							"defaultValue": null
+						},
+						{ "name": "providerStatus", "type": "TEXT", "nullable": true, "defaultValue": null }
+					],
+					"primaryKey": ["operationId"],
+					"indexes": [
+						{
+							"name": "HuntDispatchClaim_provider_episodeId_idx",
+							"unique": false,
+							"columns": ["provider", "episodeId"],
+							"predicate": null,
+							"valid": true
+						},
+						{
+							"name": "HuntDispatchClaim_provider_phase_idx",
+							"unique": false,
+							"columns": ["provider", "phase"],
+							"predicate": null,
+							"valid": true
+						},
+						{
+							"name": "HuntDispatchClaim_provider_seriesId_seasonNumber_episodeId_idx",
+							"unique": false,
+							"columns": ["provider", "seriesId", "seasonNumber", "episodeId"],
+							"predicate": null,
+							"valid": true
+						}
+					],
+					"foreignKeys": [],
+					"rowCount": 0
+				},
+				"createAtom": "table:b6286164707993754a7ad1ea903e1803d809bd3f41e43b5f3bded8defdc1aa61",
+				"addColumnAtoms": {
+					"incarnation": "column:c0054c6bf3794bc04dda8fc0a84927952be1d11afef49166d9ecae2d0bcd353b",
+					"authorityEpoch": "column:21d221d34202c30076222294e33b4550a9c7c37f7edc87787db691e7621f55bb",
+					"provider": "column:28fefce2effdd7b28bada5546492d37888fbcb2728aeb9bc808aa34d8ca2e3c0",
+					"ownerId": "column:b6f12facb69943aba4e1ffc9c9e56ca9109e5a36845cefca82577633b48a63f8",
+					"instanceId": "column:43a4bd52b492d6f41baa0921002649b801b7f40b57c06395d8ca10d693bad20c",
+					"connectionWitness": "column:b20dbed412e7206b0b315597d28b8f75b99f51dbf047c8b2b6f5a99a0300a655",
+					"policyWitness": "column:07cc70abf23637e2c428e2a60d376991055f955645b93e453ab321cb77c1b957",
+					"target": "column:617091c887fe9277cdbad039d231656f1f24103c56bdbacee5b588b8f8e2a74a",
+					"seriesId": "column:e5e60c483739070028f4d1556515fd7e5c115c40cee506dff499527124bf1e9c",
+					"seasonNumber": "column:83497e927db06a89e10cad463b971aa1d58eadfd22adbdcbb61e752f77fd8365",
+					"episodeId": "column:f58d55755ec091d747d18829c23c0580c6a09156e6b9f5a8590600e6301e0d62",
+					"phase": "column:b367225d586be836132cb735f14f260a2df11d0882e985efb1f1f6c6a384858b",
+					"reservedAtMs": "column:469748dcce2960df746e78e80aab11f925ab7c6a56648192f1931bffe96406d7",
+					"markedAtMs": "column:b839cf42083b407e4b15eaf0258a6f8eb655f75105f58fa29ea2c629166ed815",
+					"acknowledgedAtMs": "column:d88687f48c4fb8cf2237650d1fe3b635d48feef656e1ec7c77d9752ca27c3bae",
+					"providerCommandId": "column:3138391fe109a6160e1dfe7143280dcdbc22675521ccca2ba84ed72eed6bfc87",
+					"providerStatus": "column:343f02c16e388062e60a6aeffbb4b7f362ee60ac6a2be8177631ae4131979bc0"
+				},
+				"addIndexAtoms": {
+					"HuntDispatchClaim_provider_episodeId_idx": "index:9440f6d054c45ac954d378c3749fbb93b9a609b9eec7bb63abbbc1ac1d90143e",
+					"HuntDispatchClaim_provider_phase_idx": "index:7248b5530d584848e37f78bcc0de3128ba6a031c640fb05e07d810dde7b0b743",
+					"HuntDispatchClaim_provider_seriesId_seasonNumber_episodeId_idx": "index:8c0282a3ec8fb056905e30d0192bdeff2eb082dd56099650e0cc854b73498313"
+				},
+				"addForeignKeyAtoms": {}
+			},
+			{
+				"target": {
+					"name": "HuntDispatchControl",
+					"columns": [
+						{
+							"name": "id",
+							"type": "INTEGER;ROWID;AUTOINCREMENT",
+							"nullable": false,
+							"defaultValue": "1"
+						},
+						{
+							"name": "protocolVersion",
+							"type": "INTEGER",
+							"nullable": false,
+							"defaultValue": "1"
+						},
+						{ "name": "incarnation", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "state", "type": "TEXT", "nullable": false, "defaultValue": "'HELD'" },
+						{ "name": "authorityEpoch", "type": "BIGINT", "nullable": false, "defaultValue": "0" },
+						{ "name": "boundInstanceId", "type": "TEXT", "nullable": true, "defaultValue": null },
+						{
+							"name": "boundConnectionWitness",
+							"type": "TEXT",
+							"nullable": true,
+							"defaultValue": null
+						},
+						{ "name": "lastRestoreId", "type": "TEXT", "nullable": true, "defaultValue": null },
+						{ "name": "budgetUtcHour", "type": "BIGINT", "nullable": false, "defaultValue": "0" },
+						{ "name": "budgetResetAtMs", "type": "BIGINT", "nullable": true, "defaultValue": null },
+						{ "name": "reservedReads", "type": "INTEGER", "nullable": false, "defaultValue": "0" },
+						{ "name": "reservedOffers", "type": "INTEGER", "nullable": false, "defaultValue": "0" }
+					],
+					"primaryKey": ["id"],
+					"indexes": [],
+					"foreignKeys": [],
+					"rowCount": 0
+				},
+				"createAtom": "table:8f0ebfd73b922ae8c8a8c4871fe709542553a2cd34b5164cf89c02b13d198fd2",
+				"addColumnAtoms": {
+					"protocolVersion": "column:5f97a40162bedfc906324dcd75b068b5b38589cbfb4a15beb768552e6ef58884",
+					"incarnation": "column:56b958f08311598f29a8acd48b9f0b6fd70de1505fea845a4087a858fc38c188",
+					"state": "column:67d09767cb7ec182250bbba12d5d855d7c5d5438bb046c268da925d48bd0e547",
+					"authorityEpoch": "column:9673399294fe7e5d35814998074085c5901da9aff68138b5f21720711598309e",
+					"boundInstanceId": "column:a02d42ea684a3ae9d2d3258e7a34637fed493521bb93dec48aca51094f722d70",
+					"boundConnectionWitness": "column:7f91db8fbfbf1081af4074ef0e9b968c6a2a9c72407a7c13bbbd061a753d8962",
+					"lastRestoreId": "column:909d642a1b641aa7a305f0269ccf3ec2a920c644d28244a681499b43dd0271df",
+					"budgetUtcHour": "column:4236ef5040ded0377a302dedf84fc31f90e6a04552a60efd54d36521d6bbee11",
+					"budgetResetAtMs": "column:e05d5d08ea964fcd65ae270eee163103be4908f51abd7d579ed4600ace18f188",
+					"reservedReads": "column:09e4f5a123143ca857c6787cc94c04205f4c275783548b36175a52fe7651e390",
+					"reservedOffers": "column:1fe98cdc0ffb2d8e3e9e6a8b149402dca5f8a1c336c6ccfe6707a6ced7d3d448"
+				},
+				"addIndexAtoms": {},
+				"addForeignKeyAtoms": {}
+			},
+			{
+				"target": {
+					"name": "HuntDispatchCursor",
+					"columns": [
+						{ "name": "instanceId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "scope", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "seriesId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "incarnation", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "authorityEpoch", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{
+							"name": "connectionWitness",
+							"type": "TEXT",
+							"nullable": false,
+							"defaultValue": null
+						},
+						{ "name": "policyWitness", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "afterId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "throughId", "type": "INTEGER", "nullable": false, "defaultValue": null }
+					],
+					"primaryKey": ["instanceId", "scope", "seriesId"],
+					"indexes": [],
+					"foreignKeys": [],
+					"rowCount": 0
+				},
+				"createAtom": "table:085011defc89c748638ca244ea46aaa8715c6c538ae59fcf417e491994b6163c",
+				"addColumnAtoms": {
+					"incarnation": "column:2f1f85270ba3673d2b28ae5baaf0875604511112412e412ac2783e9c2b03f9fb",
+					"authorityEpoch": "column:bc1e02cfa3decb2b0bd0a53a4c110a8edd0f24c5dc60f611baf7a8d5f2e45cc4",
+					"connectionWitness": "column:38e5cb869b2203a259b07591fe577075c0c1376c8a90b594880a0cd5c461fa6e",
+					"policyWitness": "column:b4615b0d7cdf3249c3f141ce438eca16de5d42f0d34f57bbd64913804bee4949",
+					"afterId": "column:7f9fdaee5d90ac4662f0d62588628a1253aa59dc35ef3f49c99fdcd985efcf36",
+					"throughId": "column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5"
+				},
 				"addIndexAtoms": {},
 				"addForeignKeyAtoms": {}
 			},
@@ -8869,6 +9051,9 @@
 		"orderedAtomIds": [
 			"table:f74c690e809a3a7f3fb03752ccf55181dcc7ba126005b52296ea14f77b9fa4d5",
 			"table:e28d5706bfe0e8a5520250b3b8d0702b7828edde420e139e7c6d486ee6d611ce",
+			"table:b6286164707993754a7ad1ea903e1803d809bd3f41e43b5f3bded8defdc1aa61",
+			"table:8f0ebfd73b922ae8c8a8c4871fe709542553a2cd34b5164cf89c02b13d198fd2",
+			"table:085011defc89c748638ca244ea46aaa8715c6c538ae59fcf417e491994b6163c",
 			"table:f3a101e1e0d1cb7cefd2611ab0399bebf446b6fc9bc56a0b0eee2c4f0d7fd670",
 			"table:876fb817c572bd71b39f8a74affbcb0e3177ad02ae7cce7e243e008f1385d618",
 			"table:464c19fd7bd64143665eab95a9f4a3d4dd9fb2ab2a97c77dce22c0fcfe8bece9",
@@ -8970,6 +9155,40 @@
 			"table:cb027cac8188770b447bca655cfd68c6ff523b55ab35c6db3da9c4d0a479223c",
 			"table:8e4a7bab0942d42237e3bcddca3e1cb45d05d648897c982a913d191f50d07257",
 			"table:62bd1faa870a0394c688997f18eef1ad4c095a8f561c7402723f0d6e9c95c55e",
+			"column:c0054c6bf3794bc04dda8fc0a84927952be1d11afef49166d9ecae2d0bcd353b",
+			"column:21d221d34202c30076222294e33b4550a9c7c37f7edc87787db691e7621f55bb",
+			"column:28fefce2effdd7b28bada5546492d37888fbcb2728aeb9bc808aa34d8ca2e3c0",
+			"column:b6f12facb69943aba4e1ffc9c9e56ca9109e5a36845cefca82577633b48a63f8",
+			"column:43a4bd52b492d6f41baa0921002649b801b7f40b57c06395d8ca10d693bad20c",
+			"column:b20dbed412e7206b0b315597d28b8f75b99f51dbf047c8b2b6f5a99a0300a655",
+			"column:07cc70abf23637e2c428e2a60d376991055f955645b93e453ab321cb77c1b957",
+			"column:617091c887fe9277cdbad039d231656f1f24103c56bdbacee5b588b8f8e2a74a",
+			"column:e5e60c483739070028f4d1556515fd7e5c115c40cee506dff499527124bf1e9c",
+			"column:83497e927db06a89e10cad463b971aa1d58eadfd22adbdcbb61e752f77fd8365",
+			"column:f58d55755ec091d747d18829c23c0580c6a09156e6b9f5a8590600e6301e0d62",
+			"column:b367225d586be836132cb735f14f260a2df11d0882e985efb1f1f6c6a384858b",
+			"column:469748dcce2960df746e78e80aab11f925ab7c6a56648192f1931bffe96406d7",
+			"column:b839cf42083b407e4b15eaf0258a6f8eb655f75105f58fa29ea2c629166ed815",
+			"column:d88687f48c4fb8cf2237650d1fe3b635d48feef656e1ec7c77d9752ca27c3bae",
+			"column:3138391fe109a6160e1dfe7143280dcdbc22675521ccca2ba84ed72eed6bfc87",
+			"column:343f02c16e388062e60a6aeffbb4b7f362ee60ac6a2be8177631ae4131979bc0",
+			"column:5f97a40162bedfc906324dcd75b068b5b38589cbfb4a15beb768552e6ef58884",
+			"column:56b958f08311598f29a8acd48b9f0b6fd70de1505fea845a4087a858fc38c188",
+			"column:67d09767cb7ec182250bbba12d5d855d7c5d5438bb046c268da925d48bd0e547",
+			"column:9673399294fe7e5d35814998074085c5901da9aff68138b5f21720711598309e",
+			"column:a02d42ea684a3ae9d2d3258e7a34637fed493521bb93dec48aca51094f722d70",
+			"column:7f91db8fbfbf1081af4074ef0e9b968c6a2a9c72407a7c13bbbd061a753d8962",
+			"column:909d642a1b641aa7a305f0269ccf3ec2a920c644d28244a681499b43dd0271df",
+			"column:4236ef5040ded0377a302dedf84fc31f90e6a04552a60efd54d36521d6bbee11",
+			"column:e05d5d08ea964fcd65ae270eee163103be4908f51abd7d579ed4600ace18f188",
+			"column:09e4f5a123143ca857c6787cc94c04205f4c275783548b36175a52fe7651e390",
+			"column:1fe98cdc0ffb2d8e3e9e6a8b149402dca5f8a1c336c6ccfe6707a6ced7d3d448",
+			"column:2f1f85270ba3673d2b28ae5baaf0875604511112412e412ac2783e9c2b03f9fb",
+			"column:bc1e02cfa3decb2b0bd0a53a4c110a8edd0f24c5dc60f611baf7a8d5f2e45cc4",
+			"column:38e5cb869b2203a259b07591fe577075c0c1376c8a90b594880a0cd5c461fa6e",
+			"column:b4615b0d7cdf3249c3f141ce438eca16de5d42f0d34f57bbd64913804bee4949",
+			"column:7f9fdaee5d90ac4662f0d62588628a1253aa59dc35ef3f49c99fdcd985efcf36",
+			"column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5",
 			"column:cffec041e6a4ae0ba0641de011e9db972d6436c5c09266d8075ca0de17a1604c",
 			"column:038d9c411389025b7eabb9e3217084fdc647b5e77d3b92e74317536309d72b95",
 			"column:35b2618489fd3a0d69d67c2c04ded65cd33389f05b3328ccef69120d57986e84",
@@ -10121,6 +10340,9 @@
 			"column:68452123e83ea008ecda0b85895e991b0fc8293ddd0b36469d8f1550008ac9c3",
 			"column:3651ddc775da31e6243a18e0db5f29d6229f56bc790a95628d94a40f05296102",
 			"column:d180a74e168df8b1b809d6f69e553ffae4ab1c4b6770c91918707f9b189f3983",
+			"index:9440f6d054c45ac954d378c3749fbb93b9a609b9eec7bb63abbbc1ac1d90143e",
+			"index:7248b5530d584848e37f78bcc0de3128ba6a031c640fb05e07d810dde7b0b743",
+			"index:8c0282a3ec8fb056905e30d0192bdeff2eb082dd56099650e0cc854b73498313",
 			"index:72ce2da256dd5c1de12165caedad188aba723edb256e37caca876ea403da8e16",
 			"index:facefdaee2d370045ad4ed2927089f9f79563c8bf742ac03abcee338c93a9912",
 			"index:a798b7cada94c5550a277b5d256d877b11122f4dc4d934db59b5c08444214a28",
@@ -10402,6 +10624,30 @@
 			"objectName": "ArrSchemaMigrationReceipt",
 			"sql": "CREATE TABLE \"ArrSchemaMigrationReceipt\"(\"id\" TEXT NOT NULL PRIMARY KEY,\"protocolVersion\" INTEGER NOT NULL DEFAULT 1,\"registryVersion\" INTEGER NOT NULL,\"provider\" TEXT NOT NULL,\"targetDigest\" TEXT NOT NULL,\"planDigest\" TEXT NOT NULL,\"completedAt\" DATETIME NOT NULL);",
 			"sha256": "65d873f779f47f9367401a1b4327e7f386997000d911d0e8778a0e27d8f48d8f"
+		},
+		{
+			"id": "table:b6286164707993754a7ad1ea903e1803d809bd3f41e43b5f3bded8defdc1aa61",
+			"kind": "table",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "HuntDispatchClaim",
+			"sql": "CREATE TABLE \"HuntDispatchClaim\" (\n    \"operationId\" TEXT NOT NULL PRIMARY KEY,\n    \"incarnation\" TEXT NOT NULL,\n    \"authorityEpoch\" BIGINT NOT NULL,\n    \"provider\" TEXT NOT NULL,\n    \"ownerId\" TEXT NOT NULL,\n    \"instanceId\" TEXT NOT NULL,\n    \"connectionWitness\" TEXT NOT NULL,\n    \"policyWitness\" TEXT NOT NULL,\n    \"target\" TEXT NOT NULL,\n    \"seriesId\" INTEGER NOT NULL,\n    \"seasonNumber\" INTEGER NOT NULL,\n    \"episodeId\" INTEGER NOT NULL,\n    \"phase\" TEXT NOT NULL,\n    \"reservedAtMs\" BIGINT NOT NULL,\n    \"markedAtMs\" BIGINT,\n    \"acknowledgedAtMs\" BIGINT,\n    \"providerCommandId\" INTEGER,\n    \"providerStatus\" TEXT\n);",
+			"sha256": "8188de95ca2d6d29529c34293b7b1c6261ba047fa2d63d40ef5b1d2f2cd49a1e"
+		},
+		{
+			"id": "table:8f0ebfd73b922ae8c8a8c4871fe709542553a2cd34b5164cf89c02b13d198fd2",
+			"kind": "table",
+			"tableName": "HuntDispatchControl",
+			"objectName": "HuntDispatchControl",
+			"sql": "CREATE TABLE \"HuntDispatchControl\" (\n    \"id\" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT DEFAULT 1,\n    \"protocolVersion\" INTEGER NOT NULL DEFAULT 1,\n    \"incarnation\" TEXT NOT NULL,\n    \"state\" TEXT NOT NULL DEFAULT 'HELD',\n    \"authorityEpoch\" BIGINT NOT NULL DEFAULT 0,\n    \"boundInstanceId\" TEXT,\n    \"boundConnectionWitness\" TEXT,\n    \"lastRestoreId\" TEXT,\n    \"budgetUtcHour\" BIGINT NOT NULL DEFAULT 0,\n    \"budgetResetAtMs\" BIGINT,\n    \"reservedReads\" INTEGER NOT NULL DEFAULT 0,\n    \"reservedOffers\" INTEGER NOT NULL DEFAULT 0\n);",
+			"sha256": "1a68916057317207a4754d52297ba445fb6a6fd0693515ed1f739b978ce2e04b"
+		},
+		{
+			"id": "table:085011defc89c748638ca244ea46aaa8715c6c538ae59fcf417e491994b6163c",
+			"kind": "table",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "HuntDispatchCursor",
+			"sql": "CREATE TABLE \"HuntDispatchCursor\" (\n    \"instanceId\" TEXT NOT NULL,\n    \"scope\" TEXT NOT NULL,\n    \"seriesId\" INTEGER NOT NULL,\n    \"incarnation\" TEXT NOT NULL,\n    \"authorityEpoch\" BIGINT NOT NULL,\n    \"connectionWitness\" TEXT NOT NULL,\n    \"policyWitness\" TEXT NOT NULL,\n    \"afterId\" INTEGER NOT NULL,\n    \"throughId\" INTEGER NOT NULL,\n\n    PRIMARY KEY (\"instanceId\", \"scope\", \"seriesId\")\n);",
+			"sha256": "e7757bd08862b5b9e5862dfe2fd813b7209ec1ce9d9e8712e0e1852a1e06d77f"
 		},
 		{
 			"id": "table:f3a101e1e0d1cb7cefd2611ab0399bebf446b6fc9bc56a0b0eee2c4f0d7fd670",
@@ -11210,6 +11456,278 @@
 			"objectName": "webauthn_credentials",
 			"sql": "CREATE TABLE \"webauthn_credentials\" (\n    \"id\" TEXT NOT NULL PRIMARY KEY,\n    \"userId\" TEXT NOT NULL,\n    \"publicKey\" TEXT NOT NULL,\n    \"counter\" INTEGER NOT NULL DEFAULT 0,\n    \"transports\" TEXT,\n    \"backedUp\" BOOLEAN NOT NULL DEFAULT false,\n    \"friendlyName\" TEXT,\n    \"createdAt\" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    \"lastUsedAt\" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    CONSTRAINT \"webauthn_credentials_userId_fkey\" FOREIGN KEY (\"userId\") REFERENCES \"User\" (\"id\") ON DELETE CASCADE ON UPDATE CASCADE\n);",
 			"sha256": "228ccbd6821e9d6cd3f40fce850b6937eeb9a846250e23d64f245de626f17d14"
+		},
+		{
+			"id": "column:c0054c6bf3794bc04dda8fc0a84927952be1d11afef49166d9ecae2d0bcd353b",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "incarnation",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"incarnation\" TEXT NOT NULL;",
+			"sha256": "6f541c73f588c16fbced5c62b1a017c6f15d2b654e3c858c3360c5b5830bf9d1"
+		},
+		{
+			"id": "column:21d221d34202c30076222294e33b4550a9c7c37f7edc87787db691e7621f55bb",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "authorityEpoch",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"authorityEpoch\" BIGINT NOT NULL;",
+			"sha256": "6ee6b1561d2d37b6abbc849be0993e8d898b6d8ca21bd694d9b69e75ec4a4782"
+		},
+		{
+			"id": "column:28fefce2effdd7b28bada5546492d37888fbcb2728aeb9bc808aa34d8ca2e3c0",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "provider",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"provider\" TEXT NOT NULL;",
+			"sha256": "defc5e89149be4c06b8859bc14c71e92aa25df8074ac35b057421dafa24c1182"
+		},
+		{
+			"id": "column:b6f12facb69943aba4e1ffc9c9e56ca9109e5a36845cefca82577633b48a63f8",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "ownerId",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"ownerId\" TEXT NOT NULL;",
+			"sha256": "f15f573579058794a346c39693b0e115eca8a03926099dfedfae118216684c1d"
+		},
+		{
+			"id": "column:43a4bd52b492d6f41baa0921002649b801b7f40b57c06395d8ca10d693bad20c",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "instanceId",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"instanceId\" TEXT NOT NULL;",
+			"sha256": "71ef25360eba353a21ea3404340135129f379e9a5fc13f48060906a8bab4468e"
+		},
+		{
+			"id": "column:b20dbed412e7206b0b315597d28b8f75b99f51dbf047c8b2b6f5a99a0300a655",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "connectionWitness",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"connectionWitness\" TEXT NOT NULL;",
+			"sha256": "035bafdb842987853630cb2c3affe246b99841127087698af50a0351528534ad"
+		},
+		{
+			"id": "column:07cc70abf23637e2c428e2a60d376991055f955645b93e453ab321cb77c1b957",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "policyWitness",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"policyWitness\" TEXT NOT NULL;",
+			"sha256": "08b6f466dfb21d1d5d01f9199050722953df09cd64beba5fd8faea4a9a7c33c2"
+		},
+		{
+			"id": "column:617091c887fe9277cdbad039d231656f1f24103c56bdbacee5b588b8f8e2a74a",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "target",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"target\" TEXT NOT NULL;",
+			"sha256": "5e366798d23dfce27cd31f481fa45e8e948627b63358fffafaa8acd9001459fa"
+		},
+		{
+			"id": "column:e5e60c483739070028f4d1556515fd7e5c115c40cee506dff499527124bf1e9c",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "seriesId",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"seriesId\" INTEGER NOT NULL;",
+			"sha256": "630ee5a786c2311531c3595ca0d923b098fc7e328b214582e6f2f26f6d1a4ab2"
+		},
+		{
+			"id": "column:83497e927db06a89e10cad463b971aa1d58eadfd22adbdcbb61e752f77fd8365",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "seasonNumber",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"seasonNumber\" INTEGER NOT NULL;",
+			"sha256": "df55ac49e898bb4fdd5303f752b65edae0aa267ae96c762c871e856c706281d2"
+		},
+		{
+			"id": "column:f58d55755ec091d747d18829c23c0580c6a09156e6b9f5a8590600e6301e0d62",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "episodeId",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"episodeId\" INTEGER NOT NULL;",
+			"sha256": "7a9bf6e5a488244cc57e7c4e3ae1dc4b91ccf966ad90351f74e66c6578a2cbc5"
+		},
+		{
+			"id": "column:b367225d586be836132cb735f14f260a2df11d0882e985efb1f1f6c6a384858b",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "phase",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"phase\" TEXT NOT NULL;",
+			"sha256": "62fc6e06aeb3e9e6fb71d9b864b6f96bf0de017d129f92ecefeeba18f57011dc"
+		},
+		{
+			"id": "column:469748dcce2960df746e78e80aab11f925ab7c6a56648192f1931bffe96406d7",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "reservedAtMs",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"reservedAtMs\" BIGINT NOT NULL;",
+			"sha256": "a29e4a5b045f2c91defe9d64604139757acfb9e3b0c8b41c407cd75c2f47661a"
+		},
+		{
+			"id": "column:b839cf42083b407e4b15eaf0258a6f8eb655f75105f58fa29ea2c629166ed815",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "markedAtMs",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"markedAtMs\" BIGINT;",
+			"sha256": "b61fddd094ff2602ef21918d2466931686c5e88bc60bf3df200cf0408d7a875e"
+		},
+		{
+			"id": "column:d88687f48c4fb8cf2237650d1fe3b635d48feef656e1ec7c77d9752ca27c3bae",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "acknowledgedAtMs",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"acknowledgedAtMs\" BIGINT;",
+			"sha256": "0105e009411df7d1cecbbfbcc5c5e4607da68f1f634c3fa085ccb35dc39b2b01"
+		},
+		{
+			"id": "column:3138391fe109a6160e1dfe7143280dcdbc22675521ccca2ba84ed72eed6bfc87",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "providerCommandId",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"providerCommandId\" INTEGER;",
+			"sha256": "1693ad4643e9a5f15b380190fe64ccf49c86e7c7ce489bd0a8d97812a364b559"
+		},
+		{
+			"id": "column:343f02c16e388062e60a6aeffbb4b7f362ee60ac6a2be8177631ae4131979bc0",
+			"kind": "column",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "providerStatus",
+			"sql": "ALTER TABLE \"HuntDispatchClaim\" ADD COLUMN \"providerStatus\" TEXT;",
+			"sha256": "5a824da04917c713c1ff33277beea28048f13f29ff5586e5c99c7e7e813e2f7c"
+		},
+		{
+			"id": "column:5f97a40162bedfc906324dcd75b068b5b38589cbfb4a15beb768552e6ef58884",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "protocolVersion",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"protocolVersion\" INTEGER NOT NULL DEFAULT 1;",
+			"sha256": "95bb5cdfbae75cb6f6535abcc29139c8f7a146e8b89ca6179c4580b10f316914"
+		},
+		{
+			"id": "column:56b958f08311598f29a8acd48b9f0b6fd70de1505fea845a4087a858fc38c188",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "incarnation",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"incarnation\" TEXT NOT NULL;",
+			"sha256": "b7f7e99494d8c859178f4226f264cd87f37da09ccd152232d551d3d8cb9fc092"
+		},
+		{
+			"id": "column:67d09767cb7ec182250bbba12d5d855d7c5d5438bb046c268da925d48bd0e547",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "state",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"state\" TEXT NOT NULL DEFAULT 'HELD';",
+			"sha256": "6aadaed31bb65d0aedbc9d7d828b87d1951b5644add9d9f72d44cb6b2cbb754d"
+		},
+		{
+			"id": "column:9673399294fe7e5d35814998074085c5901da9aff68138b5f21720711598309e",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "authorityEpoch",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"authorityEpoch\" BIGINT NOT NULL DEFAULT 0;",
+			"sha256": "cee9a3f0e041a0b1b79c11265e840af8387c5eb67809e4c5ac31cd3e792592b6"
+		},
+		{
+			"id": "column:a02d42ea684a3ae9d2d3258e7a34637fed493521bb93dec48aca51094f722d70",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "boundInstanceId",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"boundInstanceId\" TEXT;",
+			"sha256": "be87cdadc120630027c1cc17552de3a1726b882058477f4dcc36defc96fe73b4"
+		},
+		{
+			"id": "column:7f91db8fbfbf1081af4074ef0e9b968c6a2a9c72407a7c13bbbd061a753d8962",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "boundConnectionWitness",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"boundConnectionWitness\" TEXT;",
+			"sha256": "28d685c267d3e4a9a85da056b8cb63fc42e9c55c43353eac2c3f846ee63539dc"
+		},
+		{
+			"id": "column:909d642a1b641aa7a305f0269ccf3ec2a920c644d28244a681499b43dd0271df",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "lastRestoreId",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"lastRestoreId\" TEXT;",
+			"sha256": "fa11d42d7c8b802245bd288c3345b3e03d7a825eba2a4a80443bafdf8821f1a1"
+		},
+		{
+			"id": "column:4236ef5040ded0377a302dedf84fc31f90e6a04552a60efd54d36521d6bbee11",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "budgetUtcHour",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"budgetUtcHour\" BIGINT NOT NULL DEFAULT 0;",
+			"sha256": "cb398565cafb504e596052aaaad11d19d894527f48b32f65e217885c81c9a64e"
+		},
+		{
+			"id": "column:e05d5d08ea964fcd65ae270eee163103be4908f51abd7d579ed4600ace18f188",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "budgetResetAtMs",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"budgetResetAtMs\" BIGINT;",
+			"sha256": "7a8accdae42239b97858ca2631b28d97e32bf6aa44e89f046032b1f21367ea08"
+		},
+		{
+			"id": "column:09e4f5a123143ca857c6787cc94c04205f4c275783548b36175a52fe7651e390",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "reservedReads",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"reservedReads\" INTEGER NOT NULL DEFAULT 0;",
+			"sha256": "1e352e17d8a4ce30801910b98bbc3eeacbc6b0609edc16b9ffcdecf0c68ced11"
+		},
+		{
+			"id": "column:1fe98cdc0ffb2d8e3e9e6a8b149402dca5f8a1c336c6ccfe6707a6ced7d3d448",
+			"kind": "column",
+			"tableName": "HuntDispatchControl",
+			"objectName": "reservedOffers",
+			"sql": "ALTER TABLE \"HuntDispatchControl\" ADD COLUMN \"reservedOffers\" INTEGER NOT NULL DEFAULT 0;",
+			"sha256": "bc3b4ec902ababc81ce356ced776718c6ff2b8df602b5a40c20477039353e423"
+		},
+		{
+			"id": "column:2f1f85270ba3673d2b28ae5baaf0875604511112412e412ac2783e9c2b03f9fb",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "incarnation",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"incarnation\" TEXT NOT NULL;",
+			"sha256": "2ba379ada930f7414a18c8b18892e52b5707865e1d3081a9812eb5360df5e2d2"
+		},
+		{
+			"id": "column:bc1e02cfa3decb2b0bd0a53a4c110a8edd0f24c5dc60f611baf7a8d5f2e45cc4",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "authorityEpoch",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"authorityEpoch\" BIGINT NOT NULL;",
+			"sha256": "6ead7a1fcfaa2ff040f737ada5ad2fee9cd71831988ec037f81bf63d61ae08da"
+		},
+		{
+			"id": "column:38e5cb869b2203a259b07591fe577075c0c1376c8a90b594880a0cd5c461fa6e",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "connectionWitness",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"connectionWitness\" TEXT NOT NULL;",
+			"sha256": "b994283b5c2d05f6a312745f2d1252d29d2a7a5de6beb29192927145584011a7"
+		},
+		{
+			"id": "column:b4615b0d7cdf3249c3f141ce438eca16de5d42f0d34f57bbd64913804bee4949",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "policyWitness",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"policyWitness\" TEXT NOT NULL;",
+			"sha256": "d633bce4f38a18e3e9412c5801f69eca9fe3b878e82f5168ce586b26e6410794"
+		},
+		{
+			"id": "column:7f9fdaee5d90ac4662f0d62588628a1253aa59dc35ef3f49c99fdcd985efcf36",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "afterId",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"afterId\" INTEGER NOT NULL;",
+			"sha256": "2a940606ce80ac9d50773af30b8aa57e6a0259e8463c5a7d4f81ec25d8ab67c3"
+		},
+		{
+			"id": "column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5",
+			"kind": "column",
+			"tableName": "HuntDispatchCursor",
+			"objectName": "throughId",
+			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"throughId\" INTEGER NOT NULL;",
+			"sha256": "e078630a74da7007c5fca8388c60a4bb816dbc220a9744a7bdf5d9ccd12d3182"
 		},
 		{
 			"id": "column:cffec041e6a4ae0ba0641de011e9db972d6436c5c09266d8075ca0de17a1604c",
@@ -20420,6 +20938,30 @@
 			"sha256": "720101426cc38aafc8243fc8b4352c3d0cb29eb7ebce278b8403fc258b34a172"
 		},
 		{
+			"id": "index:9440f6d054c45ac954d378c3749fbb93b9a609b9eec7bb63abbbc1ac1d90143e",
+			"kind": "index",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "HuntDispatchClaim_provider_episodeId_idx",
+			"sql": "CREATE INDEX \"HuntDispatchClaim_provider_episodeId_idx\" ON \"HuntDispatchClaim\"(\"provider\", \"episodeId\");",
+			"sha256": "be5e369630f76f0c23aa026d45c6ef42ba0bdeb87bb1960470abce01a4514cec"
+		},
+		{
+			"id": "index:7248b5530d584848e37f78bcc0de3128ba6a031c640fb05e07d810dde7b0b743",
+			"kind": "index",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "HuntDispatchClaim_provider_phase_idx",
+			"sql": "CREATE INDEX \"HuntDispatchClaim_provider_phase_idx\" ON \"HuntDispatchClaim\"(\"provider\", \"phase\");",
+			"sha256": "a3c8145ab4473490739a728d909fb80388efdd5c1d8bfe224fc7443c2f9707e1"
+		},
+		{
+			"id": "index:8c0282a3ec8fb056905e30d0192bdeff2eb082dd56099650e0cc854b73498313",
+			"kind": "index",
+			"tableName": "HuntDispatchClaim",
+			"objectName": "HuntDispatchClaim_provider_seriesId_seasonNumber_episodeId_idx",
+			"sql": "CREATE INDEX \"HuntDispatchClaim_provider_seriesId_seasonNumber_episodeId_idx\" ON \"HuntDispatchClaim\"(\"provider\", \"seriesId\", \"seasonNumber\", \"episodeId\");",
+			"sha256": "9bc3946d702fbbe3df8c7d51d114dd2786c8c00a4082f95653313d08eaa480db"
+		},
+		{
 			"id": "index:72ce2da256dd5c1de12165caedad188aba723edb256e37caca876ea403da8e16",
 			"kind": "index",
 			"tableName": "NotificationOutboxDelivery",
@@ -22308,5 +22850,5 @@
 			"sha256": "fcb23de07ba77082669e52425fd198c6f7ac46314db598894c3a4fff7ee960ab"
 		}
 	],
-	"sqlSha256": "1346c3bd12b1101cc1383b78c7a3a3fd27d8eb2c39298cb222f72a7de48672b0"
+	"sqlSha256": "65f26ca80d7542c634e31d21428a8eb3d4c797cedd02f0886a01445a115267db"
 }

@@ -48,12 +48,13 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 			prisma: {
 				huntConfig: {
 					findMany: vi.fn().mockResolvedValue([]),
+					findUnique: vi.fn(),
 					update: vi.fn().mockResolvedValue({}),
 				},
 				huntLog: {
 					findMany: vi.fn().mockResolvedValue([]),
 					updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-					create: vi.fn(),
+					create: vi.fn().mockResolvedValue({ id: "hunt-log" }),
 					update: vi.fn(),
 				},
 			} as any,
@@ -80,6 +81,56 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 		(getHuntingScheduler() as any).inFlightTick = null;
 		(getHuntingScheduler() as any).skippedTicksWhileBusy = 0;
 	});
+
+	it.each([
+		{
+			name: "a newer persisted interval",
+			instanceId: "interval-changed-instance",
+			freshConfig: (now: number) => ({
+				lastMissingHunt: new Date(now - 30 * 60_000),
+				missingIntervalMins: 60,
+			}),
+		},
+		{
+			name: "a newer persisted last-run time",
+			instanceId: "last-run-changed-instance",
+			freshConfig: (now: number) => ({
+				lastMissingHunt: new Date(now - 5 * 60_000),
+				missingIntervalMins: 15,
+			}),
+		},
+	])(
+		"declines a stale scheduled decision when $name is no longer due",
+		async ({ freshConfig, instanceId }) => {
+			const scheduler = getHuntingScheduler() as any;
+			const now = Date.now();
+			const staleConfig = {
+				id: "config-1",
+				instanceId,
+				instance: { id: instanceId, service: "RADARR" },
+				huntMissingEnabled: true,
+				huntUpgradesEnabled: false,
+				apiCallsThisHour: 0,
+				hourlyApiCap: 10,
+				lastMissingHunt: new Date(now - 30 * 60_000),
+				missingIntervalMins: 15,
+			};
+			const currentConfig = { ...staleConfig, ...freshConfig(now) };
+			const huntConfig = (mockApp as any).prisma.huntConfig;
+			huntConfig.findMany
+				.mockResolvedValueOnce([]) // No legacy counter reset is due.
+				.mockResolvedValueOnce([staleConfig]); // The scheduled snapshot says due.
+			huntConfig.findUnique.mockResolvedValue(currentConfig);
+
+			await scheduler.processScheduledHunts();
+
+			expect(huntConfig.findUnique).toHaveBeenCalledWith({
+				where: { instanceId },
+				include: { instance: true },
+			});
+			expect((mockApp as any).prisma.huntLog.create).not.toHaveBeenCalled();
+		},
+	);
 
 	it("skips a second tick while the first is still in flight", async () => {
 		const scheduler = getHuntingScheduler() as any;
@@ -174,6 +225,151 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 			expect.objectContaining({ skippedSinceLastRun: expect.any(Number) }),
 			expect.stringContaining("resuming normal cadence"),
 		);
+	});
+
+	it("Stop fences a due scheduled hunt while the config lookup is pending", async () => {
+		const scheduler = getHuntingScheduler() as any;
+		if (vi.isMockFunction(scheduler.processScheduledHunts))
+			scheduler.processScheduledHunts.mockRestore();
+		const dueConfig = {
+			instanceId: "delayed-scheduled-instance",
+			instance: { service: "RADARR" },
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: false,
+			apiCallsThisHour: 0,
+			hourlyApiCap: 10,
+			lastMissingHunt: null,
+			missingIntervalMins: 1,
+		};
+		let resolveConfigs!: (value: unknown) => void;
+		const configs = new Promise((resolve) => {
+			resolveConfigs = resolve;
+		});
+		const findMany = vi.fn().mockResolvedValueOnce([]).mockReturnValueOnce(configs);
+		(mockApp as any).prisma.huntConfig.findMany = findMany;
+		const runHunt = vi.spyOn(scheduler, "runHunt").mockResolvedValue(undefined);
+
+		scheduler.start(mockApp as FastifyInstance);
+		scheduler.runTickIfIdle();
+		await vi.waitFor(() => expect(findMany).toHaveBeenCalledTimes(2));
+
+		scheduler.stop();
+		resolveConfigs([dueConfig]);
+		await scheduler.inFlightTick;
+
+		expect(runHunt).not.toHaveBeenCalled();
+	});
+
+	it("a tick started before Stop then Start cannot admit from its delayed lookup", async () => {
+		const scheduler = getHuntingScheduler() as any;
+		if (vi.isMockFunction(scheduler.processScheduledHunts))
+			scheduler.processScheduledHunts.mockRestore();
+		const dueConfig = {
+			instanceId: "old-scheduled-instance",
+			instance: { service: "RADARR" },
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: false,
+			apiCallsThisHour: 0,
+			hourlyApiCap: 10,
+			lastMissingHunt: null,
+			missingIntervalMins: 1,
+		};
+		let resolveConfigs!: (value: unknown) => void;
+		const configs = new Promise((resolve) => {
+			resolveConfigs = resolve;
+		});
+		const findMany = vi
+			.fn()
+			.mockResolvedValueOnce([])
+			.mockReturnValueOnce(configs)
+			.mockResolvedValueOnce([])
+			.mockResolvedValueOnce([dueConfig]);
+		(mockApp as any).prisma.huntConfig.findMany = findMany;
+		const runHunt = vi.spyOn(scheduler, "runHunt").mockResolvedValue(undefined);
+
+		scheduler.start(mockApp as FastifyInstance);
+		scheduler.runTickIfIdle();
+		await vi.waitFor(() => expect(findMany).toHaveBeenCalledTimes(2));
+
+		scheduler.stop();
+		scheduler.start(mockApp as FastifyInstance);
+		resolveConfigs([dueConfig]);
+		await scheduler.inFlightTick;
+
+		expect(runHunt).not.toHaveBeenCalled();
+		scheduler.runTickIfIdle();
+		await vi.waitFor(() => expect(runHunt).toHaveBeenCalledTimes(1));
+		await scheduler.inFlightTick;
+		expect(runHunt).toHaveBeenCalledWith("old-scheduled-instance", "missing");
+	});
+
+	it("Stop preserves a scheduled hunt already admitted before it", async () => {
+		const scheduler = getHuntingScheduler() as any;
+		if (vi.isMockFunction(scheduler.processScheduledHunts))
+			scheduler.processScheduledHunts.mockRestore();
+		const dueConfig = {
+			instanceId: "admitted-scheduled-instance",
+			instance: { service: "RADARR" },
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: false,
+			apiCallsThisHour: 0,
+			hourlyApiCap: 10,
+			lastMissingHunt: null,
+			missingIntervalMins: 1,
+		};
+		let releaseHunt!: () => void;
+		const hunt = new Promise<void>((resolve) => {
+			releaseHunt = resolve;
+		});
+		const findMany = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([dueConfig]);
+		(mockApp as any).prisma.huntConfig.findMany = findMany;
+		const runHunt = vi.spyOn(scheduler, "runHunt").mockReturnValue(hunt);
+
+		scheduler.start(mockApp as FastifyInstance);
+		scheduler.runTickIfIdle();
+		await vi.waitFor(() => expect(runHunt).toHaveBeenCalledTimes(1));
+		scheduler.stop();
+
+		expect(runHunt).toHaveBeenCalledWith("admitted-scheduled-instance", "missing");
+		expect(scheduler.inFlightTick).not.toBeNull();
+		releaseHunt();
+		await scheduler.inFlightTick;
+	});
+
+	it("Stop during admitted Missing fences a due Upgrade for the same config", async () => {
+		const scheduler = getHuntingScheduler() as any;
+		if (vi.isMockFunction(scheduler.processScheduledHunts))
+			scheduler.processScheduledHunts.mockRestore();
+		const dueConfig = {
+			instanceId: "dual-due-scheduled-instance",
+			instance: { service: "RADARR" },
+			huntMissingEnabled: true,
+			huntUpgradesEnabled: true,
+			apiCallsThisHour: 0,
+			hourlyApiCap: 10,
+			lastMissingHunt: null,
+			lastUpgradeHunt: null,
+			missingIntervalMins: 1,
+			upgradeIntervalMins: 1,
+		};
+		let releaseMissing!: () => void;
+		const missingHunt = new Promise<void>((resolve) => {
+			releaseMissing = resolve;
+		});
+		const findMany = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([dueConfig]);
+		(mockApp as any).prisma.huntConfig.findMany = findMany;
+		const runHunt = vi.spyOn(scheduler, "runHunt").mockReturnValue(missingHunt);
+
+		scheduler.start(mockApp as FastifyInstance);
+		scheduler.runTickIfIdle();
+		await vi.waitFor(() => expect(runHunt).toHaveBeenCalledTimes(1));
+		expect(runHunt).toHaveBeenCalledWith("dual-due-scheduled-instance", "missing");
+
+		scheduler.stop();
+		releaseMissing();
+		await scheduler.inFlightTick;
+
+		expect(runHunt).toHaveBeenCalledTimes(1);
 	});
 
 	it("clears in-flight state even if the tick throws", async () => {

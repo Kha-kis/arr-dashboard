@@ -155,6 +155,8 @@ function createMockPrisma() {
 	const prisma = {
 		$executeRaw: vi.fn().mockResolvedValue(1),
 		searchGrabClaim: { findFirst: vi.fn().mockResolvedValue(null) },
+		huntDispatchControl: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+		huntDispatchClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 		arrImportOperation: {
 			findFirst: vi.fn().mockResolvedValue(null),
 			count: vi.fn().mockResolvedValue(0),
@@ -617,9 +619,8 @@ describe("PUT /services/:id", () => {
 	});
 
 	it("advances ARR generation when credential identity changes", async () => {
-		mockRequireInstance.mockResolvedValue(
-			makeInstance({ service: "SONARR", encryptedApiKey: "old-encrypted-key" }),
-		);
+		const existing = makeInstance({ service: "SONARR", encryptedApiKey: "old-encrypted-key" });
+		mockRequireInstance.mockResolvedValue(existing);
 		mockBuildUpdateData.mockReturnValue({
 			encryptedApiKey: "new-encrypted-key",
 			encryptionIv: "new-iv",
@@ -627,9 +628,9 @@ describe("PUT /services/:id", () => {
 		vi.mocked((app as any).arrClientFactory.createConnectionCredentialIdentity).mockImplementation(
 			(candidate: { encryptedApiKey: string }) => candidate.encryptedApiKey,
 		);
-		mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-			makeInstance({ service: "SONARR", encryptedApiKey: "new-encrypted-key" }),
-		);
+		mockPrisma.serviceInstance.findFirst
+			.mockResolvedValueOnce(existing)
+			.mockResolvedValue(makeInstance({ service: "SONARR", encryptedApiKey: "new-encrypted-key" }));
 
 		const res = await injectAuthenticated("PUT", "/services/inst-1", {
 			body: { apiKey: "different-api-key" },
@@ -763,15 +764,19 @@ describe("PUT /services/:id", () => {
 	it.each(["SONARR", "RADARR", "PROWLARR", "LIDARR", "READARR"] as const)(
 		"does not rotate or clear %s for a normalized-equivalent URL",
 		async (service) => {
-			mockRequireInstance.mockResolvedValue(
-				makeInstance({ service, baseUrl: `http://${service.toLowerCase()}.test:8989` }),
-			);
+			const existing = makeInstance({
+				service,
+				baseUrl: `http://${service.toLowerCase()}.test:8989`,
+			});
+			mockRequireInstance.mockResolvedValue(existing);
 			mockBuildUpdateData.mockReturnValue({
 				baseUrl: `http://${service.toLowerCase()}.test:8989/`,
 			});
-			mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-				makeInstance({ service, baseUrl: `http://${service.toLowerCase()}.test:8989/` }),
-			);
+			mockPrisma.serviceInstance.findFirst
+				.mockResolvedValueOnce(existing)
+				.mockResolvedValue(
+					makeInstance({ service, baseUrl: `http://${service.toLowerCase()}.test:8989/` }),
+				);
 
 			const res = await injectAuthenticated("PUT", "/services/inst-1", {
 				body: { baseUrl: `http://${service.toLowerCase()}.test:8989/` },
@@ -795,11 +800,12 @@ describe("PUT /services/:id", () => {
 	] as const)(
 		"clears outgoing History state for %s to %s transitions",
 		async (existingService, targetService) => {
-			mockRequireInstance.mockResolvedValue(makeInstance({ service: existingService }));
+			const existing = makeInstance({ service: existingService });
+			mockRequireInstance.mockResolvedValue(existing);
 			mockBuildUpdateData.mockReturnValue({ service: targetService });
-			mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-				makeInstance({ service: targetService }),
-			);
+			mockPrisma.serviceInstance.findFirst
+				.mockResolvedValueOnce(existing)
+				.mockResolvedValue(makeInstance({ service: targetService }));
 
 			const res = await injectAuthenticated("PUT", "/services/inst-1", {
 				body: { service: targetService.toLowerCase() },
@@ -817,13 +823,12 @@ describe("PUT /services/:id", () => {
 	);
 
 	it("does not broaden provider-cache cleanup for a History-only URL change", async () => {
-		mockRequireInstance.mockResolvedValue(
-			makeInstance({ service: "SONARR", baseUrl: "http://sonarr.test:8989" }),
-		);
+		const existing = makeInstance({ service: "SONARR", baseUrl: "http://sonarr.test:8989" });
+		mockRequireInstance.mockResolvedValue(existing);
 		mockBuildUpdateData.mockReturnValue({ baseUrl: "http://sonarr.test:9999" });
-		mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-			makeInstance({ service: "SONARR", baseUrl: "http://sonarr.test:9999" }),
-		);
+		mockPrisma.serviceInstance.findFirst
+			.mockResolvedValueOnce(existing)
+			.mockResolvedValue(makeInstance({ service: "SONARR", baseUrl: "http://sonarr.test:9999" }));
 
 		const res = await injectAuthenticated("PUT", "/services/inst-1", {
 			body: { baseUrl: "http://sonarr.test:9999" },
@@ -1316,6 +1321,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source, survivor]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 		mockPrisma.templateQualityProfileMapping.findMany.mockResolvedValue([
 			{
 				id: "mapping-source",
@@ -1387,6 +1393,7 @@ describe("DELETE /services/:id", () => {
 			});
 			mockRequireInstance.mockResolvedValue(source);
 			mockPrisma.serviceInstance.findMany.mockResolvedValue([source, survivor]);
+			mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 			mockPrisma.instanceQualityProfileOverride.findMany.mockResolvedValue([
 				{
 					id: "intent-1",
@@ -1402,6 +1409,7 @@ describe("DELETE /services/:id", () => {
 			const res = await injectAuthenticated("DELETE", "/services/inst-1");
 
 			expect(res.statusCode).toBe(409);
+			expect(res.json().message).toContain("unresolved score intent");
 			expect(mockPrisma.templateQualityProfileMapping.updateMany).not.toHaveBeenCalled();
 			expect(mockPrisma.instanceQualityProfileOverride.updateMany).not.toHaveBeenCalled();
 			expect(mockPrisma.serviceInstance.delete).not.toHaveBeenCalled();
@@ -1417,6 +1425,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 		mockPrisma.templateQualityProfileMapping.findMany.mockResolvedValue([
 			{
 				id: "mapping-source",
@@ -1434,6 +1443,7 @@ describe("DELETE /services/:id", () => {
 		const res = await injectAuthenticated("DELETE", "/services/inst-1");
 
 		expect(res.statusCode).toBe(409);
+		expect(res.json().message).toContain("no single exact surviving ARR alias");
 		expect(mockPrisma.templateQualityProfileMapping.updateMany).not.toHaveBeenCalled();
 		expect(mockPrisma.serviceInstance.delete).not.toHaveBeenCalled();
 	});
@@ -1451,6 +1461,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source, distinct]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 
 		const res = await injectAuthenticated("DELETE", "/services/inst-1");
 
@@ -1474,6 +1485,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source, distinct]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 		mockPrisma.templateQualityProfileMapping.findMany.mockResolvedValue([
 			{
 				id: "mapping-source",
@@ -1494,6 +1506,7 @@ describe("DELETE /services/:id", () => {
 		const res = await injectAuthenticated("DELETE", "/services/inst-1");
 
 		expect(res.statusCode).toBe(409);
+		expect(res.json().message).toContain("no single exact surviving ARR alias");
 		expect(mockPrisma.templateQualityProfileMapping.updateMany).not.toHaveBeenCalled();
 		expect(mockPrisma.serviceInstance.delete).not.toHaveBeenCalled();
 	});
@@ -1513,6 +1526,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source, survivor]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 		mockPrisma.templateQualityProfileMapping.findMany.mockResolvedValue([
 			{
 				id: "mapping-source",
@@ -1599,6 +1613,7 @@ describe("DELETE /services/:id", () => {
 		});
 		mockRequireInstance.mockResolvedValue(source);
 		mockPrisma.serviceInstance.findMany.mockResolvedValue([source, otherUserAlias]);
+		mockPrisma.serviceInstance.findFirst.mockResolvedValueOnce(source);
 
 		const res = await injectAuthenticated("DELETE", "/services/inst-1");
 

@@ -151,7 +151,10 @@ export const ModelName = {
   SearchGrabClaim: 'SearchGrabClaim',
   QuiActionLog: 'QuiActionLog',
   QuiActionClaim: 'QuiActionClaim',
-  QuiEventLog: 'QuiEventLog'
+  QuiEventLog: 'QuiEventLog',
+  HuntDispatchControl: 'HuntDispatchControl',
+  HuntDispatchCursor: 'HuntDispatchCursor',
+  HuntDispatchClaim: 'HuntDispatchClaim'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -2116,6 +2119,63 @@ export const QuiEventLogScalarFieldEnum = {
 } as const
 
 export type QuiEventLogScalarFieldEnum = (typeof QuiEventLogScalarFieldEnum)[keyof typeof QuiEventLogScalarFieldEnum]
+
+
+export const HuntDispatchControlScalarFieldEnum = {
+  id: 'id',
+  protocolVersion: 'protocolVersion',
+  incarnation: 'incarnation',
+  state: 'state',
+  authorityEpoch: 'authorityEpoch',
+  boundInstanceId: 'boundInstanceId',
+  boundConnectionWitness: 'boundConnectionWitness',
+  lastRestoreId: 'lastRestoreId',
+  budgetUtcHour: 'budgetUtcHour',
+  budgetResetAtMs: 'budgetResetAtMs',
+  reservedReads: 'reservedReads',
+  reservedOffers: 'reservedOffers'
+} as const
+
+export type HuntDispatchControlScalarFieldEnum = (typeof HuntDispatchControlScalarFieldEnum)[keyof typeof HuntDispatchControlScalarFieldEnum]
+
+
+export const HuntDispatchCursorScalarFieldEnum = {
+  instanceId: 'instanceId',
+  scope: 'scope',
+  seriesId: 'seriesId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  afterId: 'afterId',
+  throughId: 'throughId'
+} as const
+
+export type HuntDispatchCursorScalarFieldEnum = (typeof HuntDispatchCursorScalarFieldEnum)[keyof typeof HuntDispatchCursorScalarFieldEnum]
+
+
+export const HuntDispatchClaimScalarFieldEnum = {
+  operationId: 'operationId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  provider: 'provider',
+  ownerId: 'ownerId',
+  instanceId: 'instanceId',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  target: 'target',
+  seriesId: 'seriesId',
+  seasonNumber: 'seasonNumber',
+  episodeId: 'episodeId',
+  phase: 'phase',
+  reservedAtMs: 'reservedAtMs',
+  markedAtMs: 'markedAtMs',
+  acknowledgedAtMs: 'acknowledgedAtMs',
+  providerCommandId: 'providerCommandId',
+  providerStatus: 'providerStatus'
+} as const
+
+export type HuntDispatchClaimScalarFieldEnum = (typeof HuntDispatchClaimScalarFieldEnum)[keyof typeof HuntDispatchClaimScalarFieldEnum]
 
 
 export const SortOrder = {

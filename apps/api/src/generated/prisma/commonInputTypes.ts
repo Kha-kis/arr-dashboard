@@ -476,6 +476,101 @@ export type JsonWithAggregatesFilterBase<$PrismaModel = never> = {
   _max?: Prisma.NestedJsonFilter<$PrismaModel>
 }
 
+export type EnumHuntDispatchStateFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchState | Prisma.EnumHuntDispatchStateFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchState[]
+  notIn?: $Enums.HuntDispatchState[]
+  not?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel> | $Enums.HuntDispatchState
+}
+
+export type BigIntNullableFilter<$PrismaModel = never> = {
+  equals?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel> | null
+  in?: bigint[] | number[] | null
+  notIn?: bigint[] | number[] | null
+  lt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  lte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  not?: Prisma.NestedBigIntNullableFilter<$PrismaModel> | bigint | number | null
+}
+
+export type EnumHuntDispatchStateWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchState | Prisma.EnumHuntDispatchStateFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchState[]
+  notIn?: $Enums.HuntDispatchState[]
+  not?: Prisma.NestedEnumHuntDispatchStateWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchState
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel>
+}
+
+export type BigIntNullableWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel> | null
+  in?: bigint[] | number[] | null
+  notIn?: bigint[] | number[] | null
+  lt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  lte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  not?: Prisma.NestedBigIntNullableWithAggregatesFilter<$PrismaModel> | bigint | number | null
+  _count?: Prisma.NestedIntNullableFilter<$PrismaModel>
+  _avg?: Prisma.NestedFloatNullableFilter<$PrismaModel>
+  _sum?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+  _min?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+  _max?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+}
+
+export type EnumHuntDispatchCursorScopeFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchCursorScope | Prisma.EnumHuntDispatchCursorScopeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchCursorScope[]
+  notIn?: $Enums.HuntDispatchCursorScope[]
+  not?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel> | $Enums.HuntDispatchCursorScope
+}
+
+export type EnumHuntDispatchCursorScopeWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchCursorScope | Prisma.EnumHuntDispatchCursorScopeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchCursorScope[]
+  notIn?: $Enums.HuntDispatchCursorScope[]
+  not?: Prisma.NestedEnumHuntDispatchCursorScopeWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchCursorScope
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel>
+}
+
+export type EnumHuntDispatchTargetFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchTarget | Prisma.EnumHuntDispatchTargetFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchTarget[]
+  notIn?: $Enums.HuntDispatchTarget[]
+  not?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel> | $Enums.HuntDispatchTarget
+}
+
+export type EnumHuntDispatchPhaseFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchPhase | Prisma.EnumHuntDispatchPhaseFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchPhase[]
+  notIn?: $Enums.HuntDispatchPhase[]
+  not?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel> | $Enums.HuntDispatchPhase
+}
+
+export type EnumHuntDispatchTargetWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchTarget | Prisma.EnumHuntDispatchTargetFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchTarget[]
+  notIn?: $Enums.HuntDispatchTarget[]
+  not?: Prisma.NestedEnumHuntDispatchTargetWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchTarget
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel>
+}
+
+export type EnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchPhase | Prisma.EnumHuntDispatchPhaseFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchPhase[]
+  notIn?: $Enums.HuntDispatchPhase[]
+  not?: Prisma.NestedEnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchPhase
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
+}
+
 export type NestedIntFilter<$PrismaModel = never> = {
   equals?: number | Prisma.IntFieldRefInput<$PrismaModel>
   in?: number[]
@@ -887,6 +982,101 @@ export type NestedJsonFilterBase<$PrismaModel = never> = {
   array_starts_with?: runtime.InputJsonValue | Prisma.JsonFieldRefInput<$PrismaModel> | null
   array_ends_with?: runtime.InputJsonValue | Prisma.JsonFieldRefInput<$PrismaModel> | null
   not?: runtime.InputJsonValue | Prisma.JsonFieldRefInput<$PrismaModel> | Prisma.JsonNullValueFilter
+}
+
+export type NestedEnumHuntDispatchStateFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchState | Prisma.EnumHuntDispatchStateFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchState[]
+  notIn?: $Enums.HuntDispatchState[]
+  not?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel> | $Enums.HuntDispatchState
+}
+
+export type NestedBigIntNullableFilter<$PrismaModel = never> = {
+  equals?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel> | null
+  in?: bigint[] | number[] | null
+  notIn?: bigint[] | number[] | null
+  lt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  lte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  not?: Prisma.NestedBigIntNullableFilter<$PrismaModel> | bigint | number | null
+}
+
+export type NestedEnumHuntDispatchStateWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchState | Prisma.EnumHuntDispatchStateFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchState[]
+  notIn?: $Enums.HuntDispatchState[]
+  not?: Prisma.NestedEnumHuntDispatchStateWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchState
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchStateFilter<$PrismaModel>
+}
+
+export type NestedBigIntNullableWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel> | null
+  in?: bigint[] | number[] | null
+  notIn?: bigint[] | number[] | null
+  lt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  lte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gt?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  gte?: bigint | number | Prisma.BigIntFieldRefInput<$PrismaModel>
+  not?: Prisma.NestedBigIntNullableWithAggregatesFilter<$PrismaModel> | bigint | number | null
+  _count?: Prisma.NestedIntNullableFilter<$PrismaModel>
+  _avg?: Prisma.NestedFloatNullableFilter<$PrismaModel>
+  _sum?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+  _min?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+  _max?: Prisma.NestedBigIntNullableFilter<$PrismaModel>
+}
+
+export type NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchCursorScope | Prisma.EnumHuntDispatchCursorScopeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchCursorScope[]
+  notIn?: $Enums.HuntDispatchCursorScope[]
+  not?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel> | $Enums.HuntDispatchCursorScope
+}
+
+export type NestedEnumHuntDispatchCursorScopeWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchCursorScope | Prisma.EnumHuntDispatchCursorScopeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchCursorScope[]
+  notIn?: $Enums.HuntDispatchCursorScope[]
+  not?: Prisma.NestedEnumHuntDispatchCursorScopeWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchCursorScope
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchCursorScopeFilter<$PrismaModel>
+}
+
+export type NestedEnumHuntDispatchTargetFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchTarget | Prisma.EnumHuntDispatchTargetFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchTarget[]
+  notIn?: $Enums.HuntDispatchTarget[]
+  not?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel> | $Enums.HuntDispatchTarget
+}
+
+export type NestedEnumHuntDispatchPhaseFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchPhase | Prisma.EnumHuntDispatchPhaseFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchPhase[]
+  notIn?: $Enums.HuntDispatchPhase[]
+  not?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel> | $Enums.HuntDispatchPhase
+}
+
+export type NestedEnumHuntDispatchTargetWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchTarget | Prisma.EnumHuntDispatchTargetFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchTarget[]
+  notIn?: $Enums.HuntDispatchTarget[]
+  not?: Prisma.NestedEnumHuntDispatchTargetWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchTarget
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchTargetFilter<$PrismaModel>
+}
+
+export type NestedEnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntDispatchPhase | Prisma.EnumHuntDispatchPhaseFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntDispatchPhase[]
+  notIn?: $Enums.HuntDispatchPhase[]
+  not?: Prisma.NestedEnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel> | $Enums.HuntDispatchPhase
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
 }
 
 

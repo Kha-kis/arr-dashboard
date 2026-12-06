@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiRequest } from "../../../lib/api-client/base";
+import { huntingKeys } from "../../../lib/query-keys";
 
 interface TriggerHuntResponse {
 	message: string;
@@ -39,7 +40,13 @@ export function useManualHunt() {
 		mutationFn: ({ instanceId, type }: { instanceId: string; type: "missing" | "upgrade" }) =>
 			triggerHunt(instanceId, type),
 		onSuccess: () => {
-			void queryClient.invalidateQueries({ queryKey: ["hunting"] });
+			void queryClient.invalidateQueries({ queryKey: huntingKeys.all });
+		},
+		onError: (error) => {
+			if (error instanceof ApiError && error.status === 429) {
+				// A withheld first attempt can start the durable quiet window.
+				void queryClient.invalidateQueries({ queryKey: huntingKeys.status });
+			}
 		},
 	});
 

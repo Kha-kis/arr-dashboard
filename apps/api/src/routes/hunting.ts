@@ -19,6 +19,7 @@ import {
 } from "../lib/hunting/constants.js";
 import { getHuntingScheduler } from "../lib/hunting/scheduler.js";
 import { cleanupOldSearchHistory } from "../lib/hunting/search-history.js";
+import { getSonarrMissingAvailability } from "../lib/hunting/sonarr-missing-run.js";
 import {
 	observeWantedCoverage,
 	wantedCoverageUnavailable,
@@ -82,6 +83,10 @@ const huntConfigUpdateSchema = z.object({
 	researchAfterDays: z.number().int().min(0).max(MAX_RESEARCH_AFTER_DAYS).optional(),
 });
 
+const huntTriggerSchema = z
+	.object({ type: z.enum(["missing", "upgrade"]).default("missing") })
+	.default({ type: "missing" });
+
 const huntConfigCreateSchema = z.object({
 	instanceId: z.string().min(1),
 });
@@ -141,24 +146,36 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		const scheduler = getHuntingScheduler();
 
-		const instanceStatuses = instances.map((inst) => {
-			const config = inst.huntConfig;
-			const todayStats = logsMap.get(inst.id);
+		const instanceStatuses = await Promise.all(
+			instances.map(async (inst) => {
+				const config = inst.huntConfig;
+				const todayStats = logsMap.get(inst.id);
+				const missingPauseReason = getHuntingSearchPauseReason(inst.service, "missing");
+				const upgradePauseReason = getHuntingSearchPauseReason(inst.service, "upgrade");
+				const availability =
+					!missingPauseReason && inst.service === "SONARR" && config
+						? await getSonarrMissingAvailability(app, { id: inst.id, userId }, false)
+						: null;
 
-			return {
-				instanceId: inst.id,
-				instanceName: inst.label,
-				service: toServiceLabel(inst.service),
-				huntMissingEnabled: config?.huntMissingEnabled ?? false,
-				huntUpgradesEnabled: config?.huntUpgradesEnabled ?? false,
-				lastMissingHunt: config?.lastMissingHunt?.toISOString() ?? null,
-				lastUpgradeHunt: config?.lastUpgradeHunt?.toISOString() ?? null,
-				searchesToday: todayStats?.itemsSearched ?? 0,
-				itemsFoundToday: todayStats?.itemsFound ?? 0,
-				apiCallsThisHour: config?.apiCallsThisHour ?? 0,
-				hourlyApiCap: config?.hourlyApiCap ?? 100,
-			};
-		});
+				return {
+					instanceId: inst.id,
+					instanceName: inst.label,
+					service: toServiceLabel(inst.service),
+					huntMissingEnabled: config?.huntMissingEnabled ?? false,
+					huntUpgradesEnabled: config?.huntUpgradesEnabled ?? false,
+					lastMissingHunt: config?.lastMissingHunt?.toISOString() ?? null,
+					lastUpgradeHunt: config?.lastUpgradeHunt?.toISOString() ?? null,
+					searchesToday: todayStats?.itemsSearched ?? 0,
+					itemsFoundToday: todayStats?.itemsFound ?? 0,
+					apiCallsThisHour: availability ? availability.used : (config?.apiCallsThisHour ?? 0),
+					missingPauseReason: missingPauseReason ?? undefined,
+					upgradePauseReason: upgradePauseReason ?? undefined,
+					missingHoldReason: availability?.reason,
+					nextMissingEligibleAt: availability?.nextEligibleAt,
+					hourlyApiCap: config?.hourlyApiCap ?? 100,
+				};
+			}),
+		);
 
 		return reply.send({
 			schedulerRunning: scheduler.isRunning(),
@@ -255,11 +272,22 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 			return reply.status(404).send({ error: "Hunt config not found for this instance" });
 		}
 
-		const config = await app.prisma.huntConfig.update({
-			where: { instanceId },
-			data,
-			include: { instance: true },
-		});
+		const config = await app.prisma.$transaction(
+			async (tx) => {
+				// Sonarr enters transport under this parent lock. Settings stay
+				// editable after entry, including while a prior claim is held.
+				await tx.huntDispatchControl.updateMany({
+					where: { id: 1 },
+					data: { authorityEpoch: { increment: 0n } },
+				});
+				return await tx.huntConfig.update({
+					where: { instanceId, instance: { userId } },
+					data,
+					include: { instance: true },
+				});
+			},
+			{ isolationLevel: "Serializable" },
+		);
 
 		return reply.send({
 			...config,
@@ -365,6 +393,7 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 	// Manual hunt trigger (with cooldown enforcement)
 	app.post("/hunting/trigger/:instanceId", async (request, reply) => {
 		const { instanceId } = validateRequest(instanceIdParams, request.params);
+		const { type: huntType } = validateRequest(huntTriggerSchema, request.body);
 		const userId = request.currentUser!.id;
 
 		const instance = await requireInstance(app, userId, instanceId, { huntConfig: true });
@@ -373,15 +402,22 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 			return reply.status(404).send({ error: "Hunt config not found for this instance" });
 		}
 
-		const pauseReason = getHuntingSearchPauseReason();
+		const pauseReason = getHuntingSearchPauseReason(instance.service, huntType);
 		if (pauseReason) return reply.status(503).send({ message: pauseReason, queued: false });
-
-		const body = (request.body || {}) as Record<string, unknown>;
-		const huntType = body.type === "upgrade" ? "upgrade" : "missing";
+		if (instance.service === "SONARR" && huntType === "missing") {
+			const availability = await getSonarrMissingAvailability(app, instance, true);
+			if (availability.reason) {
+				return reply.status(429).send({
+					message: availability.reason,
+					nextEligibleAt: availability.nextEligibleAt,
+					queued: false,
+				});
+			}
+		}
 
 		// Trigger hunt with cooldown check
 		const scheduler = getHuntingScheduler();
-		const result = scheduler.triggerManualHunt(instanceId, huntType);
+		const result = scheduler.triggerManualHunt(instanceId, huntType, instance.service);
 
 		if (!result.queued) {
 			// Return 429 Too Many Requests with cooldown message
