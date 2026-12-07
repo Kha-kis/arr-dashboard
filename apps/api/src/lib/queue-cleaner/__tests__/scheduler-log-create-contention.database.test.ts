@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,10 +67,27 @@ async function closeProvider(server: Server): Promise<void> {
 	await closed;
 }
 
+function createCanonicalScenarioDirectory(): string {
+	const directory = mkdtempSync(join(tmpdir(), "arr-qc-log-create-contention-"));
+	try {
+		return realpathSync(directory);
+	} catch (error) {
+		try {
+			rmSync(directory, { recursive: true, force: true });
+		} catch (cleanupError) {
+			throw new AggregateError(
+				[error, cleanupError],
+				"Scenario temp directory canonicalization and cleanup failed",
+			);
+		}
+		throw error;
+	}
+}
+
 type ScenarioOptions = { mode: "DELETE" | "WAL"; injectLock: boolean };
 
 async function runScheduledCreateScenario({ mode, injectLock }: ScenarioOptions): Promise<void> {
-	const directory = mkdtempSync(join(tmpdir(), "arr-qc-log-create-contention-"));
+	const directory = createCanonicalScenarioDirectory();
 	const path = join(directory, "fixture.db");
 	const databaseUrl = `file:${path}`;
 	const scheduler = getQueueCleanerScheduler();
