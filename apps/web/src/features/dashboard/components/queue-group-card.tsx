@@ -88,7 +88,6 @@ export const QueueGroupCard = ({
 				downloadClient: undefined,
 				indexer: undefined,
 				size: undefined,
-				customFormatScore: undefined,
 			}
 		: ({} as QueueItem);
 
