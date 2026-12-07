@@ -38,16 +38,13 @@ import {
 import { buildLibraryItem } from "../library/library-item-builder.js";
 import { isMonitoringResourceForTarget } from "../library/monitoring-confirmation.js";
 import {
-	captureUnmonitorCachePreimage,
-	publishConfirmedUnmonitor,
-} from "./unmonitor-cache-publication.js";
-import type {
-	AvailablePlexInstanceEvidence,
-	AvailablePlexPolicyEvidence,
-	PlexInstanceEvidence,
-	PlexPolicyScanEvidence,
+	type AvailablePlexInstanceEvidence,
+	type AvailablePlexPolicyEvidence,
+	type PlexAuthorityPrisma,
+	PlexAuthorityService,
+	type PlexInstanceEvidence,
+	type PlexPolicyScanEvidence,
 } from "../plex/plex-authority-service.js";
-import { PlexAuthorityService } from "../plex/plex-authority-service.js";
 import {
 	collectPlexCacheLiveEvidence,
 	type PlexCacheSnapshotRow,
@@ -91,7 +88,6 @@ import {
 	withTargetWatchReadBudget,
 } from "./additional-target-watch-policy.js";
 import { arrPolicyEvidenceFromRaw } from "./arr-policy-evidence.js";
-import { publishSonarrEpisodeDeletion } from "./episode-cache-publication.js";
 import {
 	approvalRecordToAuditSnapshot,
 	cleanupAuditEnabled,
@@ -116,6 +112,7 @@ import {
 	renewCleanupRunLease,
 	startCleanupRunLease,
 } from "./cleanup-run-lease.js";
+import { publishSonarrEpisodeDeletion } from "./episode-cache-publication.js";
 import {
 	type EpisodeCleanupCandidate,
 	type EpisodePlexWatchEvidence,
@@ -209,6 +206,10 @@ import type {
 	WatchSourceFamily,
 } from "./types.js";
 import { type ListMembershipKey, listMembershipKey } from "./types.js";
+import {
+	captureUnmonitorCachePreimage,
+	publishConfirmedUnmonitor,
+} from "./unmonitor-cache-publication.js";
 
 export {
 	acquireCleanupRunLease,
@@ -349,7 +350,7 @@ function hasOnlyAuthoritativePlexEntries(
 
 function cleanupPlexAuthority(
 	deps: CleanupExecutorDeps,
-	prisma: CleanupExecutorDeps["prisma"] = deps.prisma,
+	prisma: PlexAuthorityPrisma = deps.prisma,
 ): PlexAuthorityService {
 	return new PlexAuthorityService({
 		prisma,
@@ -1034,10 +1035,11 @@ async function revalidateBoundedPositiveEpisodeAuthority(
 	deps: CleanupExecutorDeps,
 	authority: BoundedPositiveEpisodeAuthority,
 	now = new Date(),
+	prisma: PlexAuthorityPrisma = deps.prisma,
 ): Promise<boolean> {
 	const { watchProof } = authority;
 	const proof = watchProof.positiveProof;
-	const current = await cleanupPlexAuthority(deps).readPositiveEpisodeEvidence({
+	const current = await cleanupPlexAuthority(deps, prisma).readPositiveEpisodeEvidence({
 		userId: authority.userId,
 		instanceId: watchProof.plexInstanceId,
 		now,
@@ -1145,15 +1147,12 @@ async function createApprovalWithProviderCacheAuthority(
 				}
 			}
 			if (boundedPositiveAuthority) {
-				const transactionDeps = {
-					...deps,
-					prisma: tx as unknown as CleanupExecutorDeps["prisma"],
-				};
 				if (
 					!(await revalidateBoundedPositiveEpisodeAuthority(
-						transactionDeps,
+						deps,
 						boundedPositiveAuthority,
 						transactionNow,
+						tx,
 					))
 				) {
 					throw new ProviderCacheAuthorityChangedError();

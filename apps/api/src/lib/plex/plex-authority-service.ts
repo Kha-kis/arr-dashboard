@@ -417,7 +417,7 @@ export async function settlePlexAuthorityWindow(input: {
 	}
 }
 
-type PlexAuthorityPrisma = Pick<
+export type PlexAuthorityPrisma = Pick<
 	PrismaClientInstance,
 	| "serviceInstance"
 	| "cacheRefreshStatus"
