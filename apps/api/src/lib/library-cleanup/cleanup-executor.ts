@@ -38,16 +38,13 @@ import {
 import { buildLibraryItem } from "../library/library-item-builder.js";
 import { isMonitoringResourceForTarget } from "../library/monitoring-confirmation.js";
 import {
-	captureUnmonitorCachePreimage,
-	publishConfirmedUnmonitor,
-} from "./unmonitor-cache-publication.js";
-import type {
-	AvailablePlexInstanceEvidence,
-	AvailablePlexPolicyEvidence,
-	PlexInstanceEvidence,
-	PlexPolicyScanEvidence,
+	type AvailablePlexInstanceEvidence,
+	type AvailablePlexPolicyEvidence,
+	type PlexAuthorityPrisma,
+	PlexAuthorityService,
+	type PlexInstanceEvidence,
+	type PlexPolicyScanEvidence,
 } from "../plex/plex-authority-service.js";
-import { PlexAuthorityService } from "../plex/plex-authority-service.js";
 import {
 	collectPlexCacheLiveEvidence,
 	type PlexCacheSnapshotRow,
@@ -91,7 +88,6 @@ import {
 	withTargetWatchReadBudget,
 } from "./additional-target-watch-policy.js";
 import { arrPolicyEvidenceFromRaw } from "./arr-policy-evidence.js";
-import { publishSonarrEpisodeDeletion } from "./episode-cache-publication.js";
 import {
 	approvalRecordToAuditSnapshot,
 	cleanupAuditEnabled,
@@ -105,6 +101,7 @@ import {
 	withCleanupOperationGuard,
 	withExclusiveCleanupOperationGuard,
 } from "./cleanup-maintenance-gate.js";
+import { buildDetail, buildSelectedPreviewDetail } from "./cleanup-result-details.js";
 import {
 	acquireCleanupRunLease,
 	CLEANUP_RUN_LEASE_MS,
@@ -115,6 +112,7 @@ import {
 	renewCleanupRunLease,
 	startCleanupRunLease,
 } from "./cleanup-run-lease.js";
+import { publishSonarrEpisodeDeletion } from "./episode-cache-publication.js";
 import {
 	type EpisodeCleanupCandidate,
 	type EpisodePlexWatchEvidence,
@@ -208,6 +206,10 @@ import type {
 	WatchSourceFamily,
 } from "./types.js";
 import { type ListMembershipKey, listMembershipKey } from "./types.js";
+import {
+	captureUnmonitorCachePreimage,
+	publishConfirmedUnmonitor,
+} from "./unmonitor-cache-publication.js";
 
 export {
 	acquireCleanupRunLease,
@@ -348,7 +350,7 @@ function hasOnlyAuthoritativePlexEntries(
 
 function cleanupPlexAuthority(
 	deps: CleanupExecutorDeps,
-	prisma: CleanupExecutorDeps["prisma"] = deps.prisma,
+	prisma: PlexAuthorityPrisma = deps.prisma,
 ): PlexAuthorityService {
 	return new PlexAuthorityService({
 		prisma,
@@ -1033,10 +1035,11 @@ async function revalidateBoundedPositiveEpisodeAuthority(
 	deps: CleanupExecutorDeps,
 	authority: BoundedPositiveEpisodeAuthority,
 	now = new Date(),
+	prisma: PlexAuthorityPrisma = deps.prisma,
 ): Promise<boolean> {
 	const { watchProof } = authority;
 	const proof = watchProof.positiveProof;
-	const current = await cleanupPlexAuthority(deps).readPositiveEpisodeEvidence({
+	const current = await cleanupPlexAuthority(deps, prisma).readPositiveEpisodeEvidence({
 		userId: authority.userId,
 		instanceId: watchProof.plexInstanceId,
 		now,
@@ -1144,15 +1147,12 @@ async function createApprovalWithProviderCacheAuthority(
 				}
 			}
 			if (boundedPositiveAuthority) {
-				const transactionDeps = {
-					...deps,
-					prisma: tx as unknown as CleanupExecutorDeps["prisma"],
-				};
 				if (
 					!(await revalidateBoundedPositiveEpisodeAuthority(
-						transactionDeps,
+						deps,
 						boundedPositiveAuthority,
 						transactionNow,
+						tx,
 					))
 				) {
 					throw new ProviderCacheAuthorityChangedError();
@@ -1674,45 +1674,6 @@ export function buildDedupOrClauses(
 		clauses.push({ status: "rejected", reviewedAt: { gt: cutoff } });
 	}
 	return clauses;
-}
-
-function buildDetail(
-	item: FlaggedItem,
-	action: DetailAction,
-	reasonOverride?: string,
-	identity?: {
-		actionId?: string;
-		approvalId?: string;
-		auditCorrelationId?: string;
-		auditPrepared?: boolean;
-		mutationAttempted?: boolean;
-		durableStateRecordingFailed?: boolean;
-	},
-): CleanupRunResult["details"][number] {
-	return {
-		...identity,
-		instanceId: item.cacheItem.instanceId,
-		arrItemId: item.cacheItem.arrItemId,
-		// Keep the legacy title field series-scoped for API compatibility.
-		// Episode identity is carried in the structured fields below.
-		title: item.cacheItem.title,
-		seriesTitle: item.episodeTarget?.seriesTitle,
-		episodeTitle: item.episodeTarget?.episodeTitle,
-		ruleId: item.match.ruleId,
-		rule: item.match.ruleName,
-		reason: reasonOverride ?? item.match.reason,
-		action,
-		intendedAction: item.match.action,
-		itemType: item.cacheItem.itemType,
-		targetScope: item.episodeTarget ? "episode" : "series",
-		arrEpisodeId: item.episodeTarget?.arrEpisodeId,
-		seasonNumber: item.episodeTarget?.seasonNumber,
-		episodeNumber: item.episodeTarget?.episodeNumber,
-		episodeFileId: item.episodeTarget?.episodeFileId,
-		sizeOnDisk: item.cacheItem.sizeOnDisk.toString(),
-		year: item.cacheItem.year,
-		rating: item.rating,
-	};
 }
 
 function retryEpisodeFileId(approval: LibraryCleanupApproval): number | undefined {
@@ -2640,11 +2601,7 @@ function buildDirectSelectionPreviewDetails(
 	for (const { value: item } of state.plan.selectedFresh) {
 		if (details.length >= limit) break;
 		const safetyReason = sharedPlexBlocks.get(cleanupDeleteTargetKey(flaggedDeleteTarget(item)));
-		details.push({
-			...buildDetail(item, safetyReason ? "skipped" : item.match.action, safetyReason),
-			previewDisposition: safetyReason ? "blocked" : "selected",
-			plannedAction: item.match.action,
-		});
+		details.push(buildSelectedPreviewDetail(item, safetyReason));
 	}
 	for (const decision of state.plan.decisions) {
 		if (details.length >= limit) break;
@@ -2806,11 +2763,7 @@ async function executeCleanupPreviewWithBudget(
 					const safetyReason = sharedPlexBlocks.get(
 						cleanupDeleteTargetKey(flaggedDeleteTarget(item)),
 					);
-					return {
-						...buildDetail(item, safetyReason ? "skipped" : item.match.action, safetyReason),
-						previewDisposition: safetyReason ? ("blocked" as const) : ("selected" as const),
-						plannedAction: item.match.action,
-					};
+					return buildSelectedPreviewDetail(item, safetyReason);
 				}),
 				...details,
 			].slice(0, CLEANUP_DETAIL_LIMIT);
@@ -2953,11 +2906,7 @@ async function executeConfiguredCleanupDryRun(
 					const safetyReason = sharedPlexBlocks.get(
 						cleanupDeleteTargetKey(flaggedDeleteTarget(item)),
 					);
-					return {
-						...buildDetail(item, safetyReason ? "skipped" : item.match.action, safetyReason),
-						previewDisposition: safetyReason ? ("blocked" as const) : ("selected" as const),
-						plannedAction: item.match.action,
-					};
+					return buildSelectedPreviewDetail(item, safetyReason);
 				}),
 				...selectionDetails,
 			];

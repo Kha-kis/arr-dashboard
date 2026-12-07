@@ -580,10 +580,19 @@ class QueueCleanerScheduler {
 
 		const now = new Date();
 
-		const configs = await this.app.prisma.queueCleanerConfig.findMany({
-			where: { enabled: true },
-			include: { instance: true },
-		});
+		const configs = await this.app.prisma.queueCleanerConfig
+			.findMany({
+				where: { enabled: true },
+				include: { instance: true },
+			})
+			.catch((error: unknown) => {
+				log.error(
+					{ err: error, stage: "enabled-config-read" },
+					"Queue Cleaner scheduled configuration read failed",
+				);
+				// Keep the tick's health summary useful without exposing database details.
+				throw new Error("Queue Cleaner scheduled configuration read failed", { cause: error });
+			});
 
 		if (this.shuttingDown) return;
 		const dueConfigs = configs.filter((config) => {
@@ -647,10 +656,18 @@ class QueueCleanerScheduler {
 
 		const startTime = Date.now();
 
-		const config = await app.prisma.queueCleanerConfig.findUnique({
-			where: { instanceId },
-			include: { instance: true },
-		});
+		const config = await app.prisma.queueCleanerConfig
+			.findUnique({
+				where: { instanceId },
+				include: { instance: true },
+			})
+			.catch((error: unknown) => {
+				log.error(
+					{ err: error, instanceId, stage: "instance-config-read" },
+					"Queue Cleaner instance configuration read failed",
+				);
+				throw new Error("Queue Cleaner instance configuration read failed", { cause: error });
+			});
 
 		if (!config) {
 			log.error({ instanceId }, "No queue cleaner config found for instance - clean skipped");
@@ -680,13 +697,21 @@ class QueueCleanerScheduler {
 		}
 
 		// Create log entry
-		const logEntry = await app.prisma.queueCleanerLog.create({
-			data: {
-				instanceId,
-				status: "running",
-				isDryRun: config.dryRunMode,
-			},
-		});
+		const logEntry = await app.prisma.queueCleanerLog
+			.create({
+				data: {
+					instanceId,
+					status: "running",
+					isDryRun: config.dryRunMode,
+				},
+			})
+			.catch((error: unknown) => {
+				log.error(
+					{ err: error, instanceId, stage: "running-activity-create" },
+					"Queue Cleaner running Activity creation failed",
+				);
+				throw new Error("Queue Cleaner running Activity creation failed", { cause: error });
+			});
 
 		let exceededReportingDeadline = false;
 		let sqliteResultPending = false;

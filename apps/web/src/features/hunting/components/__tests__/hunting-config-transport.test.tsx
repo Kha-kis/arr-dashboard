@@ -209,6 +209,28 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
+	it("explains that zero disables only the numeric limit and preserves Sonarr overlap checks", async () => {
+		configs = [structuredClone(baseConfig)];
+		show(<HuntingConfig />);
+		expect(
+			await screen.findByText(
+				"Pause when the active queue reaches this count. Set 0 to disable the count limit. Sonarr Missing still checks queued and awaiting-import work.",
+			),
+		).toBeVisible();
+
+		const threshold = screen.getByLabelText("Queue Threshold");
+		fireEvent.change(threshold, { target: { value: "0" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+		await screen.findByText("Settings saved");
+		expect(writes()).toEqual([
+			expect.objectContaining({
+				url: "/api/hunting/configs/source-b",
+				method: "PATCH",
+				body: expect.objectContaining({ queueThreshold: 0 }),
+			}),
+		]);
+	});
+
 	it("disables Save when pristine or reverted and follows a fresh config while pristine", async () => {
 		configs = [structuredClone(baseConfig)];
 		const { client } = show(<HuntingConfig />);

@@ -332,7 +332,13 @@ async function boot(
 								OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }],
 								apiCallsResetAt: { lt: now },
 							},
-							select: { id: true, apiCallsResetAt: true },
+							select: {
+								id: true,
+								apiCallsResetAt: true,
+								huntMissingEnabled: true,
+								huntUpgradesEnabled: true,
+								instance: { select: { service: true } },
+							},
 						}
 					: {
 							where: { OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }] },

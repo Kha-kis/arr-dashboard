@@ -497,7 +497,10 @@ export const ModelName = {
   SearchGrabClaim: 'SearchGrabClaim',
   QuiActionLog: 'QuiActionLog',
   QuiActionClaim: 'QuiActionClaim',
-  QuiEventLog: 'QuiEventLog'
+  QuiEventLog: 'QuiEventLog',
+  HuntDispatchControl: 'HuntDispatchControl',
+  HuntDispatchCursor: 'HuntDispatchCursor',
+  HuntDispatchClaim: 'HuntDispatchClaim'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -513,7 +516,7 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
     omit: GlobalOmitOptions
   }
   meta: {
-    modelProps: "restoreRuntimeControl" | "sqliteRestoreStorageBinding" | "user" | "session" | "serviceTag" | "serviceInstance" | "historyObservation" | "historySourceStatus" | "historyCollectionLease" | "inodeIndexCache" | "serviceInstanceTag" | "oIDCProvider" | "oIDCAccount" | "webAuthnCredential" | "backupSettings" | "systemSettings" | "trashCache" | "trashTemplate" | "trashSyncHistory" | "trashBackup" | "trashSyncSchedule" | "trashSettings" | "templateQualityProfileMapping" | "instanceQualityProfileOverride" | "templateDeploymentHistory" | "standaloneCFDeployment" | "qualitySizeMapping" | "huntConfig" | "huntLog" | "huntSearchHistory" | "libraryCache" | "episodeFileCache" | "librarySyncStatus" | "dashboardStatisticsSnapshot" | "userCustomFormat" | "queueCleanerConfig" | "queueCleanerLog" | "queueCleanerStrike" | "queueCleanerImportReceipt" | "arrImportOperation" | "arrImportFileProof" | "arrImportSourceClaim" | "libraryCleanupConfig" | "libraryCleanupRule" | "libraryCleanupApproval" | "libraryCleanupMediaServerScan" | "libraryCleanupMediaServerScanLease" | "libraryCleanupLog" | "libraryCleanupAuditEvent" | "notificationChannel" | "notificationSubscription" | "notificationLog" | "notificationOutboxEvent" | "notificationOutboxDelivery" | "vapidKeys" | "notificationRule" | "notificationAggregationConfig" | "plexCache" | "plexGenerationTarget" | "plexEpisodeCache" | "jellyfinCache" | "jellyfinEpisodeCache" | "jellyfinEpisodeGenerationRow" | "jellyfinEpisodeGenerationShowReceipt" | "jellyfinEpisodePreparation" | "jellyfinNativeWatchPublication" | "jellyfinNativeWatchScopeReceipt" | "jellyfinNativeWatchRow" | "jellyfinPositiveWatchRow" | "tautulliCache" | "cacheRefreshStatus" | "providerObservationRun" | "providerNativeInventoryRun" | "providerNativeInventoryPass" | "providerNativeInventoryPageReceipt" | "providerNativeInventorySeenItem" | "providerNativeInventoryStageItem" | "providerNativeInventorySnapshot" | "providerNativeInventoryItem" | "providerObservationUnit" | "plexEpisodeObservationStage" | "jellyfinEpisodeObservationStage" | "jellyfinEpisodeObservationExclusion" | "sessionSnapshot" | "namingConfig" | "namingDeployHistory" | "seerrActionLog" | "labelSyncRule" | "labelSyncMutationAttempt" | "autoTagRule" | "tmdbListCache" | "traktListCache" | "listCacheRefreshStatus" | "quiObservationPublication" | "quiTorrentObservation" | "quiActivityLog" | "searchGrabAttempt" | "searchGrabClaim" | "quiActionLog" | "quiActionClaim" | "quiEventLog"
+    modelProps: "restoreRuntimeControl" | "sqliteRestoreStorageBinding" | "user" | "session" | "serviceTag" | "serviceInstance" | "historyObservation" | "historySourceStatus" | "historyCollectionLease" | "inodeIndexCache" | "serviceInstanceTag" | "oIDCProvider" | "oIDCAccount" | "webAuthnCredential" | "backupSettings" | "systemSettings" | "trashCache" | "trashTemplate" | "trashSyncHistory" | "trashBackup" | "trashSyncSchedule" | "trashSettings" | "templateQualityProfileMapping" | "instanceQualityProfileOverride" | "templateDeploymentHistory" | "standaloneCFDeployment" | "qualitySizeMapping" | "huntConfig" | "huntLog" | "huntSearchHistory" | "libraryCache" | "episodeFileCache" | "librarySyncStatus" | "dashboardStatisticsSnapshot" | "userCustomFormat" | "queueCleanerConfig" | "queueCleanerLog" | "queueCleanerStrike" | "queueCleanerImportReceipt" | "arrImportOperation" | "arrImportFileProof" | "arrImportSourceClaim" | "libraryCleanupConfig" | "libraryCleanupRule" | "libraryCleanupApproval" | "libraryCleanupMediaServerScan" | "libraryCleanupMediaServerScanLease" | "libraryCleanupLog" | "libraryCleanupAuditEvent" | "notificationChannel" | "notificationSubscription" | "notificationLog" | "notificationOutboxEvent" | "notificationOutboxDelivery" | "vapidKeys" | "notificationRule" | "notificationAggregationConfig" | "plexCache" | "plexGenerationTarget" | "plexEpisodeCache" | "jellyfinCache" | "jellyfinEpisodeCache" | "jellyfinEpisodeGenerationRow" | "jellyfinEpisodeGenerationShowReceipt" | "jellyfinEpisodePreparation" | "jellyfinNativeWatchPublication" | "jellyfinNativeWatchScopeReceipt" | "jellyfinNativeWatchRow" | "jellyfinPositiveWatchRow" | "tautulliCache" | "cacheRefreshStatus" | "providerObservationRun" | "providerNativeInventoryRun" | "providerNativeInventoryPass" | "providerNativeInventoryPageReceipt" | "providerNativeInventorySeenItem" | "providerNativeInventoryStageItem" | "providerNativeInventorySnapshot" | "providerNativeInventoryItem" | "providerObservationUnit" | "plexEpisodeObservationStage" | "jellyfinEpisodeObservationStage" | "jellyfinEpisodeObservationExclusion" | "sessionSnapshot" | "namingConfig" | "namingDeployHistory" | "seerrActionLog" | "labelSyncRule" | "labelSyncMutationAttempt" | "autoTagRule" | "tmdbListCache" | "traktListCache" | "listCacheRefreshStatus" | "quiObservationPublication" | "quiTorrentObservation" | "quiActivityLog" | "searchGrabAttempt" | "searchGrabClaim" | "quiActionLog" | "quiActionClaim" | "quiEventLog" | "huntDispatchControl" | "huntDispatchCursor" | "huntDispatchClaim"
     txIsolationLevel: TransactionIsolationLevel
   }
   model: {
@@ -7991,6 +7994,228 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
         }
       }
     }
+    HuntDispatchControl: {
+      payload: Prisma.$HuntDispatchControlPayload<ExtArgs>
+      fields: Prisma.HuntDispatchControlFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.HuntDispatchControlFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.HuntDispatchControlFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        findFirst: {
+          args: Prisma.HuntDispatchControlFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.HuntDispatchControlFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        findMany: {
+          args: Prisma.HuntDispatchControlFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>[]
+        }
+        create: {
+          args: Prisma.HuntDispatchControlCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        createMany: {
+          args: Prisma.HuntDispatchControlCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.HuntDispatchControlCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>[]
+        }
+        delete: {
+          args: Prisma.HuntDispatchControlDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        update: {
+          args: Prisma.HuntDispatchControlUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        deleteMany: {
+          args: Prisma.HuntDispatchControlDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.HuntDispatchControlUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.HuntDispatchControlUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>[]
+        }
+        upsert: {
+          args: Prisma.HuntDispatchControlUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchControlPayload>
+        }
+        aggregate: {
+          args: Prisma.HuntDispatchControlAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateHuntDispatchControl>
+        }
+        groupBy: {
+          args: Prisma.HuntDispatchControlGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchControlGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.HuntDispatchControlCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchControlCountAggregateOutputType> | number
+        }
+      }
+    }
+    HuntDispatchCursor: {
+      payload: Prisma.$HuntDispatchCursorPayload<ExtArgs>
+      fields: Prisma.HuntDispatchCursorFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.HuntDispatchCursorFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.HuntDispatchCursorFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        findFirst: {
+          args: Prisma.HuntDispatchCursorFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.HuntDispatchCursorFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        findMany: {
+          args: Prisma.HuntDispatchCursorFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>[]
+        }
+        create: {
+          args: Prisma.HuntDispatchCursorCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        createMany: {
+          args: Prisma.HuntDispatchCursorCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.HuntDispatchCursorCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>[]
+        }
+        delete: {
+          args: Prisma.HuntDispatchCursorDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        update: {
+          args: Prisma.HuntDispatchCursorUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        deleteMany: {
+          args: Prisma.HuntDispatchCursorDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.HuntDispatchCursorUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.HuntDispatchCursorUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>[]
+        }
+        upsert: {
+          args: Prisma.HuntDispatchCursorUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchCursorPayload>
+        }
+        aggregate: {
+          args: Prisma.HuntDispatchCursorAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateHuntDispatchCursor>
+        }
+        groupBy: {
+          args: Prisma.HuntDispatchCursorGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchCursorGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.HuntDispatchCursorCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchCursorCountAggregateOutputType> | number
+        }
+      }
+    }
+    HuntDispatchClaim: {
+      payload: Prisma.$HuntDispatchClaimPayload<ExtArgs>
+      fields: Prisma.HuntDispatchClaimFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.HuntDispatchClaimFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.HuntDispatchClaimFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        findFirst: {
+          args: Prisma.HuntDispatchClaimFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.HuntDispatchClaimFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        findMany: {
+          args: Prisma.HuntDispatchClaimFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>[]
+        }
+        create: {
+          args: Prisma.HuntDispatchClaimCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        createMany: {
+          args: Prisma.HuntDispatchClaimCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.HuntDispatchClaimCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>[]
+        }
+        delete: {
+          args: Prisma.HuntDispatchClaimDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        update: {
+          args: Prisma.HuntDispatchClaimUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        deleteMany: {
+          args: Prisma.HuntDispatchClaimDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.HuntDispatchClaimUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.HuntDispatchClaimUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>[]
+        }
+        upsert: {
+          args: Prisma.HuntDispatchClaimUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntDispatchClaimPayload>
+        }
+        aggregate: {
+          args: Prisma.HuntDispatchClaimAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateHuntDispatchClaim>
+        }
+        groupBy: {
+          args: Prisma.HuntDispatchClaimGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchClaimGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.HuntDispatchClaimCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntDispatchClaimCountAggregateOutputType> | number
+        }
+      }
+    }
   }
 } & {
   other: {
@@ -9978,6 +10203,63 @@ export const QuiEventLogScalarFieldEnum = {
 export type QuiEventLogScalarFieldEnum = (typeof QuiEventLogScalarFieldEnum)[keyof typeof QuiEventLogScalarFieldEnum]
 
 
+export const HuntDispatchControlScalarFieldEnum = {
+  id: 'id',
+  protocolVersion: 'protocolVersion',
+  incarnation: 'incarnation',
+  state: 'state',
+  authorityEpoch: 'authorityEpoch',
+  boundInstanceId: 'boundInstanceId',
+  boundConnectionWitness: 'boundConnectionWitness',
+  lastRestoreId: 'lastRestoreId',
+  budgetUtcHour: 'budgetUtcHour',
+  budgetResetAtMs: 'budgetResetAtMs',
+  reservedReads: 'reservedReads',
+  reservedOffers: 'reservedOffers'
+} as const
+
+export type HuntDispatchControlScalarFieldEnum = (typeof HuntDispatchControlScalarFieldEnum)[keyof typeof HuntDispatchControlScalarFieldEnum]
+
+
+export const HuntDispatchCursorScalarFieldEnum = {
+  instanceId: 'instanceId',
+  scope: 'scope',
+  seriesId: 'seriesId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  afterId: 'afterId',
+  throughId: 'throughId'
+} as const
+
+export type HuntDispatchCursorScalarFieldEnum = (typeof HuntDispatchCursorScalarFieldEnum)[keyof typeof HuntDispatchCursorScalarFieldEnum]
+
+
+export const HuntDispatchClaimScalarFieldEnum = {
+  operationId: 'operationId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  provider: 'provider',
+  ownerId: 'ownerId',
+  instanceId: 'instanceId',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  target: 'target',
+  seriesId: 'seriesId',
+  seasonNumber: 'seasonNumber',
+  episodeId: 'episodeId',
+  phase: 'phase',
+  reservedAtMs: 'reservedAtMs',
+  markedAtMs: 'markedAtMs',
+  acknowledgedAtMs: 'acknowledgedAtMs',
+  providerCommandId: 'providerCommandId',
+  providerStatus: 'providerStatus'
+} as const
+
+export type HuntDispatchClaimScalarFieldEnum = (typeof HuntDispatchClaimScalarFieldEnum)[keyof typeof HuntDispatchClaimScalarFieldEnum]
+
+
 export const SortOrder = {
   asc: 'asc',
   desc: 'desc'
@@ -10127,6 +10409,34 @@ export type JsonFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'J
  * Reference to a field of type 'QueryMode'
  */
 export type EnumQueryModeFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'QueryMode'>
+    
+
+
+/**
+ * Reference to a field of type 'HuntDispatchState'
+ */
+export type EnumHuntDispatchStateFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntDispatchState'>
+    
+
+
+/**
+ * Reference to a field of type 'HuntDispatchCursorScope'
+ */
+export type EnumHuntDispatchCursorScopeFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntDispatchCursorScope'>
+    
+
+
+/**
+ * Reference to a field of type 'HuntDispatchTarget'
+ */
+export type EnumHuntDispatchTargetFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntDispatchTarget'>
+    
+
+
+/**
+ * Reference to a field of type 'HuntDispatchPhase'
+ */
+export type EnumHuntDispatchPhaseFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntDispatchPhase'>
     
 
 /**
@@ -10381,6 +10691,9 @@ export type GlobalOmitConfig = {
   quiActionLog?: Prisma.QuiActionLogOmit
   quiActionClaim?: Prisma.QuiActionClaimOmit
   quiEventLog?: Prisma.QuiEventLogOmit
+  huntDispatchControl?: Prisma.HuntDispatchControlOmit
+  huntDispatchCursor?: Prisma.HuntDispatchCursorOmit
+  huntDispatchClaim?: Prisma.HuntDispatchClaimOmit
 }
 
 /* Types for Logging */

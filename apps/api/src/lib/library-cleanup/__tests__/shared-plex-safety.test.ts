@@ -4731,6 +4731,91 @@ describe("shared Plex deletion safety", () => {
 		},
 	);
 
+	it.each([
+		{ mode: "interactive preview", requireApproval: false },
+		{ mode: "interactive preview", requireApproval: true },
+		{ mode: "configured dry run", requireApproval: false },
+		{ mode: "configured dry run", requireApproval: true },
+	] as const)(
+		"preserves ordered eligible, blocked and deferred details in $mode (approval: $requireApproval)",
+		async ({ mode, requireApproval }) => {
+			const { deps, targetClient, deleteMovie, deleteMovieFile } = makeDeps({ mediaPartCount: 1 });
+			vi.mocked(deps.prisma.libraryCleanupConfig.findUnique).mockResolvedValue({
+				...dryRunConfig(2),
+				requireApproval,
+				dryRunMode: mode === "configured dry run",
+			} as never);
+			vi.mocked(deps.prisma.libraryCache.findMany).mockResolvedValue([
+				matchingDryRunCacheItem({ id: "cache-a", arrItemId: 101, title: "Eligible" }),
+				matchingDryRunCacheItem({ id: "cache-b", arrItemId: 202, title: "Blocked" }),
+				matchingDryRunCacheItem({ id: "cache-c", arrItemId: 303, title: "Deferred" }),
+			] as never);
+			const getById = targetClient.movie.getById;
+			const getMovie = getById.getMockImplementation()!;
+			getById.mockImplementation(async (id) => {
+				if (id === 202) throw new Error("Synthetic Radarr read failure");
+				return getMovie(id);
+			});
+
+			const result =
+				mode === "interactive preview"
+					? await executeCleanupPreview(deps, "user-1")
+					: await executeCleanupRun(deps, "user-1");
+
+			expect(result).toMatchObject({
+				isDryRun: true,
+				status: "partial",
+				itemsFlagged: 3,
+				itemsSkipped: 2,
+				previewSelection: { selectedFresh: 2, blocked: 1, deferredBudget: 1, total: 3 },
+			});
+			expect(result.details).toEqual([
+				expect.objectContaining({
+					instanceId: "radarr-4k",
+					arrItemId: 101,
+					targetScope: "series",
+					title: "Eligible",
+					action: "delete",
+					intendedAction: "delete",
+					plannedAction: "delete",
+					previewDisposition: "selected",
+					reason: expect.stringMatching(/^Added \d+ days ago \(threshold: > 30 days\)$/),
+				}),
+				expect.objectContaining({
+					instanceId: "radarr-4k",
+					arrItemId: 202,
+					targetScope: "series",
+					title: "Blocked",
+					action: "skipped",
+					intendedAction: "delete",
+					plannedAction: "delete",
+					previewDisposition: "blocked",
+					reason:
+						"Skipped for safety: arr-dashboard could not verify the live Radarr and Plex media state needed to make this movie deletion safe.",
+				}),
+				expect.objectContaining({
+					instanceId: "radarr-4k",
+					arrItemId: 303,
+					targetScope: "series",
+					title: "Deferred",
+					action: "skipped",
+					intendedAction: "delete",
+					plannedAction: "delete",
+					previewDisposition: "deferred",
+					reason: "Deferred: the next cleanup run budget is full",
+				}),
+			]);
+			expect(getById).not.toHaveBeenCalledWith(303);
+			expect(deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
+			expect(deps.prisma.libraryCleanupApproval.updateMany).not.toHaveBeenCalled();
+			expect(deps.prisma.libraryCleanupConfig.updateMany).not.toHaveBeenCalled();
+			expect(deps.prisma.libraryCleanupLog.create).not.toHaveBeenCalled();
+			expect(deleteMovie).not.toHaveBeenCalled();
+			expect(deleteMovieFile).not.toHaveBeenCalled();
+			expect(targetClient.movie.update).not.toHaveBeenCalled();
+		},
+	);
+
 	it("plans a populated preview without leases, durable writes, logs, or ARR mutations", async () => {
 		const { deps, targetClient, deleteMovie, deleteMovieFile } = makeDeps({
 			mediaPartCount: 1,

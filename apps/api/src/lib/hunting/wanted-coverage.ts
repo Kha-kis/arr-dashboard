@@ -16,6 +16,7 @@ const DEADLINE_MS = 8000;
 const providerId = z.number().int().positive().max(2147483647);
 const versionSchema = z.object({ appName: z.literal("Sonarr"), version: z.string() });
 const catalogSeries = z.object({ id: providerId });
+const wantedIdentitySchema = z.object({ id: providerId, seriesId: providerId });
 const wantedSchema = z.object({
 	page: z.number().int().positive(),
 	pageSize: z.number().int().positive().max(PAGE_SIZE),
@@ -24,10 +25,31 @@ const wantedSchema = z.object({
 		.int()
 		.nonnegative()
 		.max(PAGE_SIZE * MAX_PAGES),
-	records: z.array(z.object({ id: providerId, seriesId: providerId })).max(PAGE_SIZE),
+	records: z.array(z.unknown()).max(PAGE_SIZE),
 });
 
 export type WantedCoverageBookmark = Readonly<{ witness: string; after: number }>;
+
+export type WantedCatalogCursor = Readonly<{ after: number; through: number }>;
+
+/** Choose from a previously witnessed, sorted series catalog. */
+export function selectWantedSeriesScope(series: readonly number[], cursor?: WantedCatalogCursor) {
+	if (cursor) {
+		const next = series.find((id) => id > cursor.after && id <= cursor.through);
+		if (next !== undefined) {
+			return { seriesId: next, cursor: { after: next, through: cursor.through }, wrapped: false };
+		}
+	}
+
+	const first = series[0];
+	const last = series.at(-1);
+	if (first === undefined || last === undefined) return null;
+	return {
+		seriesId: first,
+		cursor: { after: first, through: last },
+		wrapped: cursor !== undefined,
+	};
+}
 
 type Scope = {
 	catalogSeries: number;
@@ -59,13 +81,15 @@ export function wantedCoverageUnavailable(reason: UnavailableReason): WantedCove
 
 type ReadResponse = (path: string, remainingMs: number) => Promise<Response>;
 
-function makeBoundedReader(read: ReadResponse) {
-	const deadline = performance.now() + DEADLINE_MS;
+class ResponseByteLimitExceeded extends Error {}
+
+function makeBoundedReader(read: ReadResponse, operationDeadline = Infinity, maxReads = MAX_READS) {
+	const deadline = Math.min(operationDeadline, performance.now() + DEADLINE_MS);
 	let reads = 0;
 	let bytes = 0;
 	const remaining = () => Math.floor(deadline - performance.now());
 	return async (path: string, maxBytes: number, consume: (chunk: Uint8Array) => void) => {
-		if (reads === MAX_READS || remaining() <= 0) throw new Error("Diagnostic read limit");
+		if (reads === maxReads || remaining() <= 0) throw new Error("Diagnostic read limit");
 		reads++;
 		const response = await read(path, Math.max(1, remaining()));
 		if (!response.ok || !response.body) {
@@ -78,14 +102,16 @@ function makeBoundedReader(read: ReadResponse) {
 		try {
 			while (remaining() > 0) {
 				const result = await reader.read();
+				if (remaining() <= 0) throw new Error("Diagnostic time limit");
 				if (result.done) {
 					finished = true;
 					break;
 				}
 				responseBytes += result.value.byteLength;
 				bytes += result.value.byteLength;
-				if (responseBytes > maxBytes || bytes > MAX_TOTAL_BYTES) {
-					throw new Error("Diagnostic byte limit");
+				if (bytes > MAX_TOTAL_BYTES) throw new Error("Diagnostic byte limit");
+				if (responseBytes > maxBytes) {
+					throw new ResponseByteLimitExceeded("Diagnostic byte limit");
 				}
 				consume(result.value);
 			}
@@ -131,14 +157,15 @@ async function readCatalog(read: ReadBody): Promise<number[]> {
 	return [...ids].sort((a, b) => a - b);
 }
 
-async function readScope(
+async function readScope<T>(
 	read: ReadBody,
 	mode: "missing" | "cutoff",
 	seriesId: number,
-): Promise<Set<number>> {
+	project: (record: unknown) => T,
+): Promise<Map<number, T>> {
 	let total: number | undefined;
 	let pageSize: number | undefined;
-	const seen = new Set<number>();
+	const seen = new Map<number, T>();
 	for (let page = 1; page <= MAX_PAGES; page++) {
 		const query = new URLSearchParams({
 			seriesIds: String(seriesId),
@@ -159,15 +186,282 @@ async function readScope(
 			result.records.length !== expectedPageCount
 		)
 			throw new Error("Incomplete scoped inventory");
-		for (const record of result.records) {
+		for (const raw of result.records) {
+			const record = wantedIdentitySchema.parse(raw);
 			if (record.seriesId !== seriesId || seen.has(record.id)) {
 				throw new Error("Unproven scoped identity");
 			}
-			seen.add(record.id);
+			seen.set(record.id, project(raw));
 		}
 		if (seen.size === total) return seen;
 	}
 	throw new Error("Scoped page limit");
+}
+
+/**
+ * Compare two observations of one series. The reader owns the shared request,
+ * byte and deadline limits. Project only bounded fields and compare all fields
+ * needed by the caller. Matching observations do not authorize a command.
+ */
+export async function readConfirmedWantedScope<T>(
+	read: ReadBody,
+	mode: "missing" | "cutoff",
+	seriesId: number,
+	project: (record: unknown) => T,
+	agree: (first: T, second: T) => boolean,
+): Promise<ReadonlyMap<number, T>> {
+	const first = await readScope(read, mode, seriesId, project);
+	const confirmed = await readScope(read, mode, seriesId, project);
+	if (first.size !== confirmed.size) throw new Error("Scoped membership or evidence changed");
+	for (const [id, value] of confirmed) {
+		if (!first.has(id) || !agree(first.get(id) as T, value)) {
+			throw new Error("Scoped membership or evidence changed");
+		}
+	}
+	return first;
+}
+
+const monitoredMissingEpisode = z.object({
+	seasonNumber: z.number().int().nonnegative().max(2147483647),
+	episodeNumber: z.number().int().nonnegative().max(2147483647),
+	airDateUtc: z.iso.datetime({ offset: true }),
+	monitored: z.literal(true),
+	hasFile: z.literal(false),
+});
+
+function missingEpisodeFields(raw: unknown) {
+	const { seasonNumber, episodeNumber, airDateUtc } = monitoredMissingEpisode.parse(raw);
+	return { seasonNumber, episodeNumber, airDateUtc };
+}
+
+/** Recheck one already-nominated series without purchasing another discovery page. */
+export function readFreshMonitoredMissingScope(
+	fetch: ReadResponse,
+	seriesId: number,
+	operationDeadline: number,
+) {
+	return readScope(
+		makeBoundedReader(fetch, operationDeadline, MAX_PAGES),
+		"missing",
+		seriesId,
+		missingEpisodeFields,
+	);
+}
+
+/** Witness episode fields used by Missing selection. Series policy and dispatch require separate checks. */
+export function readConfirmedMonitoredMissingScope(read: ReadBody, seriesId: number) {
+	return readConfirmedWantedScope(
+		read,
+		"missing",
+		seriesId,
+		missingEpisodeFields,
+		(first, second) =>
+			first.seasonNumber === second.seasonNumber &&
+			first.episodeNumber === second.episodeNumber &&
+			first.airDateUtc === second.airDateUtc,
+	);
+}
+
+const monitoredMissingSeries = z.object({
+	id: providerId,
+	monitored: z.literal(true),
+	tags: z.array(providerId).nullable(),
+	qualityProfileId: providerId,
+	status: z.enum(["continuing", "ended", "upcoming"]),
+	year: z.number().int().nonnegative().max(2147483647),
+});
+
+async function readMonitoredMissingSeries(read: ReadBody, seriesId: number) {
+	const path = `/api/v5/series/${seriesId}`;
+	const series = monitoredMissingSeries.parse(await readJson(read, path));
+	if (series.id !== seriesId) throw new Error("Unproven scoped series identity");
+	return {
+		tags: (series.tags ?? []).sort((first, second) => first - second),
+		qualityProfileId: series.qualityProfileId,
+		status: series.status,
+		year: series.year,
+	};
+}
+
+/** Verify the bounded set of provider fields needed by one series' Missing selection. */
+export async function readConfirmedSonarrMissingSelectionScope(read: ReadBody, seriesId: number) {
+	const series = await readMonitoredMissingSeries(read, seriesId);
+	const episodes = await readConfirmedMonitoredMissingScope(read, seriesId);
+	const confirmed = await readMonitoredMissingSeries(read, seriesId);
+	if (
+		series.qualityProfileId !== confirmed.qualityProfileId ||
+		series.status !== confirmed.status ||
+		series.year !== confirmed.year ||
+		series.tags.length !== confirmed.tags.length ||
+		series.tags.some((tag, index) => tag !== confirmed.tags[index])
+	) {
+		throw new Error("Scoped series policy changed");
+	}
+	return { series, episodes };
+}
+
+async function readWitnessedSonarrCatalog(read: ReadBody) {
+	try {
+		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
+		if (version.version !== VERIFIED_VERSION)
+			return { status: "unavailable", reason: "unsupported-version" } as const;
+	} catch {
+		return { status: "unavailable", reason: "provider-unavailable" } as const;
+	}
+
+	try {
+		const series = await readCatalog(read);
+		const confirmed = await readCatalog(read);
+		if (series.length !== confirmed.length || series.some((id, i) => id !== confirmed[i])) {
+			return { status: "unavailable", reason: "catalog-unavailable" } as const;
+		}
+		const through = series.at(-1);
+		if (through === undefined) return { status: "unavailable", reason: "catalog-empty" } as const;
+		return { status: "witnessed", series, through } as const;
+	} catch {
+		return { status: "unavailable", reason: "catalog-unavailable" } as const;
+	}
+}
+
+const wantedDiscoveryPageSchema = wantedSchema.extend({
+	totalRecords: z.number().int().nonnegative().max(2147483647),
+});
+const MAX_DISCOVERY_PAGE = Math.ceil(2147483647 / PAGE_SIZE);
+
+// The catalog slot was previously a positive series-ID range. Use a distinctly
+// encoded hint in the same row: page number and negated last nominated series ID.
+export function isWantedDiscoveryCursor(position: WantedCatalogCursor) {
+	return (
+		Number.isInteger(position.after) &&
+		position.after >= 1 &&
+		position.after <= MAX_DISCOVERY_PAGE &&
+		Number.isInteger(position.through) &&
+		position.through <= 0 &&
+		position.through >= -2147483647
+	);
+}
+
+async function readWantedDiscoveryPage(read: ReadBody, page: number) {
+	const query = new URLSearchParams({
+		page: String(page),
+		pageSize: String(PAGE_SIZE),
+		sortKey: "series.sortTitle",
+		sortDirection: "ascending",
+		monitored: "true",
+	});
+	const result = wantedDiscoveryPageSchema.parse(
+		await readJson(read, `/api/v5/wanted/missing?${query}`),
+	);
+	const remaining = Math.max(0, result.totalRecords - (page - 1) * PAGE_SIZE);
+	if (
+		result.page !== page ||
+		result.pageSize !== PAGE_SIZE ||
+		result.records.length !== Math.min(PAGE_SIZE, remaining)
+	) {
+		throw new Error("Incomplete Wanted discovery page");
+	}
+	const membership = new Map<number, number>();
+	for (const raw of result.records) {
+		const { id, seriesId } = wantedIdentitySchema.parse(raw);
+		if (membership.has(id)) throw new Error("Ambiguous Wanted discovery episode");
+		membership.set(id, seriesId);
+	}
+	return { total: result.totalRecords, membership };
+}
+
+async function readConfirmedDiscoveryPage(read: ReadBody, page: number) {
+	let first: Awaited<ReturnType<typeof readWantedDiscoveryPage>>;
+	try {
+		first = await readWantedDiscoveryPage(read, page);
+	} catch (error) {
+		if (error instanceof ResponseByteLimitExceeded) return { status: "too-large" } as const;
+		throw error;
+	}
+	// If the second observation alone is oversized, the page may have changed.
+	// In that case the ordinary unavailable path leaves the position intact.
+	const confirmed = await readWantedDiscoveryPage(read, page);
+	if (first.total !== confirmed.total || first.membership.size !== confirmed.membership.size) {
+		throw new Error("Wanted discovery membership changed");
+	}
+	for (const [id, seriesId] of first.membership) {
+		if (confirmed.membership.get(id) !== seriesId) {
+			throw new Error("Wanted discovery membership changed");
+		}
+	}
+	return { ...first, status: "witnessed" } as const;
+}
+
+/** A Wanted page nominates one series only. Every selected scope has its own witness. */
+export async function readBoundedSonarrMissingSelection(
+	fetch: ReadResponse,
+	operationDeadline: number,
+	cursor?: WantedCatalogCursor,
+) {
+	const coverage = { globalCoverage: "incomplete" } as const;
+	const providerUnavailable = {
+		...coverage,
+		status: "unavailable",
+		reason: "provider-unavailable",
+	} as const;
+	if (!Number.isFinite(operationDeadline)) return providerUnavailable;
+	// Keep the prior budget: version, two discovery pages, two series details
+	// and two complete (at most six pages each) observations of the selected scope.
+	const read = makeBoundedReader(fetch, operationDeadline, MAX_READS + 2);
+	try {
+		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
+		if (version.version !== VERIFIED_VERSION)
+			return { ...providerUnavailable, reason: "unsupported-version" } as const;
+	} catch {
+		return providerUnavailable;
+	}
+
+	const position = cursor && isWantedDiscoveryCursor(cursor) ? cursor : { after: 1, through: 0 };
+	const page = position.after;
+	let discovery: Awaited<ReturnType<typeof readConfirmedDiscoveryPage>>;
+	try {
+		discovery = await readConfirmedDiscoveryPage(read, page);
+	} catch {
+		return { ...coverage, status: "unavailable", reason: "discovery-unavailable" } as const;
+	}
+	if (discovery.status === "too-large") {
+		// No membership was observed. Move only the scheduling position so an
+		// oversized page cannot prevent a later run from trying other pages.
+		return {
+			...coverage,
+			status: "unavailable",
+			reason: "discovery-page-too-large",
+			cursor: { after: page < MAX_DISCOVERY_PAGE ? page + 1 : 1, through: 0 },
+		} as const;
+	}
+	const candidates = [...new Set(discovery.membership.values())]
+		.filter((id) => id > -position.through)
+		.sort((a, b) => a - b);
+	const [seriesId, nextSeries] = candidates;
+	const nextPage = { after: page * PAGE_SIZE < discovery.total ? page + 1 : 1, through: 0 };
+	if (seriesId === undefined) {
+		return {
+			...coverage,
+			status: "unavailable",
+			reason: "discovery-empty",
+			cursor: nextPage,
+		} as const;
+	}
+
+	const selected = {
+		...coverage,
+		seriesId,
+		cursor: nextSeries === undefined ? nextPage : { after: page, through: -seriesId },
+	};
+	const unavailable = { ...selected, status: "unavailable", reason: "scope-unavailable" } as const;
+	try {
+		const scope = await readConfirmedSonarrMissingSelectionScope(read, seriesId);
+		for (const [id, memberSeries] of discovery.membership) {
+			if (memberSeries === seriesId && !scope.episodes.has(id)) return unavailable;
+		}
+		return { ...selected, status: "scoped", scope } as const;
+	} catch {
+		return unavailable;
+	}
 }
 
 /** Observe one scope only. This never provides a complete hunt inventory or command permission. */
@@ -178,51 +472,36 @@ export async function observeWantedCoverage(
 	bookmark?: WantedCoverageBookmark,
 ): Promise<WantedCoverage> {
 	const read = makeBoundedReader(fetch);
-	try {
-		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
-		if (version.version !== VERIFIED_VERSION)
-			return wantedCoverageUnavailable("unsupported-version");
-	} catch {
-		return wantedCoverageUnavailable("provider-unavailable");
-	}
-
-	let series: number[];
-	try {
-		series = await readCatalog(read);
-		const confirmed = await readCatalog(read);
-		if (series.length !== confirmed.length || series.some((id, i) => id !== confirmed[i])) {
-			return wantedCoverageUnavailable("catalog-unavailable");
-		}
-	} catch {
-		return wantedCoverageUnavailable("catalog-unavailable");
-	}
-	if (series.length === 0) return wantedCoverageUnavailable("catalog-empty");
+	const catalog = await readWitnessedSonarrCatalog(read);
+	if (catalog.status === "unavailable") return wantedCoverageUnavailable(catalog.reason);
+	const { series, through } = catalog;
 
 	const witness = createHash("sha256")
 		.update(JSON.stringify([connectionWitness, mode, series]))
 		.digest("hex");
 	const previous =
 		bookmark?.witness === witness && series.includes(bookmark.after) ? bookmark.after : undefined;
-	const next = previous === undefined ? series[0] : series.find((id) => id > previous);
-	const seriesId = next ?? series[0]!;
+	const selected = selectWantedSeriesScope(
+		series,
+		previous === undefined ? undefined : { after: previous, through },
+	);
+	if (!selected) return wantedCoverageUnavailable("catalog-empty");
+
+	const { seriesId, wrapped } = selected;
 	const scope = {
 		catalogSeries: series.length,
 		seriesId,
 		bookmark: { witness, after: seriesId },
 		bookmarkReset: bookmark !== undefined && previous === undefined,
-		wrapped: next === undefined,
+		wrapped,
 	};
 	try {
-		const first = await readScope(read, mode, seriesId);
-		const confirmed = await readScope(read, mode, seriesId);
-		if (first.size !== confirmed.size || [...first].some((id) => !confirmed.has(id))) {
-			throw new Error("Scoped membership changed");
-		}
+		const observation = await readConfirmedWantedScope(read, mode, seriesId, () => null, Object.is);
 		return {
 			...scope,
 			status: "scoped",
 			globalCoverage: "incomplete",
-			observedEpisodes: first.size,
+			observedEpisodes: observation.size,
 		};
 	} catch {
 		return {

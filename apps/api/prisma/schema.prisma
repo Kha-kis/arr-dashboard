@@ -3008,3 +3008,84 @@ model QuiEventLog {
   @@index([serviceInstanceId, eventType])
   @@map("qui_event_logs")
 }
+
+// Destination-local Hunting authority. The default grants no effect permission.
+model HuntDispatchControl {
+  id                     Int               @id @default(1)
+  protocolVersion        Int               @default(1)
+  incarnation            String
+  state                  HuntDispatchState @default(HELD)
+  authorityEpoch         BigInt            @default(0)
+  boundInstanceId        String?
+  boundConnectionWitness String?
+  lastRestoreId          String?
+  budgetUtcHour          BigInt            @default(0)
+  budgetResetAtMs        BigInt?
+  reservedReads          Int               @default(0)
+  reservedOffers         Int               @default(0)
+}
+
+enum HuntDispatchState {
+  HELD
+  ACTIVE
+}
+
+// Local scheduling position only. A Restore hold may discard this progress.
+model HuntDispatchCursor {
+  instanceId        String
+  scope             HuntDispatchCursorScope
+  seriesId          Int
+  incarnation       String
+  authorityEpoch    BigInt
+  connectionWitness String
+  policyWitness     String
+  afterId           Int
+  throughId         Int
+
+  @@id([instanceId, scope, seriesId])
+}
+
+enum HuntDispatchCursorScope {
+  CATALOG
+  SERIES
+}
+
+// Retain across logical Restore and portable-parent deletion/recreation.
+// Scope-specific sentinel values are validated by the authority repository.
+model HuntDispatchClaim {
+  operationId       String             @id
+  incarnation       String
+  authorityEpoch    BigInt
+  provider          ServiceType
+  ownerId           String
+  instanceId        String
+  connectionWitness String
+  policyWitness     String
+  target            HuntDispatchTarget
+  seriesId          Int
+  seasonNumber      Int
+  episodeId         Int
+  phase             HuntDispatchPhase
+  reservedAtMs      BigInt
+  markedAtMs        BigInt?
+  acknowledgedAtMs  BigInt?
+  providerCommandId Int?
+  providerStatus    String?
+
+  @@index([provider, seriesId, seasonNumber, episodeId])
+  @@index([provider, episodeId])
+  @@index([provider, phase])
+}
+
+enum HuntDispatchTarget {
+  SERIES
+  SEASON
+  EPISODE
+}
+
+enum HuntDispatchPhase {
+  PREPARED
+  DISPATCH_MARKED
+  ACKNOWLEDGED
+  PROVEN_NOT_OFFERED
+}

@@ -1616,7 +1616,12 @@ const collectSchedulerHealth: Collector = async (app) => {
 			const id = `scheduler-disabled-${job.id}`;
 			const huntingPause = job.id === "hunting" ? getHuntingSearchPauseReason() : null;
 			const intentionallyPaused = job.disabledReason === huntingPause;
-			const action = huntingPause ? undefined : actionForDisabledScheduler(job.id);
+			const huntingInitializationFailed =
+				job.id === "hunting" && app.huntingSchedulerEnabled === false;
+			const action =
+				huntingPause || huntingInitializationFailed
+					? undefined
+					: actionForDisabledScheduler(job.id);
 			items.push({
 				id,
 				severity: intentionallyPaused ? "info" : "warning",

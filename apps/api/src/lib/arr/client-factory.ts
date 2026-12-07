@@ -26,8 +26,12 @@ import type { ServiceInstance, ServiceType } from "../../lib/prisma.js";
 import type { Encryptor } from "../auth/encryption.js";
 import { getStoredHttpAuthHeaders } from "../services/http-auth.js";
 
+export function buildArrRawRequestUrl(baseUrl: string, path: string): string {
+	return baseUrl.replace(/\/$/, "") + path;
+}
+
 // Re-export error types for convenience
-export { ArrError, NotFoundError, UnauthorizedError, ValidationError, TimeoutError, NetworkError };
+export { ArrError, NetworkError, NotFoundError, TimeoutError, UnauthorizedError, ValidationError };
 
 // ============================================================================
 // Types
@@ -280,8 +284,7 @@ export class ArrClientFactory {
 				`Failed to decrypt API key for ${instanceLabel}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		const baseUrl = instance.baseUrl.replace(/\/$/, "");
-		const url = `${baseUrl}${path}`;
+		const url = buildArrRawRequestUrl(instance.baseUrl, path);
 		const headers: Record<string, string> = {
 			...options?.headers,
 			"X-Api-Key": apiKey,

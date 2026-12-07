@@ -1,38 +1,19 @@
-import { whitelistPatternSchema } from "@arr/shared";
-import { z } from "zod";
+import {
+	MAX_PATTERN_COUNT,
+	MAX_PATTERN_ITEM_LENGTH,
+	MAX_PATTERN_JSON_LENGTH,
+	parseAutoImportPatterns as parseCustomPatterns,
+	parseQueueCleanerWhitelist as parseWhitelist,
+} from "@arr/shared";
 import type { QueueCleanerConfig } from "../prisma.js";
 
-export const MAX_PATTERN_JSON_LENGTH = 10_000;
-export const MAX_PATTERN_COUNT = 50;
-export const MAX_PATTERN_ITEM_LENGTH = 200;
-
-const patternText = z.string().max(MAX_PATTERN_ITEM_LENGTH).trim().min(1);
-// A stored UI key is display metadata. Only the rule type and pattern affect matching.
-const whitelist = z
-	.array(whitelistPatternSchema.omit({ id: true }).extend({ pattern: patternText }))
-	.max(MAX_PATTERN_COUNT);
-const custom = z
-	.array(patternText.toLowerCase().max(MAX_PATTERN_ITEM_LENGTH))
-	.max(MAX_PATTERN_COUNT);
-
-function parseList<T>(value: string | null, schema: z.ZodType<T[]>): T[] | null {
-	if (value === null) return [];
-	if (typeof value !== "string" || value.length > MAX_PATTERN_JSON_LENGTH) return null;
-	try {
-		const parsed = schema.safeParse(JSON.parse(value));
-		return parsed.success ? parsed.data : null;
-	} catch {
-		return null;
-	}
-}
-
-export function parseWhitelist(value: string | null) {
-	return parseList(value, whitelist);
-}
-
-export function parseCustomPatterns(value: string | null) {
-	return parseList(value, custom);
-}
+export {
+	MAX_PATTERN_COUNT,
+	MAX_PATTERN_ITEM_LENGTH,
+	MAX_PATTERN_JSON_LENGTH,
+	parseCustomPatterns,
+	parseWhitelist,
+};
 
 type PatternSettings = Pick<
 	QueueCleanerConfig,

@@ -43,6 +43,15 @@ interface HuntingOverviewProps {
 	onConfigure?: () => void;
 }
 
+function huntingInstanceState(instance: InstanceHuntStatus, searchesPaused: boolean) {
+	if (searchesPaused) return "Paused";
+	if (instance.huntUpgradesEnabled && !instance.upgradePauseReason) return "Active";
+	if (instance.huntMissingEnabled && !instance.missingPauseReason)
+		return instance.missingHoldReason ? "Held" : "Active";
+	if (instance.huntMissingEnabled || instance.huntUpgradesEnabled) return "Paused";
+	return "Disabled";
+}
+
 /**
  * Premium Hunting Overview
  *
@@ -73,9 +82,11 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 		);
 	}
 
-	const activeInstances = status.instances.filter(
-		(i) => i.huntMissingEnabled || i.huntUpgradesEnabled,
-	);
+	const activeInstances = status.searchPauseReason
+		? status.instances.filter(
+				(instance) => instance.huntMissingEnabled || instance.huntUpgradesEnabled,
+			)
+		: status.instances.filter((instance) => huntingInstanceState(instance, false) === "Active");
 	const totalSearchesToday = status.instances.reduce((sum, i) => sum + i.searchesToday, 0);
 	const totalItemsFound = status.instances.reduce((sum, i) => sum + i.itemsFoundToday, 0);
 
@@ -93,15 +104,15 @@ export const HuntingOverview = ({ status, onRefresh, onConfigure }: HuntingOverv
 				<StatCard
 					icon={Search}
 					value={totalSearchesToday}
-					label="Searches Today"
-					description="Across all instances"
+					label="Recorded Searches Today"
+					description="From Hunt Activity"
 					animationDelay={50}
 				/>
 				<StatCard
 					icon={Download}
 					value={totalItemsFound}
-					label="Items Found"
-					description="Content grabbed today"
+					label="Grabs Credited to Hunting"
+					description="From Hunt Activity"
 					animationDelay={100}
 				/>
 				<StatCard
@@ -179,8 +190,9 @@ const HuntDropdown = ({ instance, isTriggering, onTrigger }: HuntDropdownProps) 
 				sideOffset={8}
 				className="min-w-[180px] rounded-xl border-border/50 bg-card/95 backdrop-blur-xl shadow-2xl p-0 overflow-hidden"
 			>
-				{instance.huntMissingEnabled && (
+				{instance.huntMissingEnabled && !instance.missingPauseReason && (
 					<DropdownMenuItem
+						disabled={Boolean(instance.nextMissingEligibleAt)}
 						onSelect={() => onTrigger("missing")}
 						className="flex items-center gap-3 px-4 py-3 cursor-pointer text-muted-foreground hover:text-foreground focus:text-foreground focus:bg-muted/30"
 					>
@@ -199,7 +211,7 @@ const HuntDropdown = ({ instance, isTriggering, onTrigger }: HuntDropdownProps) 
 						</div>
 					</DropdownMenuItem>
 				)}
-				{instance.huntUpgradesEnabled && (
+				{instance.huntUpgradesEnabled && !instance.upgradePauseReason && (
 					<DropdownMenuItem
 						onSelect={() => onTrigger("upgrade")}
 						className="flex items-center gap-3 px-4 py-3 cursor-pointer text-muted-foreground hover:text-foreground focus:text-foreground focus:bg-muted/30"
@@ -242,7 +254,10 @@ const InstanceStatusCard = ({
 	onRefresh,
 	animationDelay = 0,
 }: InstanceStatusCardProps) => {
-	const isActive = instance.huntMissingEnabled || instance.huntUpgradesEnabled;
+	const state = huntingInstanceState(instance, searchesPaused);
+	const modePauseReason = instance.huntMissingEnabled
+		? instance.missingPauseReason
+		: instance.upgradePauseReason;
 	const { triggerHunt, isTriggering, isCooldownError } = useManualHunt();
 	const [triggeringType, setTriggeringType] = useState<"missing" | "upgrade" | null>(null);
 
@@ -272,24 +287,16 @@ const InstanceStatusCard = ({
 			animationDelay={animationDelay}
 			status={
 				<div className="flex items-center gap-2 text-sm">
-					{searchesPaused ? (
-						<StatusBadge status="default" icon={AlertCircle}>
-							Paused
-						</StatusBadge>
-					) : isActive ? (
-						<StatusBadge status="success" icon={CheckCircle2}>
-							Active
-						</StatusBadge>
-					) : (
-						<StatusBadge status="default" icon={AlertCircle}>
-							Disabled
-						</StatusBadge>
-					)}
+					<StatusBadge
+						status={state === "Active" ? "success" : "default"}
+						icon={state === "Active" ? CheckCircle2 : AlertCircle}
+					>
+						{state}
+					</StatusBadge>
 				</div>
 			}
 			actions={
-				isActive &&
-				!searchesPaused && (
+				(state === "Active" || state === "Held") && (
 					<HuntDropdown
 						instance={instance}
 						isTriggering={isCurrentlyTriggering}
@@ -338,17 +345,37 @@ const InstanceStatusCard = ({
 			{/* Today's Stats */}
 			<div className="flex justify-between text-sm pt-3 border-t border-border/30">
 				<div className="text-muted-foreground">
-					<span className="font-semibold text-foreground">{instance.searchesToday}</span> searches
-					today
+					<span className="font-semibold text-foreground">{instance.searchesToday}</span> recorded{" "}
+					{instance.searchesToday === 1 ? "search" : "searches"}
 				</div>
 				<div className="text-muted-foreground">
-					<span className="font-semibold text-foreground">{instance.itemsFoundToday}</span> items
-					found
+					<span className="font-semibold text-foreground">{instance.itemsFoundToday}</span>{" "}
+					{instance.itemsFoundToday === 1 ? "grab" : "grabs"} credited to Hunt
 				</div>
 			</div>
 
 			{/* API Usage Indicator */}
-			<ApiUsageIndicator current={instance.apiCallsThisHour} max={instance.hourlyApiCap} />
+			{instance.apiCallsThisHour !== null && (
+				<ApiUsageIndicator current={instance.apiCallsThisHour} max={instance.hourlyApiCap} />
+			)}
+			{state === "Paused" && !searchesPaused && modePauseReason && (
+				<p className="text-sm text-muted-foreground">{modePauseReason}</p>
+			)}
+			{instance.missingHoldReason && (
+				<p className="text-sm text-muted-foreground">
+					{instance.missingHoldReason}
+					{instance.nextMissingEligibleAt && (
+						<>
+							{" "}
+							Next eligible{" "}
+							<time dateTime={instance.nextMissingEligibleAt}>
+								{new Date(instance.nextMissingEligibleAt).toLocaleString()}
+							</time>
+							.
+						</>
+					)}
+				</p>
+			)}
 		</InstanceCard>
 	);
 };

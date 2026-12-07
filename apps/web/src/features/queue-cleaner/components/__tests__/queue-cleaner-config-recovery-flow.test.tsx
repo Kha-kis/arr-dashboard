@@ -246,6 +246,81 @@ const limit = (card: HTMLElement) =>
 	card.querySelector('input[id="config-input-max-removals-per-run"]') as HTMLInputElement;
 
 describe("maintained Queue Cleaner configuration action recovery", () => {
+	it("shows effective built-ins and warns only when a Never pattern blocks the Safe phrase", async () => {
+		configs = [
+			{
+				...fixture("source-b"),
+				importPendingEnabled: true,
+				autoImportEnabled: true,
+				autoImportCustomPatterns: '["sample file"]',
+				autoImportNeverPatterns: '["  FIXTURE REFUSAL  "]',
+			},
+		];
+		const view = await show();
+		const openSafePatterns = async () => {
+			const button = await screen.findByRole("button", { name: /^Safe Patterns/ });
+			fireEvent.click(button);
+			return within(button.parentElement!);
+		};
+		const safe = await openSafePatterns();
+		const neverButton = screen.getByRole("button", { name: /^Never Import/ });
+		fireEvent.click(neverButton);
+		const never = within(neverButton.parentElement!);
+		for (const phrase of ["matched to author by id", "title mismatch", "name mismatch"]) {
+			expect.soft(safe.queryByText(phrase, { exact: true })).toBeVisible();
+		}
+		for (const phrase of [
+			"no audio files",
+			"no book files",
+			"bad nfo",
+			"not a custom format upgrade",
+			"do not improve on existing",
+			"already imported",
+			"couldn't find similar album",
+			"match is not close enough",
+		]) {
+			expect.soft(never.queryByText(phrase, { exact: true })).toBeVisible();
+		}
+
+		const warning = () => screen.getByRole("status", { name: "Safe pattern conflicts" });
+		expect(warning()).toHaveTextContent(/Safe pattern “sample file”.*Never pattern “sample file”/);
+		expect(warning()).toHaveTextContent(/Manual Import in the ARR app/);
+		const input = safe.getByPlaceholderText("Add custom pattern...");
+		const addSafePattern = (value: string) => {
+			fireEvent.change(input, { target: { value } });
+			fireEvent.keyDown(input, { key: "Enter" });
+		};
+		addSafePattern(" Awaiting FIXTURE REFUSAL review ");
+		addSafePattern("sample");
+		addSafePattern("fixture.*refusal");
+		expect(warning()).toHaveTextContent(
+			/Safe pattern “awaiting fixture refusal review”.*Never pattern “fixture refusal”/,
+		);
+		expect(warning()).not.toHaveTextContent("Safe pattern “sample”");
+		expect(warning()).not.toHaveTextContent("Safe pattern “fixture.*refusal”");
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+		expect(warning()).not.toHaveTextContent("awaiting fixture refusal review");
+		addSafePattern(" Awaiting FIXTURE REFUSAL review ");
+		addSafePattern("sample");
+		fireEvent.click(screen.getByRole("button", { name: "Save" }));
+		await screen.findByText(/Config updated for/);
+		expect(writes()).toHaveLength(1);
+		expect(writes()[0]!.body).toHaveProperty(
+			"autoImportCustomPatterns",
+			'["sample file","awaiting fixture refusal review","sample"]',
+		);
+		expect(writes()[0]!.body).not.toHaveProperty("autoImportNeverPatterns");
+
+		view.unmount();
+		await show();
+		await openSafePatterns();
+		expect(warning()).toHaveTextContent(/Safe pattern “sample file”.*Never pattern “sample file”/);
+		expect(warning()).toHaveTextContent(
+			/Safe pattern “awaiting fixture refusal review”.*Never pattern “fixture refusal”/,
+		);
+		expect(warning()).not.toHaveTextContent("Safe pattern “sample”");
+	});
+
 	it("loads separate auto-import lists from saved settings and preserves them through reset and save", async () => {
 		configs = [
 			{

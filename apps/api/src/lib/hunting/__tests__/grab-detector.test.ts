@@ -39,11 +39,7 @@ import type { RadarrClient } from "arr-sdk/radarr";
 import type { ReadarrClient } from "arr-sdk/readarr";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-	detectGrabbedItemsFromHistoryWithSdk,
-	detectLidarrGrabbedItems,
-	detectReadarrGrabbedItems,
-} from "../grab-detector.js";
+import { detectGrabbedItemsFromHistoryWithSdk, observeAlbumOrBookGrabs } from "../grab-detector.js";
 import type { ApiCallCounter } from "../pagination-helpers.js";
 
 const stubLogger = {
@@ -57,6 +53,7 @@ const stubLogger = {
 };
 
 interface HistoryRecord {
+	id?: number;
 	eventType: string;
 	date: string;
 	movieId?: number;
@@ -178,6 +175,36 @@ describe("detectGrabbedItemsFromHistoryWithSdk", () => {
 		expect(result.items.map((i) => i.title)).toEqual(["Movie 1", "Series 2", "Episode 3"]);
 	});
 
+	it("counts only distinct matching events with valid observation dates", async () => {
+		const matching = {
+			id: 10,
+			eventType: "grabbed",
+			date: new Date(Date.now() - 500).toISOString(),
+			movieId: 42,
+		};
+		const { client } = makeClient([
+			matching,
+			matching,
+			{ ...matching, id: 11, date: "invalid" },
+			{ ...matching, id: 12, date: new Date(Date.now() + 60_000).toISOString() },
+			{ ...matching, id: 13, date: PAST.toISOString() },
+			{ ...matching, id: 14, eventType: "downloadFolderImported" },
+			{ ...matching, id: 15, movieId: 1 },
+		]);
+		const result = await detectGrabbedItemsFromHistoryWithSdk(
+			client,
+			new Date(Date.now() - 60_000),
+			[42],
+			[],
+			[],
+			counter,
+			stubLogger as never,
+		);
+
+		expect(result).toMatchObject({ source: "history", observedCount: 1 });
+		expect(counter.count).toBe(1);
+	});
+
 	it("rejects non-grabbed events client-side even if the server returns them (defense)", async () => {
 		// arr-sdk's encodeEventType returns undefined on unknown enum keys and
 		// buildQueryParams strips undefined — so a typo, SDK regression, or
@@ -266,7 +293,7 @@ describe("detectGrabbedItemsFromHistoryWithSdk", () => {
 // silently re-introduce the bug for that service while these tests pass.
 // ===========================================================================
 
-describe("detectLidarrGrabbedItems", () => {
+describe("Lidarr album grab observations", () => {
 	let counter: ApiCallCounter;
 
 	beforeEach(() => {
@@ -281,7 +308,13 @@ describe("detectLidarrGrabbedItems", () => {
 		const getMock = vi.fn().mockResolvedValue({ records: [] });
 		const client = { history: { get: getMock } } as unknown as LidarrClient;
 
-		await detectLidarrGrabbedItems(client, PAST, [1], counter, stubLogger as never);
+		await observeAlbumOrBookGrabs(
+			{ provider: "Lidarr", client },
+			PAST,
+			[1],
+			counter,
+			stubLogger as never,
+		);
 
 		const options = getMock.mock.calls[0]![0] as Record<string, unknown>;
 		expect(options.eventType).toBe("grabbed");
@@ -292,6 +325,7 @@ describe("detectLidarrGrabbedItems", () => {
 		const getMock = vi.fn().mockResolvedValue({
 			records: [
 				{
+					id: 101,
 					eventType: "grabbed",
 					date: "2026-05-26T12:00:00Z",
 					albumId: 7,
@@ -307,11 +341,15 @@ describe("detectLidarrGrabbedItems", () => {
 		});
 		const client = { history: { get: getMock } } as unknown as LidarrClient;
 
-		const result = await detectLidarrGrabbedItems(client, PAST, [7], counter, stubLogger as never);
+		const result = await observeAlbumOrBookGrabs(
+			{ provider: "Lidarr", client },
+			PAST,
+			[7],
+			counter,
+			stubLogger as never,
+		);
 
-		expect(result.failed).toBe(false);
-		expect(result.items).toHaveLength(1);
-		expect(result.items[0]!.title).toBe("The actual album grab");
+		expect(result).toEqual({ source: "history", observedCount: 1 });
 	});
 
 	it("rejects non-grabbed events client-side even if the server returns them (defense)", async () => {
@@ -324,6 +362,7 @@ describe("detectLidarrGrabbedItems", () => {
 					sourceTitle: "Should be ignored — import",
 				},
 				{
+					id: 101,
 					eventType: "grabbed",
 					date: "2026-05-26T12:00:00Z",
 					albumId: 7,
@@ -333,11 +372,72 @@ describe("detectLidarrGrabbedItems", () => {
 		});
 		const client = { history: { get: getMock } } as unknown as LidarrClient;
 
-		const result = await detectLidarrGrabbedItems(client, PAST, [7], counter, stubLogger as never);
+		const result = await observeAlbumOrBookGrabs(
+			{ provider: "Lidarr", client },
+			PAST,
+			[7],
+			counter,
+			stubLogger as never,
+		);
 
-		expect(result.failed).toBe(false);
-		expect(result.items).toHaveLength(1);
-		expect(result.items[0]!.title).toBe("The actual album grab");
+		expect(result).toEqual({ source: "history", observedCount: 1 });
+	});
+
+	it("counts distinct dated observations, excluding future, invalid and unrelated history", async () => {
+		const date = new Date().toISOString();
+		const record = { id: 1, albumId: 7, date, eventType: "grabbed" };
+		const records = [
+			record,
+			{ ...record },
+			{ ...record, id: 2, date: "invalid" },
+			{ ...record, id: 3, date: "2035-01-01T00:00:00Z" },
+			{ ...record, id: 4, albumId: 99 },
+			{ ...record, id: 5, eventType: "trackFileImported" },
+		];
+		const client = {
+			history: { get: vi.fn().mockResolvedValue({ records }) },
+		} as unknown as LidarrClient;
+		expect(
+			await observeAlbumOrBookGrabs(
+				{ provider: "Lidarr", client },
+				PAST,
+				[7],
+				counter,
+				stubLogger as never,
+			),
+		).toEqual({
+			source: "history",
+			observedCount: 1,
+		});
+		expect(counter.count).toBe(1);
+	});
+
+	it("reports matching fallback queue entries as an observation, even on a duplicated page", async () => {
+		const client = {
+			history: { get: vi.fn().mockRejectedValue(new Error("unavailable")) },
+			queue: {
+				get: vi.fn().mockResolvedValue({
+					records: [
+						{ id: 1, albumId: 7 },
+						{ id: 1, albumId: 7 },
+						{ id: 2, albumId: 99 },
+					],
+				}),
+			},
+		} as unknown as LidarrClient;
+		expect(
+			await observeAlbumOrBookGrabs(
+				{ provider: "Lidarr", client },
+				PAST,
+				[7],
+				counter,
+				stubLogger as never,
+			),
+		).toEqual({
+			source: "queue",
+			observedCount: 1,
+		});
+		expect(counter.count).toBe(2);
 	});
 });
 
@@ -345,7 +445,7 @@ describe("detectLidarrGrabbedItems", () => {
 // Readarr parity tests (issue #472 regression pin across services)
 // ===========================================================================
 
-describe("detectReadarrGrabbedItems", () => {
+describe("Readarr book grab observations", () => {
 	let counter: ApiCallCounter;
 
 	beforeEach(() => {
@@ -360,7 +460,13 @@ describe("detectReadarrGrabbedItems", () => {
 		const getMock = vi.fn().mockResolvedValue({ records: [] });
 		const client = { history: { get: getMock } } as unknown as ReadarrClient;
 
-		await detectReadarrGrabbedItems(client, PAST, [1], counter, stubLogger as never);
+		await observeAlbumOrBookGrabs(
+			{ provider: "Readarr", client },
+			PAST,
+			[1],
+			counter,
+			stubLogger as never,
+		);
 
 		const options = getMock.mock.calls[0]![0] as Record<string, unknown>;
 		expect(options.eventType).toBe("grabbed");
@@ -371,12 +477,14 @@ describe("detectReadarrGrabbedItems", () => {
 		const getMock = vi.fn().mockResolvedValue({
 			records: [
 				{
+					id: 1,
 					eventType: "grabbed",
 					date: "2026-05-26T12:00:00Z",
 					bookId: 11,
 					sourceTitle: "The actual book grab",
 				},
 				{
+					id: 2,
 					eventType: "grabbed",
 					date: "2026-05-26T12:00:00Z",
 					bookId: 99,
@@ -386,29 +494,29 @@ describe("detectReadarrGrabbedItems", () => {
 		});
 		const client = { history: { get: getMock } } as unknown as ReadarrClient;
 
-		const result = await detectReadarrGrabbedItems(
-			client,
+		const result = await observeAlbumOrBookGrabs(
+			{ provider: "Readarr", client },
 			PAST,
 			[11],
 			counter,
 			stubLogger as never,
 		);
 
-		expect(result.failed).toBe(false);
-		expect(result.items).toHaveLength(1);
-		expect(result.items[0]!.title).toBe("The actual book grab");
+		expect(result).toEqual({ source: "history", observedCount: 1 });
 	});
 
 	it("rejects non-grabbed events client-side even if the server returns them (defense)", async () => {
 		const getMock = vi.fn().mockResolvedValue({
 			records: [
 				{
+					id: 3,
 					eventType: "bookFileImported",
 					date: "2026-05-26T12:00:00Z",
 					bookId: 11,
 					sourceTitle: "Should be ignored — import",
 				},
 				{
+					id: 4,
 					eventType: "grabbed",
 					date: "2026-05-26T12:00:00Z",
 					bookId: 11,
@@ -418,16 +526,42 @@ describe("detectReadarrGrabbedItems", () => {
 		});
 		const client = { history: { get: getMock } } as unknown as ReadarrClient;
 
-		const result = await detectReadarrGrabbedItems(
-			client,
+		const result = await observeAlbumOrBookGrabs(
+			{ provider: "Readarr", client },
 			PAST,
 			[11],
 			counter,
 			stubLogger as never,
 		);
 
-		expect(result.failed).toBe(false);
-		expect(result.items).toHaveLength(1);
-		expect(result.items[0]!.title).toBe("The actual book grab");
+		expect(result).toEqual({ source: "history", observedCount: 1 });
+	});
+
+	it("reports one matching dated book grab without crediting duplicates, invalid dates, or other books", async () => {
+		const grab = { id: 1, bookId: 7, date: new Date().toISOString(), eventType: "grabbed" };
+		const client = {
+			history: {
+				get: vi.fn().mockResolvedValue({
+					records: [
+						grab,
+						grab,
+						{ ...grab, id: 2, bookId: 8 },
+						{ ...grab, id: 3, date: "2035-01-01T00:00:00Z" },
+						{ ...grab, id: 4, date: "bad-date" },
+						{ ...grab, id: 5, eventType: "bookFileImported" },
+					],
+				}),
+			},
+		} as unknown as ReadarrClient;
+		expect(
+			await observeAlbumOrBookGrabs(
+				{ provider: "Readarr", client },
+				PAST,
+				[7],
+				counter,
+				stubLogger as never,
+			),
+		).toEqual({ source: "history", observedCount: 1 });
+		expect(counter.count).toBe(1);
 	});
 });

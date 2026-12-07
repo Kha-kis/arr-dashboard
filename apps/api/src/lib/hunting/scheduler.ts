@@ -48,6 +48,10 @@ class HuntingScheduler {
 	// up and multiply paginator memory + API-cap pressure. See issue #457.
 	private inFlightTick: Promise<void> | null = null;
 	private skippedTicksWhileBusy = 0;
+	// A tick may be awaiting slow database reads when scheduled hunts are
+	// stopped. Bind admission to the start/stop lifecycle that created it so a
+	// stale tick cannot resume after Stop, including across a quick restart.
+	private scheduledRunGeneration = 0;
 	// withTimeout does not cancel ARR commands. Keep per-instance ownership
 	// until the raw executor settles so a later tick cannot duplicate it.
 	private activeHuntExecutions = new Set<string>();
@@ -129,13 +133,14 @@ class HuntingScheduler {
 		if (!this.app) {
 			this.app = app;
 		}
+		const scheduledRunGeneration = ++this.scheduledRunGeneration;
 		this.running = true;
 
 		// Check every minute for hunts that need to run. Overlap protection
 		// lives in runTickIfIdle so we don't pollute the SchedulerRegistry
 		// stats with zero-work "ticks" when we skip due to a slow prior round.
 		this.intervalId = setInterval(() => {
-			this.runTickIfIdle();
+			this.runTickIfIdle(scheduledRunGeneration);
 		}, 60 * 1000);
 	}
 
@@ -151,7 +156,7 @@ class HuntingScheduler {
 	 * condition is visible to operators; the counter is summarized when the
 	 * busy tick finally completes.
 	 */
-	private runTickIfIdle(): void {
+	private runTickIfIdle(scheduledRunGeneration = this.scheduledRunGeneration): void {
 		if (this.shuttingDown) return;
 		if (this.inFlightTick) {
 			this.skippedTicksWhileBusy += 1;
@@ -165,7 +170,9 @@ class HuntingScheduler {
 		this.inFlightTick = this.trackWork(
 			(async () => {
 				try {
-					await this.trackTick(() => (this.shuttingDown ? Promise.resolve() : this.tick()));
+					await this.trackTick(() =>
+						this.shuttingDown ? Promise.resolve() : this.tick(scheduledRunGeneration),
+					);
 				} catch (error) {
 					log.error({ err: error }, "Scheduler tick failed");
 				} finally {
@@ -197,6 +204,7 @@ class HuntingScheduler {
 		}
 
 		this.running = false;
+		this.scheduledRunGeneration += 1;
 		// Keep app reference so manual hunts still work
 	}
 
@@ -239,8 +247,9 @@ class HuntingScheduler {
 	triggerManualHunt(
 		instanceId: string,
 		type: "missing" | "upgrade",
+		service?: string,
 	): { queued: boolean; message: string } {
-		const pauseReason = getHuntingSearchPauseReason();
+		const pauseReason = getHuntingSearchPauseReason(service, type);
 		if (pauseReason) return { queued: false, message: pauseReason };
 		if (this.shuttingDown) {
 			return { queued: false, message: "Hunting scheduler is shutting down" };
@@ -340,11 +349,11 @@ class HuntingScheduler {
 	/**
 	 * Main scheduler tick - runs every minute
 	 */
-	private async tick(): Promise<void> {
+	private async tick(scheduledRunGeneration: number): Promise<void> {
 		if (!this.app) return;
 
 		try {
-			await this.processScheduledHunts();
+			await this.processScheduledHunts(scheduledRunGeneration);
 		} catch (error) {
 			log.error({ err: error }, "Tick error");
 		}
@@ -353,22 +362,43 @@ class HuntingScheduler {
 	/**
 	 * Check and process scheduled hunts
 	 */
-	private async processScheduledHunts(): Promise<void> {
+	private async processScheduledHunts(scheduledRunGeneration?: number): Promise<void> {
 		if (!this.app || this.shuttingDown || getHuntingSearchPauseReason()) return;
+		const isCurrentScheduledRun = () =>
+			scheduledRunGeneration === undefined ||
+			(this.running &&
+				scheduledRunGeneration === this.scheduledRunGeneration &&
+				!this.shuttingDown);
 
 		const now = new Date();
 		const ONE_HOUR_MS = 60 * 60 * 1000;
 
-		// Reset expired API call counters, preserving the original hourly window alignment
+		// Reset expired portable counters only for an enabled legacy execution path.
+		// Sonarr Missing uses the destination's durable window instead.
 		const expiredConfigs = await this.app.prisma.huntConfig.findMany({
 			where: {
 				OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }],
 				apiCallsResetAt: { lt: now },
 			},
-			select: { id: true, apiCallsResetAt: true },
+			select: {
+				id: true,
+				apiCallsResetAt: true,
+				huntMissingEnabled: true,
+				huntUpgradesEnabled: true,
+				instance: { select: { service: true } },
+			},
 		});
+		if (!isCurrentScheduledRun()) return;
 		for (const ec of expiredConfigs) {
-			if (this.shuttingDown) return;
+			if (!isCurrentScheduledRun()) return;
+			const { service } = ec.instance;
+			const legacyMissing =
+				ec.huntMissingEnabled &&
+				service !== "SONARR" &&
+				!getHuntingSearchPauseReason(service, "missing");
+			const legacyUpgrade =
+				ec.huntUpgradesEnabled && !getHuntingSearchPauseReason(service, "upgrade");
+			if (!legacyMissing && !legacyUpgrade) continue;
 			// Advance from the original resetAt to avoid drift
 			let nextReset = ec.apiCallsResetAt
 				? new Date(ec.apiCallsResetAt.getTime() + ONE_HOUR_MS)
@@ -380,10 +410,11 @@ class HuntingScheduler {
 				where: { id: ec.id },
 				data: { apiCallsThisHour: 0, apiCallsResetAt: nextReset },
 			});
+			if (!isCurrentScheduledRun()) return;
 		}
 
 		// Get all enabled hunt configs (after reset, so counts are fresh)
-		if (this.shuttingDown) return;
+		if (!isCurrentScheduledRun()) return;
 		const configs = await this.app.prisma.huntConfig.findMany({
 			where: {
 				OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }],
@@ -392,11 +423,12 @@ class HuntingScheduler {
 				instance: true,
 			},
 		});
+		if (!isCurrentScheduledRun()) return;
 
 		for (const config of configs) {
-			if (this.shuttingDown) return;
+			if (!isCurrentScheduledRun()) return;
 			// Check if we're over API cap
-			if (config.apiCallsThisHour >= config.hourlyApiCap) {
+			if (config.instance.service !== "SONARR" && config.apiCallsThisHour >= config.hourlyApiCap) {
 				continue;
 			}
 
@@ -405,7 +437,10 @@ class HuntingScheduler {
 			// and ensures the queue is checked at execution time (not scheduling time).
 
 			// Check missing hunt schedule
-			if (config.huntMissingEnabled) {
+			if (
+				config.huntMissingEnabled &&
+				!getHuntingSearchPauseReason(config.instance.service, "missing")
+			) {
 				const lastMissing = config.lastMissingHunt ?? new Date(0);
 				const nextMissing = new Date(
 					lastMissing.getTime() + config.missingIntervalMins * 60 * 1000,
@@ -415,9 +450,13 @@ class HuntingScheduler {
 					await this.runHunt(config.instanceId, "missing");
 				}
 			}
+			if (!isCurrentScheduledRun()) return;
 
 			// Check upgrade hunt schedule
-			if (config.huntUpgradesEnabled) {
+			if (
+				config.huntUpgradesEnabled &&
+				!getHuntingSearchPauseReason(config.instance.service, "upgrade")
+			) {
 				const lastUpgrade = config.lastUpgradeHunt ?? new Date(0);
 				const nextUpgrade = new Date(
 					lastUpgrade.getTime() + config.upgradeIntervalMins * 60 * 1000,
@@ -484,6 +523,26 @@ class HuntingScheduler {
 					return;
 				}
 
+				if (getHuntingSearchPauseReason(config.instance.service, type)) return;
+
+				if (!isManual) {
+					const enabled =
+						type === "missing" ? config.huntMissingEnabled : config.huntUpgradesEnabled;
+					if (!enabled) return;
+
+					// The tick's config list is only a candidate snapshot. A prior
+					// manual/scheduled run or settings edit may have changed the
+					// persisted due time while this instance waited in the batch.
+					// Recheck the freshly loaded config immediately before admitting
+					// the scheduled run. Stop still allows work that already reached
+					// this guarded execution path to settle.
+					const lastRun = type === "missing" ? config.lastMissingHunt : config.lastUpgradeHunt;
+					const intervalMins =
+						type === "missing" ? config.missingIntervalMins : config.upgradeIntervalMins;
+					const nextRunAt = (lastRun?.getTime() ?? 0) + intervalMins * 60 * 1000;
+					if (Date.now() < nextRunAt) return;
+				}
+
 				// Create log entry with "running" status
 				const huntLogEntry = await this.app.prisma.huntLog.create({
 					data: {
@@ -502,7 +561,13 @@ class HuntingScheduler {
 					// Execute the actual hunt using hunt-executor with timeout protection
 					const execution = this.trackWork(
 						withIndependentCleanupOperationGuard(() =>
-							executeHuntWithSdk(this.app!, config.instance, config, type),
+							executeHuntWithSdk(
+								this.app!,
+								config.instance,
+								config,
+								type,
+								isManual ? "manual" : "scheduled",
+							),
 						),
 					);
 					executionStarted = true;
@@ -532,7 +597,9 @@ class HuntingScheduler {
 							foundItems:
 								result.grabbedItems.length > 0 ? JSON.stringify(result.grabbedItems) : null,
 							status: result.status,
-							message: result.message,
+							message: result.nextEligibleAt
+								? `${result.message} Next eligible time: ${result.nextEligibleAt}.`
+								: result.message,
 							durationMs,
 							completedAt: new Date(),
 						},
@@ -607,7 +674,9 @@ class HuntingScheduler {
 							?.notify(
 								{
 									eventType: "HUNT_FAILED",
-									title: `Hunt failed on ${config.instance.label}`,
+									title: result.commandOutcomeUnknown
+										? `Hunt command outcome unknown on ${config.instance.label}`
+										: `Hunt failed on ${config.instance.label}`,
 									body: result.message,
 									url: "/hunting",
 									metadata: huntMeta,
@@ -624,9 +693,10 @@ class HuntingScheduler {
 
 					// Update config timestamps and API call count (only if we actually made API calls)
 					if (result.status !== "skipped" && result.apiCallsMade > 0) {
-						const updateData: Record<string, unknown> = {
-							apiCallsThisHour: { increment: result.apiCallsMade },
-						};
+						const anchoredMissing = config.instance.service === "SONARR" && type === "missing";
+						const updateData: Record<string, unknown> = anchoredMissing
+							? {}
+							: { apiCallsThisHour: { increment: result.apiCallsMade } };
 
 						if (type === "missing") {
 							updateData.lastMissingHunt = new Date();
@@ -634,7 +704,7 @@ class HuntingScheduler {
 							updateData.lastUpgradeHunt = new Date();
 						}
 
-						if (!config.apiCallsResetAt) {
+						if (!anchoredMissing && !config.apiCallsResetAt) {
 							updateData.apiCallsResetAt = new Date(Date.now() + 60 * 60 * 1000);
 						}
 

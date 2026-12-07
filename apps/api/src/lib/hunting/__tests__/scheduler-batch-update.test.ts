@@ -7,9 +7,16 @@
  */
 
 import type { FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
+import * as commandPause from "../command-pause.js";
 import { getHuntingScheduler } from "../scheduler.js";
+
+const expiredLegacyHunt = {
+	huntMissingEnabled: true,
+	huntUpgradesEnabled: true,
+	instance: { service: "RADARR" },
+};
 
 describe("HuntingScheduler - API Counter Reset", () => {
 	let mockPrisma: {
@@ -27,8 +34,10 @@ describe("HuntingScheduler - API Counter Reset", () => {
 	};
 
 	let mockApp: Partial<FastifyInstance>;
+	let pauseOverride: MockInstance<typeof commandPause.getHuntingSearchPauseReason>;
 
 	beforeEach(() => {
+		pauseOverride = vi.spyOn(commandPause, "getHuntingSearchPauseReason").mockReturnValue(null);
 		mockPrisma = {
 			huntConfig: {
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -58,6 +67,7 @@ describe("HuntingScheduler - API Counter Reset", () => {
 
 	afterEach(() => {
 		getHuntingScheduler().stop();
+		pauseOverride.mockRestore();
 		vi.clearAllMocks();
 	});
 
@@ -66,8 +76,8 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		const expiredResetTime = new Date(now.getTime() - 60 * 60 * 1000); // 1 hour ago
 
 		const expiredConfigs = [
-			{ id: "config-1", apiCallsResetAt: expiredResetTime },
-			{ id: "config-2", apiCallsResetAt: expiredResetTime },
+			{ ...expiredLegacyHunt, id: "config-1", apiCallsResetAt: expiredResetTime },
+			{ ...expiredLegacyHunt, id: "config-2", apiCallsResetAt: expiredResetTime },
 		];
 
 		// First findMany: find expired configs for reset
@@ -83,7 +93,13 @@ describe("HuntingScheduler - API Counter Reset", () => {
 				OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }],
 				apiCallsResetAt: { lt: expect.any(Date) },
 			},
-			select: { id: true, apiCallsResetAt: true },
+			select: {
+				id: true,
+				apiCallsResetAt: true,
+				huntMissingEnabled: true,
+				huntUpgradesEnabled: true,
+				instance: { select: { service: true } },
+			},
 		});
 
 		// Should reset each config individually (preserving per-config window alignment)
@@ -104,13 +120,33 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		});
 	});
 
+	it("leaves restored legacy reset windows alone when only durable Sonarr Missing runs", async () => {
+		pauseOverride.mockRestore();
+		const resetAt = new Date(Date.now() - 3_600_000);
+		mockPrisma.huntConfig.findMany
+			.mockResolvedValueOnce([
+				{ ...expiredLegacyHunt, id: "paused-radarr", apiCallsResetAt: resetAt },
+				{
+					...expiredLegacyHunt,
+					id: "restored-sonarr",
+					apiCallsResetAt: resetAt,
+					instance: { service: "SONARR" },
+				},
+			])
+			.mockResolvedValueOnce([]);
+		await (getHuntingScheduler() as any).processScheduledHunts();
+		expect(mockPrisma.huntConfig.update).not.toHaveBeenCalled();
+	});
+
 	it("should advance reset time by 1 hour from the original window, not from now", async () => {
 		const now = new Date();
 		// Expired 10 minutes ago — original reset was at now - 10min
 		const originalResetAt = new Date(now.getTime() - 10 * 60 * 1000);
 
 		mockPrisma.huntConfig.findMany
-			.mockResolvedValueOnce([{ id: "config-1", apiCallsResetAt: originalResetAt }])
+			.mockResolvedValueOnce([
+				{ ...expiredLegacyHunt, id: "config-1", apiCallsResetAt: originalResetAt },
+			])
 			.mockResolvedValueOnce([]);
 
 		const scheduler = getHuntingScheduler() as any;
@@ -131,7 +167,9 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		const longExpiredResetAt = new Date(now.getTime() - 3 * 60 * 60 * 1000);
 
 		mockPrisma.huntConfig.findMany
-			.mockResolvedValueOnce([{ id: "config-1", apiCallsResetAt: longExpiredResetAt }])
+			.mockResolvedValueOnce([
+				{ ...expiredLegacyHunt, id: "config-1", apiCallsResetAt: longExpiredResetAt },
+			])
 			.mockResolvedValueOnce([]);
 
 		const scheduler = getHuntingScheduler() as any;
@@ -168,6 +206,3 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		expect(callOrder).toEqual(["findExpired", "findEnabled"]);
 	});
 });
-
-// Exercise the existing execution behavior with the release pause lifted.
-vi.mock("../command-pause.js", () => ({ getHuntingSearchPauseReason: () => null }));

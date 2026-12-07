@@ -1128,6 +1128,7 @@
 		/* Primary: Hot pink - THE Cyberpunk color */
 		--primary: 342 100% 58%;
 		--primary-foreground: 0 0% 100%;
+		--button-primary-background: linear-gradient(135deg, #ff2a6d 0%, #d4145a 100%);
 		/* Accent: Electric cyan */
 		--accent: 185 95% 46%;
 		--accent-foreground: 0 0% 0%;
@@ -2117,7 +2118,7 @@
 	/* Cyberpunk - Primary buttons with NEON GLOW (static, no pulse) */
 	[data-theme="cyberpunk"] button[class*="bg-primary"],
 	[data-theme="cyberpunk"] [role="button"][class*="bg-primary"] {
-		background: linear-gradient(135deg, #ff2a6d 0%, #d4145a 100%) !important;
+		background: var(--button-primary-background) !important;
 		color: #fff !important;
 		font-weight: 700 !important;
 		text-transform: uppercase;

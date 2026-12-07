@@ -1,0 +1,126 @@
+import { describe, expect, it, vi } from "vitest";
+import type { Prisma } from "../../prisma.js";
+import { assertSearchGrabConnectionMutation } from "../grab-connection-guard.js";
+
+function sonarrConnectionFixture() {
+	const current = {
+		id: "bound-sonarr",
+		service: "SONARR" as const,
+		enabled: true,
+		baseUrl: "http://sonarr.invalid:8989",
+		encryptedApiKey: "synthetic-key",
+		encryptionIv: "synthetic-iv",
+		encryptedHttpAuthCredentials: null,
+		httpAuthEncryptionIv: null,
+	};
+	const lockHuntingControl = vi.fn().mockResolvedValue({ count: 1 });
+	const findHuntClaim = vi.fn().mockResolvedValue({ operationId: "possible-send" });
+	const lockService = vi.fn().mockResolvedValue(1);
+	const tx = {
+		$executeRaw: lockService,
+		serviceInstance: { findFirst: vi.fn().mockResolvedValue(current) },
+		searchGrabClaim: { findFirst: vi.fn().mockResolvedValue(null) },
+		huntDispatchControl: { updateMany: lockHuntingControl },
+		huntDispatchClaim: { findFirst: findHuntClaim },
+	} as unknown as Prisma.TransactionClient;
+	return { tx, current, lockHuntingControl, findHuntClaim, lockService };
+}
+
+describe("connection mutation with a Sonarr dispatch mark", () => {
+	it.each([
+		{ changes: { baseUrl: "http://replacement.invalid:8989" } },
+		{ changes: { enabled: false } },
+		{ changes: { encryptedApiKey: "replacement-key", encryptionIv: "replacement-iv" } },
+		{ deleting: true },
+	])(
+		"withholds an identity change while the offer outcome is unresolved (%j)",
+		async (mutation) => {
+			const f = sonarrConnectionFixture();
+			await expect(
+				assertSearchGrabConnectionMutation(f.tx, {
+					userId: "owner",
+					expected: f.current,
+					...mutation,
+				}),
+			).rejects.toThrow("unconfirmed Hunting submission");
+			expect(f.lockHuntingControl).toHaveBeenCalledBefore(f.findHuntClaim);
+			expect(f.findHuntClaim).toHaveBeenCalledWith({
+				where: {
+					provider: "SONARR",
+					ownerId: "owner",
+					instanceId: f.current.id,
+					phase: "DISPATCH_MARKED",
+				},
+				select: { operationId: true },
+			});
+		},
+	);
+
+	it("allows a no-op identity submission and an identity change with no marked offer", async () => {
+		const f = sonarrConnectionFixture();
+		await assertSearchGrabConnectionMutation(f.tx, { userId: "owner", expected: f.current });
+		expect(f.lockHuntingControl).not.toHaveBeenCalled();
+		f.lockService.mockClear();
+		f.findHuntClaim.mockResolvedValue(null);
+		await expect(
+			assertSearchGrabConnectionMutation(f.tx, {
+				userId: "owner",
+				expected: f.current,
+				changes: { baseUrl: "http://replacement.invalid:8989" },
+			}),
+		).resolves.toBeUndefined();
+		expect(f.lockHuntingControl).toHaveBeenCalledBefore(f.lockService);
+	});
+
+	it("allows a cosmetic equivalent Sonarr URL save while an offer is marked", async () => {
+		const f = sonarrConnectionFixture();
+		f.current.baseUrl = "http://sonarr.invalid:8989/";
+		await expect(
+			assertSearchGrabConnectionMutation(f.tx, {
+				userId: "owner",
+				expected: f.current,
+				changes: { baseUrl: "http://sonarr.invalid:8989" },
+			}),
+		).resolves.toBeUndefined();
+		expect(f.lockHuntingControl).toHaveBeenCalledBefore(f.lockService);
+		expect(f.findHuntClaim).not.toHaveBeenCalled();
+	});
+
+	it("holds canonical spellings that still change the Sonarr command path", async () => {
+		const f = sonarrConnectionFixture();
+		f.current.baseUrl = "http://sonarr.invalid:8989/sonarr//";
+		await expect(
+			assertSearchGrabConnectionMutation(f.tx, {
+				userId: "owner",
+				expected: f.current,
+				changes: { baseUrl: "http://sonarr.invalid:8989/sonarr" },
+			}),
+		).rejects.toThrow("unconfirmed Hunting submission");
+	});
+
+	it("still holds a real Sonarr retarget while an offer is marked", async () => {
+		const f = sonarrConnectionFixture();
+		await expect(
+			assertSearchGrabConnectionMutation(f.tx, {
+				userId: "owner",
+				expected: f.current,
+				changes: { baseUrl: "http://replacement.invalid:8989" },
+			}),
+		).rejects.toThrow("unconfirmed Hunting submission");
+		expect(f.findHuntClaim).toHaveBeenCalledOnce();
+	});
+});
+
+it("keeps ordinary unheld non-Prowlarr mutations independent of legacy endpoint spelling", async () => {
+	const f = sonarrConnectionFixture();
+	const legacy = { ...f.current, service: "RADARR" as const, baseUrl: "legacy-url" };
+	vi.mocked(f.tx.serviceInstance.findFirst).mockResolvedValue(legacy as never);
+	await expect(
+		assertSearchGrabConnectionMutation(f.tx, {
+			userId: "owner",
+			expected: legacy,
+			deleting: true,
+		}),
+	).resolves.toBeUndefined();
+	expect(f.lockHuntingControl).not.toHaveBeenCalled();
+});

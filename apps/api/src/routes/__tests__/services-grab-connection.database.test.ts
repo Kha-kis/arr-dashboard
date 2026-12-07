@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+	markSonarrMissingOffer,
+	reserveSonarrMissingOffer,
+} from "../../lib/hunting/hunt-sonarr-admission.js";
+import { readSonarrMissingDispatchWitness } from "../../lib/hunting/hunt-sonarr-witness.js";
 import { createSearchGrabRepository } from "../../lib/search/grab-repository.js";
 import { createNativeGrabFixture } from "../search/__tests__/grab-native.fixture.js";
 
@@ -193,6 +198,77 @@ describe("registered connection mutation versus native durable Grab", () => {
 		expect((await edit({ apiKey: "synthetic-replacement-key" })).statusCode).toBe(200);
 		expect((await submit(old)).statusCode).toBe(409);
 		expect(await fixture.attempts()).toEqual([]);
+		expect(fixture.posts).toEqual([]);
+	});
+	it("orders a native Hunting mark against identity edits and preserves the possible send", async () => {
+		const ownerId = fixture.user.id;
+		const prisma = fixture.native.prisma;
+		const sonarr = await fixture.run(async () => {
+			const key = fixture.encryptor.encrypt("synthetic-sonarr-key");
+			const row = await prisma.serviceInstance.create({
+				data: {
+					userId: ownerId,
+					service: "SONARR",
+					label: "Synthetic Sonarr",
+					baseUrl: fixture.instance.baseUrl,
+					encryptedApiKey: key.value,
+					encryptionIv: key.iv,
+				},
+			});
+			await prisma.huntConfig.create({ data: { instanceId: row.id, monitoredOnly: true } });
+			return row;
+		});
+		const url = `/api/services/${sonarr.id}`;
+		const update = (payload: object) => fixture.app.inject({ method: "PUT", url, payload });
+		const readConnection = () =>
+			fixture.run(() => prisma.serviceInstance.findUniqueOrThrow({ where: { id: sonarr.id } }));
+		const incarnation = "synthetic-grab-service";
+		const first = await fixture.run(async () => {
+			const witness = await readSonarrMissingDispatchWitness(prisma, ownerId, sonarr.id);
+			expect(witness).not.toBeNull();
+			if (!witness) throw new Error("Synthetic Sonarr witness unavailable");
+			await prisma.huntDispatchControl.create({
+				data: {
+					id: 1,
+					protocolVersion: 2,
+					incarnation,
+					state: "ACTIVE",
+					authorityEpoch: 1n,
+					boundInstanceId: sonarr.id,
+					boundConnectionWitness: witness.connectionWitness,
+					budgetResetAtMs: BigInt(Date.now() + 60_000),
+				},
+			});
+			return reserveSonarrMissingOffer(prisma, {
+				incarnation,
+				authorityEpoch: 1n,
+				ownerId,
+				instanceId: sonarr.id,
+				origin: "manual",
+				connectionWitness: witness.connectionWitness,
+				policyWitness: witness.policyWitness,
+				operationDeadline: performance.now() + 15_000,
+				target: { seriesId: 21, seasonNumber: 3, episodeIds: [31, 32] },
+			});
+		});
+		await fixture.run(() => markSonarrMissingOffer(prisma, first, fixture.runtime));
+		const before = await readConnection();
+		const changed = await update({ apiKey: "synthetic-sonarr-replacement-key" });
+		expect(changed.statusCode).toBe(409);
+		expect(changed.body).toContain("unconfirmed Hunting submission");
+		const deleted = await fixture.app.inject({ method: "DELETE", url });
+		expect(deleted.statusCode, deleted.body).toBe(409);
+		expect(deleted.body).toContain("unconfirmed Hunting submission");
+		expect(await readConnection()).toEqual(before);
+		expect((await update({ label: "Renamed synthetic Sonarr" })).statusCode).toBe(200);
+		await fixture.run(async () => {
+			const claim = await prisma.huntDispatchClaim.findUniqueOrThrow({
+				where: { operationId: first.operationId },
+			});
+			expect(claim).toMatchObject({ phase: "DISPATCH_MARKED", instanceId: sonarr.id });
+			const control = await prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } });
+			expect(control).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+		});
 		expect(fixture.posts).toEqual([]);
 	});
 	it("does not borrow another owner's connection or held state", async () => {

@@ -63,3 +63,38 @@ export const BackupIntervalType = {
 } as const
 
 export type BackupIntervalType = (typeof BackupIntervalType)[keyof typeof BackupIntervalType]
+
+
+export const HuntDispatchState = {
+  HELD: 'HELD',
+  ACTIVE: 'ACTIVE'
+} as const
+
+export type HuntDispatchState = (typeof HuntDispatchState)[keyof typeof HuntDispatchState]
+
+
+export const HuntDispatchCursorScope = {
+  CATALOG: 'CATALOG',
+  SERIES: 'SERIES'
+} as const
+
+export type HuntDispatchCursorScope = (typeof HuntDispatchCursorScope)[keyof typeof HuntDispatchCursorScope]
+
+
+export const HuntDispatchTarget = {
+  SERIES: 'SERIES',
+  SEASON: 'SEASON',
+  EPISODE: 'EPISODE'
+} as const
+
+export type HuntDispatchTarget = (typeof HuntDispatchTarget)[keyof typeof HuntDispatchTarget]
+
+
+export const HuntDispatchPhase = {
+  PREPARED: 'PREPARED',
+  DISPATCH_MARKED: 'DISPATCH_MARKED',
+  ACKNOWLEDGED: 'ACKNOWLEDGED',
+  PROVEN_NOT_OFFERED: 'PROVEN_NOT_OFFERED'
+} as const
+
+export type HuntDispatchPhase = (typeof HuntDispatchPhase)[keyof typeof HuntDispatchPhase]
