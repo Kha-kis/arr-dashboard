@@ -1,4 +1,4 @@
-import type { QueueActionCapabilities, QueueItem } from "@arr/shared";
+import { type QueueActionCapabilities, type QueueItem, queueItemSchema } from "@arr/shared";
 import type { LidarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
 import { toNumber, toStringValue } from "../data/values.js";
 
@@ -337,6 +337,13 @@ export const normalizeQueueItem = (
 		errorMessage: toStringValue(anyItem.errorMessage ?? anyItem.error),
 		service,
 	};
+
+	if (service === "sonarr" || service === "radarr") {
+		const score = queueItemSchema.shape.customFormatScore.safeParse(anyItem.customFormatScore);
+		if (score.success && score.data !== undefined) {
+			normalized.customFormatScore = score.data;
+		}
+	}
 
 	normalized.actions = deriveQueueActions(item);
 
