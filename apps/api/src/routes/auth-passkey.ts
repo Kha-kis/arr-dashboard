@@ -325,9 +325,15 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 					if (!user?.hashedPassword && !verifiedOidc) return "verification-required";
 				}
 
-				return (await passkeyService.deleteCredential(userId, parsed.credentialId, tx))
-					? "removed"
-					: "not-found";
+				if (!(await passkeyService.deleteCredential(userId, parsed.credentialId, tx))) {
+					return "not-found";
+				}
+				await app.sessionService.invalidateAllUserSessions(
+					userId,
+					request.sessionToken ?? undefined,
+					tx,
+				);
+				return "removed";
 			}),
 		);
 		if (outcome === "verification-required") {
@@ -338,17 +344,6 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 		}
 		if (outcome === "not-found") {
 			return reply.status(404).send({ error: "Credential not found" });
-		}
-
-		// Invalidate all other sessions (keep current session)
-		if (request.sessionToken) {
-			await app.sessionService.invalidateAllUserSessions(
-				request.currentUser.id,
-				request.sessionToken,
-			);
-		} else {
-			// Fallback: invalidate all sessions if sessionToken is somehow unavailable
-			await app.sessionService.invalidateAllUserSessions(request.currentUser.id);
 		}
 
 		request.log.info("Passkey deleted");

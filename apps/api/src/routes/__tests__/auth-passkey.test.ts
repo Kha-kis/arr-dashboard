@@ -457,7 +457,7 @@ describe("DELETE /auth/passkey/credentials", () => {
 		);
 	});
 
-	it("invalidates other sessions after successful deletion", async () => {
+	it("invalidates other sessions in the same transaction as credential deletion", async () => {
 		// Multiple passkeys — no safety check needed
 		mockPrisma.webAuthnCredential.count.mockResolvedValue(2);
 
@@ -467,10 +467,12 @@ describe("DELETE /auth/passkey/credentials", () => {
 
 		expect(res.statusCode).toBe(200);
 
-		// Other sessions should be invalidated, preserving current session
+		const transaction = mockPasskeyService.deleteCredential.mock.calls[0]?.[2];
+		expect(transaction).toBeDefined();
 		expect(mockSessionService.invalidateAllUserSessions).toHaveBeenCalledWith(
 			"user-1",
 			"mock-session-token",
+			transaction,
 		);
 	});
 
