@@ -255,6 +255,8 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 					return reply.status(404).send({ error: "User not found" });
 				}
 
+				await passkeyService.recordAuthenticationUse(verification);
+
 				// Create session with metadata
 				const metadata = getSessionMetadata(request);
 				const session = await app.sessionService.createSession(user.id, true, metadata);
