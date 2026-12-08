@@ -107,16 +107,24 @@ async function hasProvingSession(
 	return session?.userId === userId && session.expiresAt > new Date();
 }
 
+/** Serialize provider-dependent writes without changing the settings timestamp. */
+export async function lockOidcProviderRow(tx: Prisma.TransactionClient, providerId: number) {
+	const locked = await tx.$executeRaw`
+		UPDATE "oidc_providers" SET "id" = "id" WHERE "id" = ${providerId}
+	`;
+	return locked === 1;
+}
+
 /** Use the same provider lock order as link, password and provider removal. */
 async function lockVerifiedSettings(
 	tx: Prisma.TransactionClient,
 	proof: Verification,
 	userId: string,
 ): Promise<boolean> {
-	const locked = await tx.$executeRaw`
-		UPDATE "oidc_providers" SET "id" = "id" WHERE "id" = ${proof.provider.id}
-	`;
-	return locked === 1 && (await matchesVerifiedSettings(tx, proof, userId));
+	return (
+		(await lockOidcProviderRow(tx, proof.provider.id)) &&
+		(await matchesVerifiedSettings(tx, proof, userId))
+	);
 }
 
 export async function lockVerifiedOidcFallback(

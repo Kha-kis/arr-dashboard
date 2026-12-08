@@ -5,6 +5,7 @@ import * as oauth from "oauth4webapi";
 import { z } from "zod";
 import { warmConnectionsForUser } from "../lib/arr/connection-warmer.js";
 import {
+	lockOidcProviderRow,
 	oidcProviderAuthVersion,
 	rememberVerifiedOidcFallback,
 } from "../lib/auth/oidc-fallback.js";
@@ -597,7 +598,7 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 
 			// Create session with metadata
 			const metadata = getSessionMetadata(request);
-			const verifiedProviderAt = new Date();
+			let verifiedProviderAt = new Date();
 			const session = isAccountAction
 				? await app.sessionService.rotateActiveSession(
 						request.sessionToken!,
@@ -650,13 +651,19 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 							true,
 							metadata,
 							async (tx) => {
-								const providerStillCurrent = await tx.oIDCProvider.updateMany({
-									where: providerAuthVersion,
-									data: { updatedAt: verifiedProviderAt },
-								});
-								if (providerStillCurrent.count !== 1) {
+								if (!(await lockOidcProviderRow(tx, dbProvider.id))) {
 									return false;
 								}
+								const currentProvider = await tx.oIDCProvider.findFirst({
+									where: providerAuthVersion,
+									select: { updatedAt: true },
+								});
+								if (!currentProvider) {
+									return false;
+								}
+								// Use the locked settings version without making this login
+								// invalidate another account's verification.
+								verifiedProviderAt = currentProvider.updatedAt;
 								const linked = await tx.oIDCAccount.updateMany({
 									where: {
 										id: oidcAccount!.id,

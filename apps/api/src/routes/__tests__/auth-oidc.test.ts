@@ -150,6 +150,7 @@ function createMockPrisma() {
 			deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
 			updateMany: vi.fn().mockResolvedValue({ count: 1 }),
 		},
+		$executeRaw: vi.fn().mockResolvedValue(1),
 		$transaction: vi.fn().mockImplementation(async (fn: any) => {
 			return fn({
 				user: userMock,
@@ -988,7 +989,9 @@ describe("GET /auth/oidc/callback", () => {
 			},
 			data: { updatedAt: expect.any(Date) },
 		});
-		expect(mockPrisma.oIDCProvider.updateMany).toHaveBeenCalledWith({
+		expect(mockPrisma.$executeRaw).toHaveBeenCalledTimes(1);
+		expect(mockPrisma.oIDCProvider.updateMany).not.toHaveBeenCalled();
+		expect(mockPrisma.oIDCProvider.findFirst).toHaveBeenLastCalledWith({
 			where: {
 				id: 1,
 				enabled: true,
@@ -1000,7 +1003,7 @@ describe("GET /auth/oidc/callback", () => {
 				scopes: "openid,email,profile",
 				createdAt: new Date("2026-07-29T00:00:00.000Z"),
 			},
-			data: { updatedAt: expect.any(Date) },
+			select: { updatedAt: true },
 		});
 		expect(mockSessionService.createSessionIfAuthorized).toHaveBeenCalledWith(
 			"admin-user",
@@ -1046,7 +1049,6 @@ describe("GET /auth/oidc/callback", () => {
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
-		mockPrisma.oIDCProvider.updateMany.mockResolvedValueOnce({ count: 0 });
 
 		const login = await app.inject({
 			method: "POST",
@@ -1055,6 +1057,9 @@ describe("GET /auth/oidc/callback", () => {
 		const authorizationUrl = new URL(JSON.parse(login.payload).authorizationUrl);
 		const state = authorizationUrl.searchParams.get("state");
 
+		mockPrisma.oIDCProvider.findFirst
+			.mockResolvedValueOnce(makeOidcProvider())
+			.mockResolvedValueOnce(null);
 		const callback = await app.inject({
 			method: "GET",
 			url: `/auth/oidc/callback?code=mock-auth-code&state=${encodeURIComponent(state ?? "")}`,
@@ -1062,6 +1067,7 @@ describe("GET /auth/oidc/callback", () => {
 
 		expect(callback.statusCode).toBe(401);
 		expect(JSON.parse(callback.payload).error).toContain("no longer linked");
+		expect(mockPrisma.$executeRaw).toHaveBeenCalledTimes(1);
 		expect(mockPrisma.oIDCAccount.updateMany).not.toHaveBeenCalled();
 		expect(mockSessionService.attachCookie).not.toHaveBeenCalled();
 	});
@@ -1103,10 +1109,8 @@ describe("GET /auth/oidc/callback", () => {
 
 		expect(firstCallback.statusCode).toBe(302);
 		expect(secondCallback.statusCode).toBe(302);
-		expect(mockPrisma.oIDCProvider.updateMany).toHaveBeenCalledTimes(2);
-		for (const [call] of mockPrisma.oIDCProvider.updateMany.mock.calls) {
-			expect(call.where).not.toHaveProperty("updatedAt");
-		}
+		expect(mockPrisma.$executeRaw).toHaveBeenCalledTimes(2);
+		expect(mockPrisma.oIDCProvider.updateMany).not.toHaveBeenCalled();
 	});
 
 	it("still refuses an unlinked OIDC identity when no authenticated admin initiated the flow", async () => {

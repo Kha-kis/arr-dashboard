@@ -21,14 +21,18 @@ vi.mock("../../lib/auth/oidc-provider.js", () => ({
 		async getAuthorizationUrl(state: string) {
 			return `https://provider.invalid/authorize?state=${encodeURIComponent(state)}`;
 		}
-		async exchangeCode() {
-			return { access_token: "synthetic-access-token", id_token: "synthetic-id-token" };
+		async exchangeCode(query: URLSearchParams) {
+			const subject =
+				query.get("code") === "second-synthetic-code"
+					? "different-synthetic-subject"
+					: "synthetic-oidc-account";
+			return { access_token: subject, id_token: subject };
 		}
-		extractIdTokenClaims() {
-			return { sub: "synthetic-oidc-account" };
+		extractIdTokenClaims(idToken: string) {
+			return { sub: idToken };
 		}
-		async getUserInfo() {
-			return { sub: "synthetic-oidc-account" };
+		async getUserInfo(accessToken: string) {
+			return { sub: accessToken };
 		}
 	},
 }));
@@ -121,7 +125,11 @@ async function fixture(passwordBacked = true) {
 	};
 	const actor = await makeCookie();
 	const peer = await makeCookie();
-	async function verify(intent: "test" | "link" | "login", initiatingCookie?: string) {
+	async function verify(
+		intent: "test" | "link" | "login",
+		initiatingCookie?: string,
+		code = "synthetic-code",
+	) {
 		const headers = initiatingCookie ? { cookie: initiatingCookie } : {};
 		const login = await app.inject({
 			method: "POST",
@@ -134,7 +142,7 @@ async function fixture(passwordBacked = true) {
 		const callback = await app.inject({
 			method: "GET",
 			url: "/auth/oidc/callback",
-			query: { code: "synthetic-code", state: state! },
+			query: { code, state: state! },
 			headers,
 		});
 		expect(callback.statusCode).toBe(302);
@@ -233,6 +241,46 @@ describe("OIDC fallback verification at credential removal", () => {
 		).not.toBeNull();
 	});
 
+	it.each(["password", "last passkey"] as const)(
+		"keeps verification for %s removal when another linked account signs in",
+		async (credential) => {
+			const passwordBacked = credential === "password";
+			const { prisma, actor, peer, verify, removePassword, removePasskey, status } =
+				await fixture(passwordBacked);
+			const other = "different-synthetic-user";
+			await prisma.user.create({
+				data: { id: other, username: other, hashedPassword: await hashPassword(password) },
+			});
+			await prisma.oIDCAccount.create({
+				data: { userId: other, providerUserId: "different-synthetic-subject" },
+			});
+			const otherUser = await prisma.user.findUniqueOrThrow({ where: { id: other } });
+			const verified = await verify("test", actor);
+			const providerBefore = await prisma.oIDCProvider.findUniqueOrThrow({ where: { id: 1 } });
+
+			const otherSession = await verify("login", undefined, "second-synthetic-code");
+			expect((await status(otherSession)).json().user.id).toBe(other);
+			expect((await status(verified)).json().user.id).toBe(identity);
+
+			const remove = passwordBacked ? removePassword : removePasskey;
+			expect((await remove(verified)).statusCode).toBe(200);
+			expect(await prisma.oIDCProvider.findUniqueOrThrow({ where: { id: 1 } })).toEqual(
+				providerBefore,
+			);
+			expect(
+				(await prisma.user.findUniqueOrThrow({ where: { id: identity } })).hashedPassword,
+			).toBeNull();
+			expect(await prisma.webAuthnCredential.count({ where: { userId: identity } })).toBe(
+				passwordBacked ? 1 : 0,
+			);
+			expect(await prisma.user.findUniqueOrThrow({ where: { id: other } })).toEqual(otherUser);
+			expect(await prisma.oIDCAccount.count()).toBe(2);
+			expect((await status(verified)).statusCode).toBe(200);
+			expect((await status(peer)).statusCode).toBe(401);
+			expect((await status(otherSession)).statusCode).toBe(200);
+		},
+	);
+
 	it("requires verification again when the session proving the fallback signs out", async () => {
 		const { app, prisma, actor, verify, removePassword, status } = await fixture();
 		const verified = await verify("login");
@@ -324,18 +372,33 @@ describe("OIDC fallback verification at credential removal", () => {
 		expect((await status(peer)).statusCode).toBe(200);
 	});
 
-	it("requires verification again after the configured provider changes", async () => {
-		const { prisma, actor, verify, removePassword } = await fixture();
-		const verified = await verify("test", actor);
-		await prisma.oIDCProvider.update({
-			where: { id: 1 },
-			data: { clientId: "replacement-client" },
-		});
-		expect((await removePassword(verified)).statusCode).toBe(400);
-		expect(
-			(await prisma.user.findUniqueOrThrow({ where: { id: identity } })).hashedPassword,
-		).not.toBeNull();
-	});
+	it.each(["changes", "changes and is restored"] as const)(
+		"requires verification again when the provider configuration %s",
+		async (transition) => {
+			const { prisma, actor, peer, verify, removePassword, status } = await fixture();
+			const verified = await verify("login");
+			const original = await prisma.oIDCProvider.findUniqueOrThrow({ where: { id: 1 } });
+			const editedAt = new Date(original.updatedAt.getTime() + 1);
+			await prisma.oIDCProvider.update({
+				where: { id: 1 },
+				data: { clientId: "replacement-client", updatedAt: editedAt },
+			});
+			if (transition === "changes and is restored") {
+				await prisma.oIDCProvider.update({
+					where: { id: 1 },
+					data: { clientId: original.clientId, updatedAt: new Date(editedAt.getTime() + 1) },
+				});
+			}
+			expect((await removePassword(actor)).statusCode).toBe(400);
+			expect(
+				(await prisma.user.findUniqueOrThrow({ where: { id: identity } })).hashedPassword,
+			).not.toBeNull();
+			expect(await prisma.webAuthnCredential.count()).toBe(1);
+			expect((await status(actor)).statusCode).toBe(200);
+			expect((await status(peer)).statusCode).toBe(200);
+			expect((await status(verified)).statusCode).toBe(200);
+		},
+	);
 
 	it("requires verification again after relinking the provider account", async () => {
 		const { prisma, actor, verify, removePassword } = await fixture();
