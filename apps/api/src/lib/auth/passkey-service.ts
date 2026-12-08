@@ -13,6 +13,7 @@ import {
 } from "@simplewebauthn/server";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import type { FastifyInstance } from "fastify";
+import type { Prisma } from "../prisma.js";
 
 /**
  * Verify that a crypto implementation has the required Web Crypto API methods.
@@ -285,8 +286,12 @@ export class PasskeyService {
 	/**
 	 * Delete a passkey credential
 	 */
-	async deleteCredential(userId: string, credentialId: string): Promise<boolean> {
-		const result = await this.app.prisma.webAuthnCredential.deleteMany({
+	async deleteCredential(
+		userId: string,
+		credentialId: string,
+		database: Pick<Prisma.TransactionClient, "webAuthnCredential"> = this.app.prisma,
+	): Promise<boolean> {
+		const result = await database.webAuthnCredential.deleteMany({
 			where: {
 				id: credentialId,
 				userId, // Ensure user can only delete their own credentials

@@ -8,7 +8,7 @@ Three authentication methods (configured during setup):
 
 | Method | Requires | Notes |
 |--------|----------|-------|
-| **Password** | Username + password | Can be removed if OIDC is configured |
+| **Password** | Username + password | Requires verified linked OIDC sign-in before removal |
 | **OIDC** | External provider (Keycloak, Authentik, etc.) | Can coexist with password |
 | **Passkeys** | Password as prerequisite | WebAuthn/FIDO2 hardware keys |
 
@@ -123,17 +123,18 @@ email. To add OIDC after password setup:
 
 An existing provider that has not been linked shows **Link Account** instead.
 After linking, **Test Account** verifies the configured identity without
-changing the link. Do not sign out or remove the password until the linked
-OIDC login has been tested successfully.
+changing the link. A successful linked OIDC sign-in also verifies the fallback.
+Active sessions for the same account can use that verification while the
+verifying session, provider and link remain current. Credential removal still
+requires the initiating session and the applicable credential checks.
 
 ## Passkey Authentication
 
 **Library**: @simplewebauthn/server v13+
 
 **Constraints:**
-- Requires password as prerequisite
-- Disabled when OIDC enabled
-- Cannot delete last passkey without alternative auth
+- Enrollment requires a password, including when OIDC is enabled. Existing passkeys continue to work after permitted password removal.
+- Removing the last passkey requires a password or a verified linked OIDC sign-in. Use **Test Account** again if the provider, link, or verifying session changed, or the API restarted.
 
 **Registration Flow:**
 1. `POST /auth/passkey/register/options` -> Generate challenge (5min expiry)

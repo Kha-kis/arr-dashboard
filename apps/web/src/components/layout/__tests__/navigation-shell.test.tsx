@@ -55,7 +55,7 @@ beforeEach(() => {
 		hasPassword: true,
 		hasTmdbApiKey: false,
 	});
-	state.logout.mockResolvedValue(undefined);
+	state.logout.mockResolvedValue("confirmed");
 	vi.stubGlobal(
 		"ResizeObserver",
 		class {

@@ -15,6 +15,7 @@ import {
 import { resolveCanonicalIssuer } from "../lib/auth/oidc-utils.js";
 import { hashPassword, verifyPassword } from "../lib/auth/password.js";
 import type { Prisma, OIDCProvider as PrismaOIDCProvider } from "../lib/prisma.js";
+import { withSqliteTransactionWriteIntent } from "../lib/sqlite-transaction-intent.js";
 import { getErrorMessage } from "../lib/utils/error-message.js";
 import { validateRequest } from "../lib/utils/validate.js";
 
@@ -207,31 +208,6 @@ export default async function oidcProvidersRoutes(app: FastifyInstance) {
 				return reply.status(404).send({ error: "OIDC provider not found" });
 			}
 
-			// If disabling provider, check if users would be locked out
-			if (data.enabled === false) {
-				const usersWithOidcOnly = await app.prisma.user.findMany({
-					where: {
-						hashedPassword: null,
-						oidcAccounts: {
-							some: {},
-						},
-					},
-					include: {
-						webauthnCredentials: true,
-					},
-				});
-
-				const lockedOutUsers = usersWithOidcOnly.filter(
-					(user) => user.webauthnCredentials.length === 0,
-				);
-
-				if (lockedOutUsers.length > 0) {
-					return reply.status(400).send({
-						error: `Cannot disable OIDC provider. ${lockedOutUsers.length} user(s) would be locked out. Please use DELETE with a replacement password instead to switch to password-based authentication.`,
-					});
-				}
-			}
-
 			// Prepare update data
 			const updateData: Prisma.OIDCProviderUpdateInput = {
 				...(data.displayName && { displayName: data.displayName }),
@@ -251,11 +227,47 @@ export default async function oidcProvidersRoutes(app: FastifyInstance) {
 				updateData.clientSecretIv = clientSecretIv;
 			}
 
-			// Update provider (singleton with id=1)
-			const provider = await app.prisma.oIDCProvider.update({
-				where: { id: 1 },
-				data: updateData,
-			});
+			const outcome =
+				data.enabled === false
+					? await withSqliteTransactionWriteIntent(() =>
+							app.prisma.$transaction(async (tx) => {
+								// Recheck alternatives under the same provider lock as credential removal.
+								const locked =
+									await tx.$executeRaw`UPDATE "oidc_providers" SET "id" = "id" WHERE "id" = 1`;
+								if (locked !== 1) return { status: "not-found" } as const;
+
+								const lockedOut = await tx.user.count({
+									where: {
+										hashedPassword: null,
+										oidcAccounts: { some: {} },
+										webauthnCredentials: { none: {} },
+									},
+								});
+								if (lockedOut > 0) return { status: "locked-out", lockedOut } as const;
+
+								const provider = await tx.oIDCProvider.update({
+									where: { id: 1 },
+									data: updateData,
+								});
+								return { status: "updated", provider } as const;
+							}),
+						)
+					: ({
+							status: "updated",
+							provider: await app.prisma.oIDCProvider.update({
+								where: { id: 1 },
+								data: updateData,
+							}),
+						} as const);
+			if (outcome.status === "not-found") {
+				return reply.status(404).send({ error: "OIDC provider not found" });
+			}
+			if (outcome.status === "locked-out") {
+				return reply.status(400).send({
+					error: `Cannot disable OIDC provider. ${outcome.lockedOut} user(s) would be locked out. Please use DELETE with a replacement password instead to switch to password-based authentication.`,
+				});
+			}
+			const { provider } = outcome;
 
 			request.log.info({ changedFields: Object.keys(updateData) }, "OIDC provider updated");
 

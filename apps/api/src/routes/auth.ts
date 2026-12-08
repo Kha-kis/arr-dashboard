@@ -3,6 +3,11 @@ import { getPasswordSchema } from "@arr/shared";
 import type { FastifyPluginCallback, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { warmConnectionsForUser } from "../lib/arr/connection-warmer.js";
+import {
+	lockObservedOidcFallback,
+	OIDC_FALLBACK_REQUIRED,
+	observeVerifiedOidcFallback,
+} from "../lib/auth/oidc-fallback.js";
 import { hashPassword, verifyPassword } from "../lib/auth/password.js";
 import { getSessionMetadata } from "../lib/auth/session-metadata.js";
 import { parseUserAgent } from "../lib/auth/user-agent-parser.js";
@@ -333,11 +338,18 @@ const authRoutes: FastifyPluginCallback = (app, _opts, done) => {
 
 	app.post("/logout", async (request, reply) => {
 		if (!request.sessionToken) {
+			app.sessionService.clearCookie(reply);
 			return reply.status(204).send();
 		}
 
-		await app.sessionService.invalidateSession(request.sessionToken);
 		app.sessionService.clearCookie(reply);
+		const revocation = await app.sessionService.invalidateSession(request.sessionToken);
+		if (revocation === "unconfirmed") {
+			return reply.status(503).send({
+				error: "Session revocation could not be confirmed",
+				code: "SESSION_REVOCATION_UNCONFIRMED",
+			});
+		}
 		request.log.info("User logged out");
 		return reply.status(204).send();
 	});
@@ -614,71 +626,28 @@ const authRoutes: FastifyPluginCallback = (app, _opts, done) => {
 			return reply.status(401).send({ error: "Current password is incorrect" });
 		}
 
-		// Check for alternative authentication methods
-		// Per authentication rules: passkeys REQUIRE password, so only OIDC is a valid alternative
-		const oidcAccounts = await app.prisma.oIDCAccount.count({
-			where: { userId: request.currentUser.id },
-		});
-
-		if (oidcAccounts === 0) {
-			return reply.status(400).send({
-				error:
-					"Cannot remove password without OIDC authentication. Passkeys require password authentication.",
-			});
+		const userId = request.currentUser.id;
+		const proof = await observeVerifiedOidcFallback(app.prisma, app.sessionService, userId);
+		if (!proof) {
+			return reply.status(400).send({ error: OIDC_FALLBACK_REQUIRED });
 		}
 
-		// Verify OIDC provider is enabled (not just that accounts exist)
-		const oidcProvider = await app.prisma.oIDCProvider.findUnique({
-			where: { id: 1 },
-		});
+		const outcome = await withSqliteTransactionWriteIntent(() =>
+			app.prisma.$transaction(async (tx) => {
+				const eligibility = await lockObservedOidcFallback(tx, app.sessionService, userId, proof);
+				if (eligibility !== "verified") return eligibility;
+				const removed = await tx.user.updateMany({
+					where: { id: userId, hashedPassword: user.hashedPassword },
+					data: { hashedPassword: null },
+				});
+				return removed.count === 1 ? "removed" : "changed";
+			}),
+		);
 
-		if (!oidcProvider?.enabled) {
-			return reply.status(400).send({
-				error:
-					"Cannot remove password. OIDC provider is disabled. Please enable OIDC or keep your password.",
-			});
+		if (outcome === "verification-required") {
+			return reply.status(400).send({ error: OIDC_FALLBACK_REQUIRED });
 		}
-
-		const passwordRemoved = await app.prisma.$transaction(async (tx) => {
-			// Take the same provider write boundary used by OIDC callbacks and
-			// provider deletion. Matching auth fields instead of updatedAt allows
-			// simultaneous valid logins while rejecting a real configuration change.
-			const providerStillCurrent = await tx.oIDCProvider.updateMany({
-				where: {
-					id: oidcProvider.id,
-					enabled: true,
-					clientId: oidcProvider.clientId,
-					encryptedClientSecret: oidcProvider.encryptedClientSecret,
-					clientSecretIv: oidcProvider.clientSecretIv,
-					issuer: oidcProvider.issuer,
-					redirectUri: oidcProvider.redirectUri,
-					scopes: oidcProvider.scopes,
-				},
-				data: { updatedAt: new Date() },
-			});
-			if (providerStillCurrent.count !== 1) {
-				return false;
-			}
-
-			const linkedAccount = await tx.oIDCAccount.updateMany({
-				where: { userId: request.currentUser!.id },
-				data: { updatedAt: new Date() },
-			});
-			if (linkedAccount.count === 0) {
-				return false;
-			}
-
-			const removed = await tx.user.updateMany({
-				where: {
-					id: request.currentUser!.id,
-					hashedPassword: user.hashedPassword,
-				},
-				data: { hashedPassword: null },
-			});
-			return removed.count === 1;
-		});
-
-		if (!passwordRemoved) {
+		if (outcome === "changed") {
 			return reply.status(409).send({
 				error:
 					"Authentication settings changed while the password was being removed. Review the current sign-in methods and try again.",

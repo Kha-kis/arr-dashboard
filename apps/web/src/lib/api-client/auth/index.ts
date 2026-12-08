@@ -68,10 +68,28 @@ export async function login(payload: {
 	return data.user;
 }
 
-export async function logout(): Promise<void> {
-	await apiRequest<void>("/auth/logout", {
-		method: "POST",
-	});
+export type LogoutOutcome = "confirmed" | "revocation-unconfirmed";
+
+export async function logout(): Promise<LogoutOutcome> {
+	try {
+		await apiRequest<void>("/auth/logout", {
+			method: "POST",
+			expectedSuccessStatus: 204,
+		});
+		return "confirmed";
+	} catch (error) {
+		if (
+			error instanceof ApiError &&
+			error.status === 503 &&
+			error.payload !== null &&
+			typeof error.payload === "object" &&
+			"code" in error.payload &&
+			error.payload.code === "SESSION_REVOCATION_UNCONFIRMED"
+		) {
+			return "revocation-unconfirmed";
+		}
+		throw error;
+	}
 }
 
 export async function updateAccount(payload: UpdateAccountPayload): Promise<UpdateAccountResponse> {
