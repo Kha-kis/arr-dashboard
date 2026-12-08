@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { Encryptor } from "../../lib/auth/encryption.js";
 import { hashPassword } from "../../lib/auth/password.js";
 import { SessionService } from "../../lib/auth/session.js";
 import { synchronizeSqliteRuntimeSchema } from "../../lib/backup/runtime-schema-sqlite.js";
-import { PrismaClient } from "../../lib/prisma.js";
+import { type Prisma, PrismaClient } from "../../lib/prisma.js";
 import { createRecoverableSqliteAdapter } from "../../lib/sqlite-adapter.js";
 import { registerAuthRoutes } from "../auth.js";
 import { registerAuthOidcRoutes } from "../auth-oidc.js";
@@ -172,7 +173,26 @@ async function fixture(passwordBacked = true) {
 	function status(cook: string) {
 		return app.inject({ method: "GET", url: "/auth/me", headers: { cookie: cook } });
 	}
-	return { app, prisma, actor, peer, makeCookie, verify, removePassword, removePasskey, status };
+	async function readback<T>(read: (db: PrismaClient) => Promise<T>): Promise<T> {
+		const reader = new PrismaClient({ adapter: createRecoverableSqliteAdapter({ url: database }) });
+		try {
+			return await read(reader);
+		} finally {
+			await reader.$disconnect();
+		}
+	}
+	return {
+		app,
+		prisma,
+		actor,
+		peer,
+		makeCookie,
+		verify,
+		removePassword,
+		removePasskey,
+		status,
+		readback,
+	};
 }
 
 function beforePasswordTransaction(prisma: PrismaClient, before: () => Promise<void>) {
@@ -278,6 +298,88 @@ describe("OIDC fallback verification at credential removal", () => {
 			expect((await status(verified)).statusCode).toBe(200);
 			expect((await status(peer)).statusCode).toBe(401);
 			expect((await status(otherSession)).statusCode).toBe(200);
+		},
+	);
+
+	it.each(["password", "last passkey"] as const)(
+		"rolls back %s removal and peer revocation together before commit",
+		async (credential) => {
+			const passwordBacked = credential === "password";
+			const {
+				app,
+				prisma,
+				actor,
+				peer,
+				makeCookie,
+				verify,
+				removePassword,
+				removePasskey,
+				status,
+				readback,
+			} = await fixture(passwordBacked);
+			const verified = await verify("test", actor);
+			const other = "different-synthetic-user";
+			await prisma.user.create({ data: { id: other, username: other } });
+			const unrelated = await makeCookie(other);
+			const initiatingToken = app.unsignCookie(decodeURIComponent(verified.split("=")[1]!));
+			if (!initiatingToken.valid || !initiatingToken.value) {
+				throw new Error("Expected a signed initiating session");
+			}
+			const initiatingId = createHash("sha256").update(initiatingToken.value).digest("hex");
+			const state = async (
+				db: Pick<Prisma.TransactionClient, "user" | "webAuthnCredential" | "session">,
+			) => ({
+				password: (
+					await db.user.findUniqueOrThrow({
+						where: { id: identity },
+						select: { hashedPassword: true },
+					})
+				).hashedPassword,
+				passkey: await db.webAuthnCredential.findUnique({
+					where: { id: credentialId },
+					select: { id: true, userId: true },
+				}),
+				sessions: await db.session.findMany({
+					orderBy: { id: "asc" },
+					select: { id: true, userId: true },
+				}),
+			});
+			const before = await readback(state);
+			expect(Boolean(before.password)).toBe(passwordBacked);
+			expect(before.passkey).toEqual({ id: credentialId, userId: identity });
+			expect(before.sessions).toHaveLength(3);
+			expect(before.sessions).toContainEqual({ id: initiatingId, userId: identity });
+
+			// Observe both tentative writes in the real transaction before forcing rollback.
+			const transaction = prisma.$transaction.bind(prisma);
+			let reachedBeforeCommit = false;
+			const control = vi
+				.spyOn(prisma, "$transaction")
+				.mockImplementationOnce((operation, options) =>
+					transaction(async (tx) => {
+						const result = await operation(tx);
+						expect(result).toBe("removed");
+						expect(await state(tx)).toEqual({
+							password: null,
+							passkey: passwordBacked ? before.passkey : null,
+							sessions: before.sessions.filter(
+								(session) => session.userId !== identity || session.id === initiatingId,
+							),
+						});
+						reachedBeforeCommit = true;
+						throw new Error("Synthetic transaction rollback");
+					}, options),
+				);
+
+			const remove = passwordBacked ? removePassword : removePasskey;
+			const response = await remove(verified);
+			expect(control).toHaveBeenCalledTimes(1);
+			expect(reachedBeforeCommit).toBe(true);
+			expect(response.statusCode).toBe(500);
+			expect(await readback(state)).toEqual(before);
+			expect((await status(verified)).statusCode).toBe(200);
+			expect((await status(peer)).statusCode).toBe(200);
+			expect((await status(unrelated)).statusCode).toBe(200);
 		},
 	);
 

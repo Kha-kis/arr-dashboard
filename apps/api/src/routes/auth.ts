@@ -640,7 +640,13 @@ const authRoutes: FastifyPluginCallback = (app, _opts, done) => {
 					where: { id: userId, hashedPassword: user.hashedPassword },
 					data: { hashedPassword: null },
 				});
-				return removed.count === 1 ? "removed" : "changed";
+				if (removed.count !== 1) return "changed";
+				await app.sessionService.invalidateAllUserSessions(
+					userId,
+					request.sessionToken ?? undefined,
+					tx,
+				);
+				return "removed";
 			}),
 		);
 
@@ -655,17 +661,6 @@ const authRoutes: FastifyPluginCallback = (app, _opts, done) => {
 		}
 
 		request.log.info("Password removed");
-
-		// Invalidate all other sessions (keep current session since user still has OIDC/passkeys)
-		if (request.sessionToken) {
-			await app.sessionService.invalidateAllUserSessions(
-				request.currentUser.id,
-				request.sessionToken,
-			);
-		} else {
-			// Fallback: invalidate all sessions if sessionToken is somehow unavailable
-			await app.sessionService.invalidateAllUserSessions(request.currentUser.id);
-		}
 
 		return reply.send({
 			success: true,

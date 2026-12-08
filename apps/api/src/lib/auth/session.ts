@@ -335,11 +335,15 @@ export class SessionService {
 		});
 	}
 
-	async invalidateAllUserSessions(userId: string, exceptToken?: string) {
+	async invalidateAllUserSessions(
+		userId: string,
+		exceptToken?: string,
+		database: Pick<Prisma.TransactionClient, "session"> = this.prisma,
+	) {
 		if (exceptToken) {
 			// Invalidate all sessions except the current one
 			const hashedExceptToken = hashToken(exceptToken);
-			await this.prisma.session.deleteMany({
+			await database.session.deleteMany({
 				where: {
 					userId,
 					id: { not: hashedExceptToken },
@@ -347,7 +351,7 @@ export class SessionService {
 			});
 		} else {
 			// Invalidate ALL sessions for this user
-			await this.prisma.session.deleteMany({
+			await database.session.deleteMany({
 				where: { userId },
 			});
 		}
