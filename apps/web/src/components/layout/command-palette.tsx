@@ -29,10 +29,9 @@ import {
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCurrentUser, useLogoutMutation } from "../../hooks/api/useAuth";
 import { useOLEDMode } from "../../hooks/useOLEDMode";
 import { useThemeGradient } from "../../hooks/useThemeGradient";
-import { logout } from "../../lib/api-client/auth";
-import { navigateToSignedOutPage } from "../../lib/auth-navigation";
 import { cn } from "../../lib/utils";
 import { type ColorTheme, useColorTheme } from "../../providers/color-theme-provider";
 import { toast } from "../ui/toast";
@@ -130,6 +129,8 @@ interface CommandPaletteProps {
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 	const router = useRouter();
 	const queryClient = useQueryClient();
+	const { data: user } = useCurrentUser();
+	const { mutateAsync: signOut, isPending: isSigningOut } = useLogoutMutation();
 	const { theme, setTheme, resolvedTheme } = useTheme();
 	const { gradient: themeGradient } = useThemeGradient();
 	const isDarkMode = resolvedTheme === "dark";
@@ -169,15 +170,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
 	const handleLogout = useCallback(async () => {
 		try {
-			await logout();
-			queryClient.clear();
-			navigateToSignedOutPage();
+			await signOut();
 		} catch {
 			toast.error("Sign out could not be confirmed. Please try again.", {
 				position: "bottom-right",
 			});
 		}
-	}, [queryClient]);
+	}, [signOut]);
 
 	const handleRefreshData = useCallback(() => {
 		queryClient.invalidateQueries();
@@ -485,19 +484,22 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 									<span className="flex-1 text-foreground">Documentation</span>
 								</Command.Item>
 
-								<Command.Item
-									value="logout sign out"
-									onSelect={() => runCommand(handleLogout)}
-									className={cn(
-										"group relative flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-sm outline-hidden transition-colors",
-										"aria-selected:bg-muted/50",
-									)}
-								>
-									<div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-500/15">
-										<LogOut className="h-4 w-4 text-red-500" />
-									</div>
-									<span className="flex-1 text-foreground">Log Out</span>
-								</Command.Item>
+								{user && (
+									<Command.Item
+										value="logout sign out"
+										disabled={isSigningOut}
+										onSelect={() => runCommand(handleLogout)}
+										className={cn(
+											"group relative flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-sm outline-hidden transition-colors",
+											"aria-selected:bg-muted/50",
+										)}
+									>
+										<div className="flex h-8 w-8 items-center justify-center rounded-lg bg-red-500/15">
+											<LogOut className="h-4 w-4 text-red-500" />
+										</div>
+										<span className="flex-1 text-foreground">Log Out</span>
+									</Command.Item>
+								)}
 							</Command.Group>
 						</Command.List>
 

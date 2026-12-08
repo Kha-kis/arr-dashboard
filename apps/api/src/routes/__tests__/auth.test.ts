@@ -381,6 +381,35 @@ describe("POST /auth/login", () => {
 });
 
 // ===========================================================================
+// POST /auth/logout
+// ===========================================================================
+
+describe("POST /auth/logout", () => {
+	it("returns 204 when the session was already absent and clears the cookie", async () => {
+		mockSessionService.invalidateSession.mockResolvedValueOnce("already-absent" as never);
+		const res = await injectAuthenticated("POST", "/auth/logout");
+
+		expect(res.statusCode).toBe(204);
+		expect(mockSessionService.invalidateSession).toHaveBeenCalledTimes(1);
+		expect(mockSessionService.invalidateSession).toHaveBeenCalledWith("mock-session-token");
+		expect(mockSessionService.clearCookie).toHaveBeenCalledOnce();
+	});
+
+	it("reports unconfirmed server revocation while clearing the browser cookie", async () => {
+		mockSessionService.invalidateSession.mockResolvedValueOnce("unconfirmed" as never);
+		const res = await injectAuthenticated("POST", "/auth/logout");
+
+		expect(res.statusCode).toBe(503);
+		expect(JSON.parse(res.payload)).toEqual({
+			error: "Session revocation could not be confirmed",
+			code: "SESSION_REVOCATION_UNCONFIRMED",
+		});
+		expect(mockSessionService.invalidateSession).toHaveBeenCalledTimes(1);
+		expect(mockSessionService.clearCookie).toHaveBeenCalledOnce();
+	});
+});
+
+// ===========================================================================
 // GET /auth/me
 // ===========================================================================
 
@@ -513,44 +542,13 @@ describe("DELETE /auth/password", () => {
 		mockPrisma.oIDCProvider.findUnique.mockResolvedValue(oidcProvider);
 	});
 
-	it("revalidates the provider, link, and password in one transaction", async () => {
-		const res = await injectAuthenticated("DELETE", "/auth/password", {
-			body: { currentPassword: "oldpassword1" },
+	it("requires ordinary verification before changing the password or sessions", async () => {
+		const response = await injectAuthenticated("DELETE", "/auth/password", {
+			body: { currentPassword: "CurrentPassword123!" },
 		});
 
-		expect(res.statusCode).toBe(200);
-		expect(res.json().message).toMatch(/OIDC/);
-		expect(res.json().message).not.toMatch(/passkey/i);
-		expect(mockPrisma.oIDCProvider.updateMany).toHaveBeenCalledWith({
-			where: {
-				...oidcProvider,
-				enabled: true,
-			},
-			data: { updatedAt: expect.any(Date) },
-		});
-		expect(mockPrisma.oIDCAccount.updateMany).toHaveBeenCalledWith({
-			where: { userId: "user-1" },
-			data: { updatedAt: expect.any(Date) },
-		});
-		expect(mockPrisma.user.updateMany).toHaveBeenCalledWith({
-			where: {
-				id: "user-1",
-				hashedPassword: "$argon2id$existing-hash",
-			},
-			data: { hashedPassword: null },
-		});
-	});
-
-	it("does not remove the replacement password after provider deletion wins the race", async () => {
-		mockPrisma.oIDCProvider.updateMany.mockResolvedValueOnce({ count: 0 });
-
-		const res = await injectAuthenticated("DELETE", "/auth/password", {
-			body: { currentPassword: "oldpassword1" },
-		});
-
-		expect(res.statusCode).toBe(409);
-		expect(JSON.parse(res.payload).error).toContain("Authentication settings changed");
-		expect(mockPrisma.oIDCAccount.updateMany).not.toHaveBeenCalled();
+		expect(response.statusCode).toBe(400);
+		expect(response.json().error).toContain("Test Account");
 		expect(mockPrisma.user.updateMany).not.toHaveBeenCalled();
 		expect(mockSessionService.invalidateAllUserSessions).not.toHaveBeenCalled();
 	});

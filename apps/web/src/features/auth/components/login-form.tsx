@@ -27,6 +27,7 @@ import {
 	initiateOIDCLogin,
 	verifyPasskeyLogin,
 } from "../../../lib/api-client/auth";
+import { hasUnconfirmedSignOut } from "../../../lib/auth-navigation";
 import { getErrorMessage } from "../../../lib/error-utils";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 
@@ -295,6 +296,14 @@ export const LoginForm = () => {
 						: "Use your admin credentials to continue."}
 				</p>
 			</div>
+
+			{hasUnconfirmedSignOut(searchParams) && (
+				<Alert variant="warning" className="w-full max-w-sm">
+					<AlertDescription>
+						The server could not confirm revocation of a previous session.
+					</AlertDescription>
+				</Alert>
+			)}
 
 			{/* Login Card */}
 			<Card className="w-full max-w-sm border-border/50 bg-card/80 backdrop-blur-xs">

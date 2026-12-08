@@ -4,7 +4,6 @@ import { Eye, EyeOff, Menu } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCurrentUser, useLogoutMutation } from "../../hooks/api/useAuth";
-import { navigateToSignedOutPage } from "../../lib/auth-navigation";
 import { getLinuxUsername, useIncognitoMode } from "../../lib/incognito";
 import { Button } from "../ui/button";
 import { DialogTrigger } from "../ui/dialog";
@@ -25,7 +24,6 @@ export const TopBar = () => {
 	const handleLogout = async () => {
 		try {
 			await logoutMutation.mutateAsync();
-			navigateToSignedOutPage();
 		} catch {
 			toast.error("Sign out could not be confirmed. Please try again.", {
 				position: "bottom-right",

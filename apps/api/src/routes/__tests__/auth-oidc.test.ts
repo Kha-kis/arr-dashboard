@@ -144,6 +144,7 @@ function createMockPrisma() {
 		user: userMock,
 		oIDCProvider: oidcProviderMock,
 		oIDCAccount: {
+			findFirst: vi.fn().mockResolvedValue({ id: "linked-account-1" }),
 			findUnique: vi.fn().mockResolvedValue(null),
 			create: vi.fn(),
 			deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -748,6 +749,7 @@ describe("GET /auth/oidc/callback", () => {
 				issuer: "https://provider.example.com",
 				redirectUri: "http://localhost:3000/auth/oidc/callback",
 				scopes: "openid,email,profile",
+				createdAt: new Date("2026-07-29T00:00:00.000Z"),
 			},
 			data: { updatedAt: expect.any(Date) },
 		});
@@ -874,6 +876,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("successfully tests an OIDC identity already linked to the authenticated admin", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -912,6 +916,7 @@ describe("GET /auth/oidc/callback", () => {
 				issuer: "https://provider.example.com",
 				redirectUri: "http://localhost:3000/auth/oidc/callback",
 				scopes: "openid,email,profile",
+				createdAt: new Date("2026-07-29T00:00:00.000Z"),
 			},
 			data: { updatedAt: expect.any(Date) },
 		});
@@ -926,6 +931,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("does not report a successful account test after the provider changes", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -954,6 +961,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("revalidates an ordinary OIDC login in the session-creation transaction", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -973,6 +982,7 @@ describe("GET /auth/oidc/callback", () => {
 		expect(callback.statusCode).toBe(302);
 		expect(mockPrisma.oIDCAccount.updateMany).toHaveBeenCalledWith({
 			where: {
+				id: "linked-account-1",
 				providerUserId: "provider-user-1",
 				userId: "admin-user",
 			},
@@ -988,6 +998,7 @@ describe("GET /auth/oidc/callback", () => {
 				issuer: "https://provider.example.com",
 				redirectUri: "http://localhost:3000/auth/oidc/callback",
 				scopes: "openid,email,profile",
+				createdAt: new Date("2026-07-29T00:00:00.000Z"),
 			},
 			data: { updatedAt: expect.any(Date) },
 		});
@@ -1002,6 +1013,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("does not mint an ordinary login session after Relink removes the old identity", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -1028,6 +1041,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("does not mint an ordinary login session after the provider configuration changes", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -1054,6 +1069,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("allows simultaneous callbacks from the same unchanged provider snapshot", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "admin-user", username: "admin" },
 		});
@@ -1118,6 +1135,8 @@ describe("GET /auth/oidc/callback", () => {
 	it("refuses to relink an OIDC identity owned by a different account", async () => {
 		mockPrisma.oIDCProvider.findFirst.mockResolvedValue(makeOidcProvider());
 		mockPrisma.oIDCAccount.findUnique.mockResolvedValue({
+			id: "linked-account-1",
+			userId: "admin-user",
 			providerUserId: "provider-user-1",
 			user: { id: "different-user", username: "different-admin" },
 		});

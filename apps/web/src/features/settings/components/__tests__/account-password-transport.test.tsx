@@ -310,6 +310,9 @@ describe("remaining password branches and truthful removal eligibility", () => {
 	it("Cancel clears the local removal secret and validation error without a DELETE", async () => {
 		show(<Password />);
 		fireEvent.click(await screen.findByRole("button", { name: "Remove Password" }));
+		expect(
+			screen.getByText(/use your linked OIDC account or an existing passkey to sign in/i),
+		).toBeInTheDocument();
 		fireEvent.click(screen.getByRole("button", { name: "Confirm Removal" }));
 		await screen.findByText("Please enter your current password");
 		fireEvent.change(screen.getByPlaceholderText("Enter your current password"), {

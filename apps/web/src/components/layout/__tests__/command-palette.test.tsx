@@ -4,17 +4,19 @@ import { ThemeProvider } from "next-themes";
 import type { PropsWithChildren } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IncognitoProvider } from "../../../contexts/IncognitoContext";
+import { authKeys } from "../../../lib/query-keys";
 import { ColorThemeProvider } from "../../../providers/color-theme-provider";
 import { Toaster, toast } from "../../ui/toast";
 import { CommandPalette, useCommandPalette } from "../command-palette";
 
-const { push, logout, navigateToSignedOutPage } = vi.hoisted(() => ({
+const { push, logout, fetchCurrentUser, navigateToSignedOutPage } = vi.hoisted(() => ({
 	push: vi.fn(),
 	logout: vi.fn(),
+	fetchCurrentUser: vi.fn().mockResolvedValue(null),
 	navigateToSignedOutPage: vi.fn(),
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
-vi.mock("../../../lib/api-client/auth", () => ({ logout }));
+vi.mock("../../../lib/api-client/auth", () => ({ logout, fetchCurrentUser }));
 vi.mock("../../../lib/auth-navigation", () => ({ navigateToSignedOutPage }));
 
 function Harness() {
@@ -57,7 +59,10 @@ beforeEach(() => {
 		value: vi.fn(),
 		configurable: true,
 	});
-	logout.mockResolvedValue(undefined);
+	const user = { id: "synthetic-owner", username: "Synthetic owner" };
+	client.setQueryData(authKeys.currentUser, user);
+	fetchCurrentUser.mockResolvedValue(user);
+	logout.mockResolvedValue("confirmed");
 	navigateToSignedOutPage.mockImplementation(() => {
 		expect(client.getQueryData(["synthetic"])).toBeUndefined();
 	});
@@ -247,7 +252,23 @@ describe("Command palette modal", () => {
 		expect(client.getQueryData(["synthetic"])).toBeUndefined();
 	});
 
-	it("explains unconfirmed logout without discarding evidence, then allows an explicit acknowledged retry", async () => {
+	it("leaves the authenticated document without offering another sign-out on the unconfirmed outcome", async () => {
+		logout.mockResolvedValueOnce("revocation-unconfirmed");
+		client.setQueryData(["synthetic"], "cached");
+		mount();
+		await open();
+		fireEvent.click(screen.getByRole("option", { name: "Log Out" }));
+		await waitFor(() =>
+			expect(navigateToSignedOutPage).toHaveBeenCalledExactlyOnceWith("revocation-unconfirmed"),
+		);
+		expect(client.getQueryData(authKeys.currentUser)).toBeNull();
+		expect(client.getQueryData(["synthetic"])).toBeUndefined();
+		await open();
+		expect(screen.queryByRole("option", { name: "Log Out" })).not.toBeInTheDocument();
+		expect(logout).toHaveBeenCalledOnce();
+	});
+
+	it("keeps local state after generic failure and preserves uncertainty on a deliberate retry", async () => {
 		logout.mockRejectedValueOnce(new Error("Synthetic logout unavailable"));
 		client.setQueryData(["synthetic"], "cached");
 		mount();
@@ -261,7 +282,9 @@ describe("Command palette modal", () => {
 		expect(client.getQueryData(["synthetic"])).toBe("cached");
 		await open();
 		fireEvent.click(screen.getByRole("option", { name: "Log Out" }));
-		await waitFor(() => expect(navigateToSignedOutPage).toHaveBeenCalledOnce());
+		await waitFor(() =>
+			expect(navigateToSignedOutPage).toHaveBeenCalledExactlyOnceWith("revocation-unconfirmed"),
+		);
 		expect(logout).toHaveBeenCalledTimes(2);
 		expect(push).not.toHaveBeenCalled();
 		expect(client.getQueryData(["synthetic"])).toBeUndefined();

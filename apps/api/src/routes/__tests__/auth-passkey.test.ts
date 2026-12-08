@@ -91,19 +91,16 @@ function makeUser(overrides: Record<string, unknown> = {}) {
 // ---------------------------------------------------------------------------
 
 function createMockPrisma() {
+	const database = {
+		$executeRaw: vi.fn().mockResolvedValue(1),
+		user: { findUnique: vi.fn().mockResolvedValue(makeUser()) },
+		oIDCProvider: { findFirst: vi.fn().mockResolvedValue(null) },
+		oIDCAccount: { count: vi.fn().mockResolvedValue(0) },
+		webAuthnCredential: { count: vi.fn().mockResolvedValue(2) },
+	};
 	return {
-		user: {
-			findUnique: vi.fn().mockResolvedValue(makeUser()),
-		},
-		oIDCProvider: {
-			findFirst: vi.fn().mockResolvedValue(null), // No OIDC by default
-		},
-		oIDCAccount: {
-			count: vi.fn().mockResolvedValue(0),
-		},
-		webAuthnCredential: {
-			count: vi.fn().mockResolvedValue(2), // >1 by default — not last passkey
-		},
+		...database,
+		$transaction: vi.fn(async (run: (tx: typeof database) => Promise<unknown>) => run(database)),
 	};
 }
 
@@ -322,6 +319,102 @@ describe("POST /auth/passkey/login/verify", () => {
 });
 
 // ===========================================================================
+// Challenge expiry at verification time
+// ===========================================================================
+
+describe("passkey challenge expiry", () => {
+	it("rejects an expired registration challenge before calling the verifier", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			const options = await injectAuthenticated("POST", "/auth/passkey/register/options", {
+				body: {},
+			});
+			expect(options.statusCode).toBe(200);
+
+			clock.mockReturnValue(start + 5 * 60 * 1000);
+			const verify = () =>
+				injectAuthenticated("POST", "/auth/passkey/register/verify", {
+					body: {
+						response: {
+							id: "synthetic-credential",
+							rawId: "synthetic-credential",
+							type: "public-key",
+							response: { clientDataJSON: "synthetic" },
+						},
+					},
+				});
+			expect((await verify()).statusCode).toBe(400);
+			expect((await verify()).statusCode).toBe(400);
+			expect(mockPasskeyService.verifyRegistration).not.toHaveBeenCalled();
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("accepts a registration challenge before expiry and consumes it once", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			const options = await injectAuthenticated("POST", "/auth/passkey/register/options", {
+				body: {},
+			});
+			expect(options.statusCode).toBe(200);
+
+			clock.mockReturnValue(start + 5 * 60 * 1000 - 1);
+			const verify = () =>
+				injectAuthenticated("POST", "/auth/passkey/register/verify", {
+					body: {
+						response: {
+							id: "synthetic-credential",
+							rawId: "synthetic-credential",
+							type: "public-key",
+							response: { clientDataJSON: "synthetic" },
+						},
+					},
+				});
+			expect((await verify()).statusCode).toBe(200);
+			expect((await verify()).statusCode).toBe(400);
+			expect(mockPasskeyService.verifyRegistration).toHaveBeenCalledOnce();
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("rejects an expired login challenge before verification or session creation", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		try {
+			const options = await app.inject({ method: "POST", url: "/auth/passkey/login/options" });
+			expect(options.statusCode).toBe(200);
+			const { sessionId } = JSON.parse(options.payload);
+
+			clock.mockReturnValue(start + 5 * 60 * 1000);
+			const verify = () =>
+				app.inject({
+					method: "POST",
+					url: "/auth/passkey/login/verify",
+					payload: {
+						response: {
+							id: "synthetic-credential",
+							rawId: "synthetic-credential",
+							type: "public-key",
+							response: { clientDataJSON: "synthetic" },
+						},
+						sessionId,
+					},
+				});
+			expect((await verify()).statusCode).toBe(400);
+			expect((await verify()).statusCode).toBe(400);
+			expect(mockPasskeyService.verifyAuthentication).not.toHaveBeenCalled();
+			expect(mockSessionService.createSession).not.toHaveBeenCalled();
+		} finally {
+			clock.mockRestore();
+		}
+	});
+});
+
+// ===========================================================================
 // DELETE /auth/passkey/credentials
 // ===========================================================================
 
@@ -337,7 +430,7 @@ describe("DELETE /auth/passkey/credentials", () => {
 		});
 
 		expect(res.statusCode).toBe(400);
-		expect(JSON.parse(res.payload).error).toContain("Cannot delete last passkey");
+		expect(JSON.parse(res.payload).error).toContain("Cannot delete the last passkey");
 
 		// Credential should NOT have been deleted
 		expect(mockPasskeyService.deleteCredential).not.toHaveBeenCalled();
@@ -357,7 +450,11 @@ describe("DELETE /auth/passkey/credentials", () => {
 		expect(JSON.parse(res.payload).success).toBe(true);
 
 		// Credential should have been deleted
-		expect(mockPasskeyService.deleteCredential).toHaveBeenCalledWith("user-1", "cred-1");
+		expect(mockPasskeyService.deleteCredential).toHaveBeenCalledWith(
+			"user-1",
+			"cred-1",
+			expect.anything(),
+		);
 	});
 
 	it("invalidates other sessions after successful deletion", async () => {

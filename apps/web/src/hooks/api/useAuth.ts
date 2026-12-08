@@ -1,8 +1,15 @@
 "use client";
 
 import type { CurrentUser } from "@arr/shared";
-import { type UseQueryResult, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import {
+	type QueryClient,
+	type UseQueryResult,
+	useIsMutating,
+	useMutation,
+	useQuery,
+	useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useEffect } from "react";
 import {
 	checkSetupRequired,
 	fetchCurrentUser,
@@ -10,11 +17,13 @@ import {
 	initiateOIDCLogin,
 	login,
 	logout,
+	type LogoutOutcome,
 	type PasskeyCredential,
 	removePassword,
 	type SetupRequiredResponse,
 	updateAccount,
 } from "../../lib/api-client/auth";
+import { navigateToSignedOutPage } from "../../lib/auth-navigation";
 import { authKeys } from "../../lib/query-keys";
 
 // Login
@@ -37,17 +46,54 @@ export const useLoginMutation = () => {
 	});
 };
 
+// A later response can confirm only that request, never the unsettled sign-out.
+const clientsWithUnconfirmedSignOut = new WeakSet<QueryClient>();
+const clientsSigningOut = new WeakSet<QueryClient>();
+const signOutMutationKey = ["sign-out"] as const;
+
 // Logout
 export const useLogoutMutation = () => {
 	const queryClient = useQueryClient();
 
-	return useMutation<void, unknown, void>({
+	const { mutateAsync } = useMutation<LogoutOutcome, unknown, void>({
+		mutationKey: signOutMutationKey,
 		mutationFn: logout,
-		onSuccess: () => {
-			// Immediately clear user data from cache
+		retry: false,
+		networkMode: "always",
+		onError: () => {
+			clientsWithUnconfirmedSignOut.add(queryClient);
+		},
+		onSuccess: async (outcome) => {
+			if (outcome === "revocation-unconfirmed") {
+				clientsWithUnconfirmedSignOut.add(queryClient);
+			}
+			// The old authenticated document may still have in-flight reads.
+			await queryClient.cancelQueries();
 			queryClient.setQueryData(authKeys.currentUser, null);
+			const signedOutUser = queryClient.getQueryCache().find({
+				queryKey: authKeys.currentUser,
+				exact: true,
+			});
+			queryClient.removeQueries({ predicate: (query) => query !== signedOutUser });
+			navigateToSignedOutPage(
+				clientsWithUnconfirmedSignOut.has(queryClient) ? "revocation-unconfirmed" : "confirmed",
+			);
 		},
 	});
+	const isPending = useIsMutating({ mutationKey: signOutMutationKey, exact: true }) > 0;
+
+	const signOut = useCallback(async () => {
+		// Both controls can fire before either has rendered the pending state.
+		if (clientsSigningOut.has(queryClient)) return;
+		clientsSigningOut.add(queryClient);
+		try {
+			await mutateAsync();
+		} finally {
+			clientsSigningOut.delete(queryClient);
+		}
+	}, [mutateAsync, queryClient]);
+
+	return { mutateAsync: signOut, isPending };
 };
 
 // Current User
