@@ -214,17 +214,25 @@ export class SessionService {
 		return { token, expiresAt };
 	}
 
-	async invalidateSession(token: string) {
+	async invalidateSession(token: string): Promise<"revoked" | "already-absent" | "unconfirmed"> {
 		const hashedToken = hashToken(token);
-		await this.prisma.session
-			.delete({
-				where: { id: hashedToken },
-			})
-			.catch((err) => {
-				// Best-effort: session may already be deleted or DB temporarily unavailable.
-				// The cookie is still cleared client-side, and the session expires via TTL.
-				this.logger?.debug({ err }, "Best-effort session deletion failed during logout");
-			});
+		try {
+			await this.prisma.session.delete({ where: { id: hashedToken } });
+			return "revoked";
+		} catch (err) {
+			// Prisma's not-found result proves the session is already absent.
+			if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025") {
+				return "already-absent";
+			}
+			// One failed attempt does not establish server-side revocation. Keep the
+			// browser response independent of storage, but report the uncertainty.
+			try {
+				this.logger?.debug("Session deletion was not confirmed during logout");
+			} catch {
+				// Diagnostics cannot turn an unconfirmed revocation into a route error.
+			}
+			return "unconfirmed";
+		}
 	}
 
 	/**
@@ -327,11 +335,15 @@ export class SessionService {
 		});
 	}
 
-	async invalidateAllUserSessions(userId: string, exceptToken?: string) {
+	async invalidateAllUserSessions(
+		userId: string,
+		exceptToken?: string,
+		database: Pick<Prisma.TransactionClient, "session"> = this.prisma,
+	) {
 		if (exceptToken) {
 			// Invalidate all sessions except the current one
 			const hashedExceptToken = hashToken(exceptToken);
-			await this.prisma.session.deleteMany({
+			await database.session.deleteMany({
 				where: {
 					userId,
 					id: { not: hashedExceptToken },
@@ -339,7 +351,7 @@ export class SessionService {
 			});
 		} else {
 			// Invalidate ALL sessions for this user
-			await this.prisma.session.deleteMany({
+			await database.session.deleteMany({
 				where: { userId },
 			});
 		}

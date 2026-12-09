@@ -438,3 +438,37 @@ describe("SessionService access metadata coalescing", () => {
 		expect(prisma.session.update).toHaveBeenCalledTimes(1);
 	});
 });
+
+describe("SessionService.invalidateSession", () => {
+	let prisma: ReturnType<typeof createPrismaStub>;
+	let service: SessionService;
+
+	beforeEach(() => {
+		prisma = createPrismaStub();
+		service = new SessionService(prisma as any, createEnv());
+	});
+
+	it("distinguishes a missing session from an unconfirmed one-attempt deletion", async () => {
+		const missing = new Prisma.PrismaClientKnownRequestError("not found", {
+			code: "P2025",
+			clientVersion: "synthetic",
+		});
+		prisma.session.delete.mockRejectedValueOnce(missing);
+		await expect(service.invalidateSession("synthetic-token")).resolves.toBe("already-absent");
+		expect(prisma.session.delete).toHaveBeenCalledTimes(1);
+
+		prisma.session.delete.mockRejectedValueOnce(new Error("synthetic storage failure"));
+		await expect(service.invalidateSession("synthetic-token")).resolves.toBe("unconfirmed");
+		expect(prisma.session.delete).toHaveBeenCalledTimes(2);
+
+		prisma.session.delete.mockImplementationOnce(() => {
+			throw new Error("synthetic disposed delegate");
+		});
+		await expect(service.invalidateSession("synthetic-token")).resolves.toBe("unconfirmed");
+		expect(prisma.session.delete).toHaveBeenCalledTimes(3);
+
+		prisma.session.delete.mockRejectedValueOnce({ code: "P2025" });
+		await expect(service.invalidateSession("synthetic-token")).resolves.toBe("unconfirmed");
+		expect(prisma.session.delete).toHaveBeenCalledTimes(4);
+	});
+});

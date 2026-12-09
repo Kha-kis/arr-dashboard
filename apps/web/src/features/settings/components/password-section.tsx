@@ -315,7 +315,8 @@ export const PasswordSection = ({ currentUser }: PasswordSectionProps) => {
 								<div>
 									<h3 className="font-semibold text-foreground">Remove Password</h3>
 									<p className="text-xs text-muted-foreground">
-										Remove your password only after linking an enabled OIDC sign-in method.
+										Use Test Account to verify your linked OIDC sign-in before removing your
+										password.
 									</p>
 								</div>
 							</div>
@@ -383,8 +384,8 @@ export const PasswordSection = ({ currentUser }: PasswordSectionProps) => {
 													}}
 												>
 													<AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-													After removal, sign in with your linked OIDC account. Passkeys require a
-													password.
+													After removal, use your linked OIDC account or an existing passkey to sign
+													in. Adding a new passkey requires a password.
 												</div>
 											</div>
 
@@ -472,7 +473,7 @@ export const PasswordSection = ({ currentUser }: PasswordSectionProps) => {
 												? "OIDC sign-in status is unavailable. Keep your password until the status can be verified."
 												: oidcQuery.isPending
 													? "Checking OIDC sign-in status before password removal."
-													: "Link your account to an enabled OIDC provider before removing your password. Passkeys require password authentication."}
+													: "Link an enabled OIDC provider and use Test Account before removing your password."}
 										</p>
 										{oidcQuery.isError && (
 											<Button

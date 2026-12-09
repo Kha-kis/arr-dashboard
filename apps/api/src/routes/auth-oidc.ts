@@ -4,6 +4,11 @@ import type { FastifyPluginCallback, RouteShorthandOptions } from "fastify";
 import * as oauth from "oauth4webapi";
 import { z } from "zod";
 import { warmConnectionsForUser } from "../lib/arr/connection-warmer.js";
+import {
+	lockOidcProviderRow,
+	oidcProviderAuthVersion,
+	rememberVerifiedOidcFallback,
+} from "../lib/auth/oidc-fallback.js";
 import { OIDCProvider } from "../lib/auth/oidc-provider.js";
 import {
 	buildOidcRedirectUriFromAppUrl,
@@ -448,14 +453,8 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 		}
 
 		const providerAuthVersion = {
-			id: dbProvider.id,
-			enabled: true,
-			clientId: dbProvider.clientId,
-			encryptedClientSecret: dbProvider.encryptedClientSecret,
-			clientSecretIv: dbProvider.clientSecretIv,
-			issuer: dbProvider.issuer,
-			redirectUri: dbProvider.redirectUri,
-			scopes: dbProvider.scopes,
+			...oidcProviderAuthVersion(dbProvider),
+			createdAt: dbProvider.createdAt,
 		};
 
 		// Decrypt client secret
@@ -599,6 +598,7 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 
 			// Create session with metadata
 			const metadata = getSessionMetadata(request);
+			let verifiedProviderAt = new Date();
 			const session = isAccountAction
 				? await app.sessionService.rotateActiveSession(
 						request.sessionToken!,
@@ -630,9 +630,16 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 									onRotate: async (tx) => {
 										const providerStillCurrent = await tx.oIDCProvider.updateMany({
 											where: providerAuthVersion,
-											data: { updatedAt: new Date() },
+											data: { updatedAt: verifiedProviderAt },
 										});
 										if (providerStillCurrent.count !== 1) {
+											throw new Error(OIDC_PROVIDER_CHANGED);
+										}
+										const linked = await tx.oIDCAccount.findFirst({
+											where: { id: oidcAccount!.id, userId: user.id, providerUserId: userInfo.sub },
+											select: { id: true },
+										});
+										if (!linked) {
 											throw new Error(OIDC_PROVIDER_CHANGED);
 										}
 									},
@@ -644,15 +651,22 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 							true,
 							metadata,
 							async (tx) => {
-								const providerStillCurrent = await tx.oIDCProvider.updateMany({
-									where: providerAuthVersion,
-									data: { updatedAt: new Date() },
-								});
-								if (providerStillCurrent.count !== 1) {
+								if (!(await lockOidcProviderRow(tx, dbProvider.id))) {
 									return false;
 								}
+								const currentProvider = await tx.oIDCProvider.findFirst({
+									where: providerAuthVersion,
+									select: { updatedAt: true },
+								});
+								if (!currentProvider) {
+									return false;
+								}
+								// Use the locked settings version without making this login
+								// invalidate another account's verification.
+								verifiedProviderAt = currentProvider.updatedAt;
 								const linked = await tx.oIDCAccount.updateMany({
 									where: {
+										id: oidcAccount!.id,
 										providerUserId: userInfo.sub,
 										userId: user.id,
 									},
@@ -669,6 +683,15 @@ const authOidcRoutes: FastifyPluginCallback = (app, _opts, done) => {
 						? "The OIDC account action expired because the initiating session is no longer active. Sign in and try again."
 						: "This OIDC identity is no longer linked. Sign in with another method and try again.",
 				});
+			}
+			if (oidcAccount && (storedState.intent === "test" || revalidateOidcLink)) {
+				rememberVerifiedOidcFallback(
+					app.sessionService,
+					dbProvider,
+					verifiedProviderAt,
+					oidcAccount,
+					session,
+				);
 			}
 			app.sessionService.attachCookie(
 				reply,

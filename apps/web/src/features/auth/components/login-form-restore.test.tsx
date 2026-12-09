@@ -343,6 +343,20 @@ describe("successful sign-in during Restore recovery", () => {
 			expect(requests).toEqual({ restores: 1, logins: 1, status: 2 });
 		},
 	);
+	it("displays the unconfirmed revocation notice without sending a logout request", async () => {
+		navigation.search.set("signOut", "revocation-unconfirmed");
+		try {
+			const { events, requests } = mount();
+			expect(
+				await screen.findByText("The server could not confirm revocation of a previous session."),
+			).toBeInTheDocument();
+			expect(requests).toEqual({ restores: 0, logins: 0, status: 0 });
+			expect(events).toEqual([]);
+		} finally {
+			navigation.search.delete("signOut");
+		}
+	});
+
 	it.each(["password", "passkey"] as const)(
 		"keeps ordinary %s sign-in as document navigation",
 		async (method) => {

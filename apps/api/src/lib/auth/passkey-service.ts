@@ -13,6 +13,7 @@ import {
 } from "@simplewebauthn/server";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import type { FastifyInstance } from "fastify";
+import type { Prisma } from "../prisma.js";
 
 /**
  * Verify that a crypto implementation has the required Web Crypto API methods.
@@ -75,6 +76,13 @@ export interface PasskeyServiceConfig {
 	rpName: string; // Relying Party name (e.g., "Arr Dashboard")
 	rpID: string; // Relying Party ID (e.g., "arr-dashboard.example.com" or "localhost")
 	origin: string; // Expected origin (e.g., "https://arr-dashboard.example.com" or "http://localhost:3000")
+}
+
+interface VerifiedPasskeyAuthentication {
+	verified: true;
+	userId: string;
+	credentialId: string;
+	newCounter: number;
 }
 
 /**
@@ -221,7 +229,7 @@ export class PasskeyService {
 	async verifyAuthentication(
 		response: AuthenticationResponseJSON,
 		expectedChallenge: string,
-	): Promise<{ verified: boolean; userId: string; credentialId: string }> {
+	): Promise<VerifiedPasskeyAuthentication> {
 		// Get credential from database
 		const credentialId = response.id;
 		const credential = await this.app.prisma.webAuthnCredential.findUnique({
@@ -249,20 +257,23 @@ export class PasskeyService {
 			throw new Error("Passkey authentication verification failed");
 		}
 
-		// Update counter to prevent replay attacks
-		await this.app.prisma.webAuthnCredential.update({
-			where: { id: credentialId },
-			data: {
-				counter: verification.authenticationInfo.newCounter,
-				lastUsedAt: new Date(),
-			},
-		});
-
 		return {
 			verified: true,
 			userId: credential.userId,
 			credentialId: credential.id,
+			newCounter: verification.authenticationInfo.newCounter,
 		};
+	}
+
+	/** Record the use of an assertion after the verified owner is eligible to sign in. */
+	async recordAuthenticationUse(verification: VerifiedPasskeyAuthentication): Promise<void> {
+		await this.app.prisma.webAuthnCredential.update({
+			where: { id: verification.credentialId, userId: verification.userId },
+			data: {
+				counter: verification.newCounter,
+				lastUsedAt: new Date(),
+			},
+		});
 	}
 
 	/**
@@ -285,8 +296,12 @@ export class PasskeyService {
 	/**
 	 * Delete a passkey credential
 	 */
-	async deleteCredential(userId: string, credentialId: string): Promise<boolean> {
-		const result = await this.app.prisma.webAuthnCredential.deleteMany({
+	async deleteCredential(
+		userId: string,
+		credentialId: string,
+		database: Pick<Prisma.TransactionClient, "webAuthnCredential"> = this.app.prisma,
+	): Promise<boolean> {
+		const result = await database.webAuthnCredential.deleteMany({
 			where: {
 				id: credentialId,
 				userId, // Ensure user can only delete their own credentials

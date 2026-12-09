@@ -7,7 +7,41 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-- Show a Pulse warning while new-device alerts are paused because the 30-day session history could not be verified. Other session monitoring and alerts continue.
+## [2.25.4] — Hunting, database and sign-in maintenance
+
+### Before you upgrade
+
+Docker SQLite still requires an explicit persistent directory mount. Verify an encrypted backup and keep the matching configuration and secrets before upgrading. Stop the old container before starting the new one on the same verified mount. Keep the mount, ownership, journals and coordination files intact.
+
+If your database is still in the container's writable layer, pause automatic updates and pin the current image. Keep the original container and its data available. Restore an applicable verified backup into a separately enrolled persistent installation before replacing the original. If startup refuses a mount, preserve the source and use the documented recovery route. For rollback, keep the upgraded source intact. Use the previous image to restore a compatible pre-upgrade backup and matching configuration into a separately enrolled persistent installation. [SQLite storage and recovery guide](https://github.com/Kha-kis/arr-dashboard/blob/319df4a47d273e8d15add8106cdea764ccadd2de/docs/SQLITE-STORAGE.md) · [Startup advisory](https://github.com/Kha-kis/arr-dashboard/releases/tag/v2.25.0#sqlite-startup-advisory)
+
+### Hunting
+
+- Resume manual and scheduled Missing searches for finished, wholly wanted standard seasons on Sonarr 5.0.0.3041. Mixed, partly filed, and unverifiable seasons stay deferred. Other paused search modes remain paused. ([#1031](https://github.com/Kha-kis/arr-dashboard/pull/1031))
+- Manual and scheduled runs share a persistent allowance for provider reads and search submissions. ARR checks active queue size and overlapping downloads or imports separately before offering a search. A queue threshold of zero removes the active-count cap. The overlap check still applies. An unconfirmed submission stays on hold. Command acknowledgement confirms receipt. Grabs and imports require separate evidence.
+- Saved progress lets bounded Wanted scans continue across runs. A run only verifies the work it checked. Save Changes now tracks actual edits, and the Reset confirmation describes what happens to history. ([#1009](https://github.com/Kha-kis/arr-dashboard/pull/1009), [#1021](https://github.com/Kha-kis/arr-dashboard/pull/1021))
+
+### Queue Cleaner
+
+- Protect shared Sonarr downloads when one removal could affect another queue item. Use supported queue reads when revalidating Sonarr and Radarr targets, and explain when target identity or safety evidence defers a cleanup. ([#985](https://github.com/Kha-kis/arr-dashboard/pull/985), [#1008](https://github.com/Kha-kis/arr-dashboard/pull/1008), [#1024](https://github.com/Kha-kis/arr-dashboard/pull/1024))
+- Preserve completed Activity results during SQLite contention. Report when cleanup is still settling, show per-run queue timing, and distinguish scheduler setup failures from cleanup failures. ([#995](https://github.com/Kha-kis/arr-dashboard/pull/995), [#1000](https://github.com/Kha-kis/arr-dashboard/pull/1000), [#1026](https://github.com/Kha-kis/arr-dashboard/pull/1026), [#1035](https://github.com/Kha-kis/arr-dashboard/pull/1035))
+- Restore saved auto-import patterns, validate protective settings before cleanup, and make the Safe/Never warning match the actual matching rules. Never keeps precedence when both lists match. ([#1017](https://github.com/Kha-kis/arr-dashboard/pull/1017), [#1020](https://github.com/Kha-kis/arr-dashboard/pull/1020), [#1027](https://github.com/Kha-kis/arr-dashboard/pull/1027))
+
+### Databases and storage
+
+- Preserve verified SQLite storage bindings across remounts in tested local ZFS configurations when the filesystem and file identity checks agree. Startup still refuses unknown or ambiguous storage. Other NAS configurations and full storage rewind remain unverified. [ZFS qualification limits](https://github.com/Kha-kis/arr-dashboard/blob/319df4a47d273e8d15add8106cdea764ccadd2de/docs/SQLITE-STORAGE.md#zfs-qualification) · [#1007](https://github.com/Kha-kis/arr-dashboard/pull/1007)
+- Correct startup validation of supported PostgreSQL 18 and 19 catalogs when NOT NULL constraints appear in the newer catalog format. ([#1002](https://github.com/Kha-kis/arr-dashboard/pull/1002))
+
+### Sign-in and notifications
+
+- Verify the linked OIDC sign-in before relying on it to remove a password or the last passkey. Commit password or passkey removal together with revocation of other sessions. Passkey sign-in checks the credential owner's account before recording use. ([#1044](https://github.com/Kha-kis/arr-dashboard/pull/1044), [#1045](https://github.com/Kha-kis/arr-dashboard/pull/1045), [#1046](https://github.com/Kha-kis/arr-dashboard/pull/1046))
+- Show a Pulse warning while new-device alerts are paused because the 30-day session history could not be verified. Other session monitoring and alerts continue. ([#975](https://github.com/Kha-kis/arr-dashboard/pull/975), [#999](https://github.com/Kha-kis/arr-dashboard/pull/999))
+- Update DOMPurify to 3.5.0 in the web app and API. ([#1022](https://github.com/Kha-kis/arr-dashboard/pull/1022))
+
+### Known limitations
+
+- Broader Hunting scenarios and the reporter's installation in [#1003](https://github.com/Kha-kis/arr-dashboard/issues/1003) still need verification.
+- The SQLite migration report [#934](https://github.com/Kha-kis/arr-dashboard/issues/934) remains open. The original SQLite contention reports [#943](https://github.com/Kha-kis/arr-dashboard/issues/943) and [#949](https://github.com/Kha-kis/arr-dashboard/issues/949), remaining Queue Cleaner deferrals and performance in [#1006](https://github.com/Kha-kis/arr-dashboard/issues/1006), and Plex positive-only history in [#1014](https://github.com/Kha-kis/arr-dashboard/issues/1014) remain open.
 
 ## [2.25.3] — SQLite availability and provider maintenance
 
@@ -1966,7 +2000,8 @@ Major dependency updates:
 
 ---
 
-[Unreleased]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.1...HEAD
+[Unreleased]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.4...HEAD
+[2.25.4]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.3...v2.25.4
 [2.25.3]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.2...v2.25.3
 [2.25.2]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.1...v2.25.2
 [2.25.1]: https://github.com/Kha-kis/arr-dashboard/compare/v2.25.0...v2.25.1

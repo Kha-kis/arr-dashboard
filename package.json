@@ -1,6 +1,6 @@
 {
 	"name": "arr-dashboard-platform",
-	"version": "2.25.3",
+	"version": "2.25.4",
 	"private": true,
 	"packageManager": "pnpm@10.33.0",
 	"scripts": {

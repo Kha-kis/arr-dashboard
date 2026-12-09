@@ -3,8 +3,10 @@ import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simp
 import type { FastifyPluginCallback } from "fastify";
 import { z } from "zod";
 import { warmConnectionsForUser } from "../lib/arr/connection-warmer.js";
+import { lockVerifiedOidcFallback } from "../lib/auth/oidc-fallback.js";
 import { createPasskeyService } from "../lib/auth/passkey-service.js";
 import { getSessionMetadata } from "../lib/auth/session-metadata.js";
+import { withSqliteTransactionWriteIntent } from "../lib/sqlite-transaction-intent.js";
 import { validateRequest } from "../lib/utils/validate.js";
 
 /**
@@ -144,8 +146,11 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 				return reply.status(400).send({ error: "Challenge not found or expired" });
 			}
 
-			// Remove challenge to prevent replay
+			// Remove challenge to prevent replay, including when it has expired.
 			challengeStore.delete(request.currentUser.id);
+			if (storedChallenge.expiresAt <= Date.now()) {
+				return reply.status(400).send({ error: "Challenge not found or expired" });
+			}
 
 			try {
 				const response = parsed.response as unknown as RegistrationResponseJSON;
@@ -223,8 +228,11 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 				return reply.status(400).send({ error: "Challenge not found or expired" });
 			}
 
-			// Remove challenge to prevent replay
+			// Remove challenge to prevent replay, including when it has expired.
 			challengeStore.delete(parsed.sessionId);
+			if (storedChallenge.expiresAt <= Date.now()) {
+				return reply.status(400).send({ error: "Challenge not found or expired" });
+			}
 
 			try {
 				const response = parsed.response as unknown as AuthenticationResponseJSON;
@@ -246,6 +254,8 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 				if (!user) {
 					return reply.status(404).send({ error: "User not found" });
 				}
+
+				await passkeyService.recordAuthenticationUse(verification);
 
 				// Create session with metadata
 				const metadata = getSessionMetadata(request);
@@ -300,49 +310,42 @@ const authPasskeyRoutes: FastifyPluginCallback = (app, _opts, done) => {
 
 		const parsed = validateRequest(passkeyDeleteSchema, request.body);
 
-		// Check how many passkeys the user currently has
-		const passkeyCount = await app.prisma.webAuthnCredential.count({
-			where: { userId: request.currentUser.id },
-		});
+		const userId = request.currentUser.id;
+		const outcome = await withSqliteTransactionWriteIntent(() =>
+			app.prisma.$transaction(async (tx) => {
+				const verifiedOidc = await lockVerifiedOidcFallback(tx, app.sessionService, userId);
+				// Serialize credential removals before reading the remaining alternatives.
+				const locked = await tx.$executeRaw`UPDATE "User" SET "id" = "id" WHERE "id" = ${userId}`;
+				if (locked !== 1) return "not-found";
 
-		// If deleting the last passkey, ensure user has alternative auth
-		if (passkeyCount === 1) {
-			const user = await app.prisma.user.findUnique({
-				where: { id: request.currentUser.id },
-			});
+				const count = await tx.webAuthnCredential.count({ where: { userId } });
+				if (count === 1) {
+					const user = await tx.user.findUnique({
+						where: { id: userId },
+						select: { hashedPassword: true },
+					});
+					if (!user?.hashedPassword && !verifiedOidc) return "verification-required";
+				}
 
-			const hasPassword = !!user?.hashedPassword;
-
-			const oidcAccounts = await app.prisma.oIDCAccount.count({
-				where: { userId: request.currentUser.id },
-			});
-
-			if (!hasPassword && oidcAccounts === 0) {
-				return reply.status(400).send({
-					error:
-						"Cannot delete last passkey without alternative authentication method. Please add a password or OIDC provider first.",
-				});
-			}
-		}
-
-		const deleted = await passkeyService.deleteCredential(
-			request.currentUser.id,
-			parsed.credentialId,
+				if (!(await passkeyService.deleteCredential(userId, parsed.credentialId, tx))) {
+					return "not-found";
+				}
+				await app.sessionService.invalidateAllUserSessions(
+					userId,
+					request.sessionToken ?? undefined,
+					tx,
+				);
+				return "removed";
+			}),
 		);
-
-		if (!deleted) {
-			return reply.status(404).send({ error: "Credential not found" });
+		if (outcome === "verification-required") {
+			return reply.status(400).send({
+				error:
+					"Cannot delete the last passkey without another sign-in method. Add a password or verify your linked OIDC sign-in with Test Account.",
+			});
 		}
-
-		// Invalidate all other sessions (keep current session)
-		if (request.sessionToken) {
-			await app.sessionService.invalidateAllUserSessions(
-				request.currentUser.id,
-				request.sessionToken,
-			);
-		} else {
-			// Fallback: invalidate all sessions if sessionToken is somehow unavailable
-			await app.sessionService.invalidateAllUserSessions(request.currentUser.id);
+		if (outcome === "not-found") {
+			return reply.status(404).send({ error: "Credential not found" });
 		}
 
 		request.log.info("Passkey deleted");
