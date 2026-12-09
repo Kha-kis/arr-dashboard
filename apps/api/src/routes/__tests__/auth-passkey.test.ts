@@ -39,7 +39,9 @@ const { mockPasskeyService } = vi.hoisted(() => ({
 			verified: true,
 			userId: "user-1",
 			credentialId: "cred-1",
+			newCounter: 1,
 		}),
+		recordAuthenticationUse: vi.fn().mockResolvedValue(undefined),
 		listUserCredentials: vi.fn().mockResolvedValue([]),
 		deleteCredential: vi.fn().mockResolvedValue(true),
 		renameCredential: vi.fn().mockResolvedValue(true),
@@ -263,6 +265,52 @@ describe("POST /auth/passkey/login/verify", () => {
 			expect.any(Object),
 		);
 		expect(mockSessionService.attachCookie).toHaveBeenCalled();
+		expect(mockPrisma.user.findUnique).toHaveBeenCalledWith({ where: { id: "user-1" } });
+		expect(mockPasskeyService.recordAuthenticationUse).toHaveBeenCalledWith({
+			verified: true,
+			userId: "user-1",
+			credentialId: "cred-1",
+			newCounter: 1,
+		});
+		expect(mockPasskeyService.verifyAuthentication).toHaveBeenCalledBefore(
+			mockPrisma.user.findUnique,
+		);
+		expect(mockPrisma.user.findUnique).toHaveBeenCalledBefore(
+			mockPasskeyService.recordAuthenticationUse,
+		);
+		expect(mockPasskeyService.recordAuthenticationUse).toHaveBeenCalledBefore(
+			mockSessionService.createSession,
+		);
+		expect(mockSessionService.createSession).toHaveBeenCalledBefore(
+			mockSessionService.attachCookie,
+		);
+	});
+
+	it("refuses a verified assertion with no eligible owner before recording passkey use", async () => {
+		const options = await app.inject({ method: "POST", url: "/auth/passkey/login/options" });
+		expect(options.statusCode).toBe(200);
+		mockPrisma.user.findUnique.mockResolvedValueOnce(null);
+
+		const response = await app.inject({
+			method: "POST",
+			url: "/auth/passkey/login/verify",
+			payload: {
+				response: {
+					id: "cred-1",
+					rawId: "cred-1",
+					type: "public-key",
+					response: { clientDataJSON: "test", authenticatorData: "test", signature: "test" },
+				},
+				sessionId: options.json().sessionId,
+			},
+		});
+
+		expect(response.statusCode).toBe(404);
+		expect(response.json()).toEqual({ error: "User not found" });
+		expect(mockPrisma.user.findUnique).toHaveBeenCalledWith({ where: { id: "user-1" } });
+		expect(mockPasskeyService.recordAuthenticationUse).not.toHaveBeenCalled();
+		expect(mockSessionService.createSession).not.toHaveBeenCalled();
+		expect(mockSessionService.attachCookie).not.toHaveBeenCalled();
 	});
 
 	it("returns 400 when session ID is invalid (expired or never existed)", async () => {
@@ -314,7 +362,10 @@ describe("POST /auth/passkey/login/verify", () => {
 
 		expect(res.statusCode).toBe(401);
 		expect(JSON.parse(res.payload).error).toBe("Authentication failed");
+		expect(mockPrisma.user.findUnique).not.toHaveBeenCalled();
+		expect(mockPasskeyService.recordAuthenticationUse).not.toHaveBeenCalled();
 		expect(mockSessionService.createSession).not.toHaveBeenCalled();
+		expect(mockSessionService.attachCookie).not.toHaveBeenCalled();
 	});
 });
 

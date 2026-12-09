@@ -78,6 +78,13 @@ export interface PasskeyServiceConfig {
 	origin: string; // Expected origin (e.g., "https://arr-dashboard.example.com" or "http://localhost:3000")
 }
 
+interface VerifiedPasskeyAuthentication {
+	verified: true;
+	userId: string;
+	credentialId: string;
+	newCounter: number;
+}
+
 /**
  * Passkey service for WebAuthn registration and authentication
  */
@@ -222,7 +229,7 @@ export class PasskeyService {
 	async verifyAuthentication(
 		response: AuthenticationResponseJSON,
 		expectedChallenge: string,
-	): Promise<{ verified: boolean; userId: string; credentialId: string }> {
+	): Promise<VerifiedPasskeyAuthentication> {
 		// Get credential from database
 		const credentialId = response.id;
 		const credential = await this.app.prisma.webAuthnCredential.findUnique({
@@ -250,20 +257,23 @@ export class PasskeyService {
 			throw new Error("Passkey authentication verification failed");
 		}
 
-		// Update counter to prevent replay attacks
-		await this.app.prisma.webAuthnCredential.update({
-			where: { id: credentialId },
-			data: {
-				counter: verification.authenticationInfo.newCounter,
-				lastUsedAt: new Date(),
-			},
-		});
-
 		return {
 			verified: true,
 			userId: credential.userId,
 			credentialId: credential.id,
+			newCounter: verification.authenticationInfo.newCounter,
 		};
+	}
+
+	/** Record the use of an assertion after the verified owner is eligible to sign in. */
+	async recordAuthenticationUse(verification: VerifiedPasskeyAuthentication): Promise<void> {
+		await this.app.prisma.webAuthnCredential.update({
+			where: { id: verification.credentialId, userId: verification.userId },
+			data: {
+				counter: verification.newCounter,
+				lastUsedAt: new Date(),
+			},
+		});
 	}
 
 	/**
