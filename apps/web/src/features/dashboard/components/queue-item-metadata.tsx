@@ -126,6 +126,12 @@ export const QueueItemMetadata = ({
 				</span>
 			)}
 
+			{item.customFormatScore != null && (
+				<span className="inline-flex items-center rounded-full border border-border/30 bg-muted/20 px-2 py-0.5 font-medium text-muted-foreground">
+					Provider-reported Custom Format Score: {item.customFormatScore}
+				</span>
+			)}
+
 			{/* Size */}
 			{sizeText && <span className="text-muted-foreground font-mono">{sizeText}</span>}
 

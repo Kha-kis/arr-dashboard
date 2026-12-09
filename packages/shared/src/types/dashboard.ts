@@ -80,6 +80,7 @@ export const queueItemSchema = z.object({
 	author: queueAuthorSummarySchema.optional(),
 	book: queueBookSummarySchema.optional(),
 	// Common fields
+	customFormatScore: z.int32().optional(),
 	size: z.number().optional(),
 	sizeleft: z.number().optional(),
 	status: z.string().optional(),
