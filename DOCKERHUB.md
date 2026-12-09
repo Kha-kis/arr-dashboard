@@ -1,6 +1,6 @@
 # Arr Dashboard
 
-> **Version 2.25.3** — Reduces contention during protected SQLite retention and improves Radarr artwork, new-device notifications, and Plex freshness alerts.
+> **Version 2.25.4** — Resumes verified Sonarr Missing season searches and improves Queue Cleaner safety, SQLite storage, PostgreSQL startup, and sign-in.
 
 > [!IMPORTANT]
 > **Before upgrading Docker SQLite to v2.25.1 or later**, confirm that its database uses an explicit persistent directory mount. Pause automatic container updates and pin your current image if you follow `latest`, `2`, or `2.25`. If the database is in the writable layer, keep the original container and verify an encrypted backup before moving to separately initialized persistent storage. [Read the startup advisory](https://github.com/Kha-kis/arr-dashboard/releases/tag/v2.25.0#sqlite-startup-advisory).
@@ -55,7 +55,7 @@ Stable 2.x does not enforce this restriction at runtime. Enforcement is tracked 
 - **Notification System** — Discord, Telegram, Email, Pushover, Gotify, Ntfy, Pushbullet, Browser Push
 - **Library Cleanup** — Rule-based cleanup with 20+ condition types, approval queue, and audit logging
 - **Auto-Tagger** — Criteria-based Sonarr/Radarr tagging across 50+ rule types with composite (AND/OR) rules and real-time Sonarr/Radarr Connect webhooks
-- **Automated Hunting** — Auto-search for missing content and quality upgrades with per-instance config
+- **Automated Hunting** — Search for verified whole missing seasons on Sonarr 5.0.0.3041. Other Missing and Upgrade searches remain paused in 2.25.4.
 - **Queue Cleaner** — Automated queue management with strike system and dry-run mode
 - **Multi-Auth** — Password, OIDC (Authelia/Authentik), or Passkeys (WebAuthn)
 - **Encrypted Storage** — All API keys encrypted at rest (AES-256-GCM)
@@ -104,6 +104,7 @@ Stable 2.x does not enforce this restriction at runtime. Enforcement is tracked 
 | Tag | Description |
 |-----|-------------|
 | `latest` | Latest stable release |
+| `2.25.4` | **Hunting, database and sign-in maintenance** — Supports verified Sonarr Missing seasons on 5.0.0.3041, protects shared queue work, and improves SQLite storage, PostgreSQL startup, and credential handling. |
 | `2.25.3` | **SQLite availability and provider maintenance** — Avoids unnecessary writer admission, fixes authenticated Radarr artwork and two notification behaviors, and adds scoped SQLite and Jellyfin diagnostics. |
 | `2.25.2` | **Inventory maintenance and Docker listener fixes** — Bounded staging cleanup, progressive retry delays, and consistent listener settings across startup, the Web proxy, health checks, and internal restarts. |
 | `2.25.1` | **Startup recovery and maintenance** — Requires persistent Docker SQLite storage, resumes verified interrupted enrollment, and improves TRaSH quality order and Jellyfin diagnostics. [Upgrade notes](https://github.com/Kha-kis/arr-dashboard/blob/main/CHANGELOG.md). |
