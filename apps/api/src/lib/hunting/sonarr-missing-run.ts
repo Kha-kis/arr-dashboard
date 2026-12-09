@@ -34,6 +34,7 @@ import {
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
 import { isWhollyWantedSonarrSeason } from "./sonarr-missing-selection.js";
+import { SUPPORTED_SONARR_MISSING_VERSIONS } from "./sonarr-missing-version.js";
 import {
 	readSonarrSeasonInventory,
 	type SonarrSeasonCandidate,
@@ -312,7 +313,7 @@ export async function executeScopedSonarrMissing(
 				switch (coverage.reason) {
 					case "unsupported-version":
 						return result(
-							"Sonarr Missing supports Sonarr 5.0.0.3041 only. This provider version is unsupported.",
+							`Sonarr Missing supports Sonarr ${SUPPORTED_SONARR_MISSING_VERSIONS.join(" or ")} only. This provider version is unsupported.`,
 						);
 					case "discovery-empty":
 						return result("No Sonarr Missing series was nominated by the observed Wanted page.");

@@ -137,7 +137,7 @@ Now integrates with **[autobrr/qui](https://github.com/autobrr/qui)** as a feder
 - **Per-Rule Lock** — Scheduled tick and on-demand "Run now" can't race for the same rule
 
 ### Automated Hunting
-- **Sonarr Missing** — Manually or automatically search for verified whole seasons on Sonarr 5.0.0.3041. Other Missing and Upgrade searches remain paused in 2.25.4.
+- **Sonarr Missing** — The current source supports manual and scheduled searches for verified whole seasons on Sonarr `5.0.0.3041` and `5.0.0.3119`. The v2.25.4 release supports `5.0.0.3041`. Other Missing modes and all Upgrade searches remain paused.
 - **Per-Instance Config** — Enable/disable and configure search intervals, batch sizes, and filters per instance
 - **Rate Limiting** — Configurable hourly API caps to prevent abuse
 - **Activity Logging** — Track all automated search activity with detailed history
