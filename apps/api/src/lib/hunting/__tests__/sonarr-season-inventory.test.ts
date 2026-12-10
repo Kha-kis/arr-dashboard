@@ -42,10 +42,11 @@ const json = (value: unknown) => Response.json(value);
 function reader(
 	seriesRows = series,
 	episodeRows = [episode(101, 1, 1), episode(102, 1, 2), episode(201, 2, 1), episode(202, 2, 2)],
+	version = "5.0.0.3041",
 ) {
 	const paths: string[] = [];
 	const reads = [
-		json({ appName: "Sonarr", version: "5.0.0.3041" }),
+		json({ appName: "Sonarr", version }),
 		json(seriesRows),
 		json(episodeRows),
 		json(seriesRows),
@@ -61,6 +62,22 @@ function reader(
 }
 
 describe("bounded authoritative Sonarr season inventory", () => {
+	it("reads complete repeated inventory on Sonarr 5.0.0.3119", async () => {
+		const fixture = reader(undefined, undefined, "5.0.0.3119");
+		const seasons = await readSonarrSeasonInventory(fixture.request, 42, performance.now() + 5000);
+		expect(seasons.map((season) => season.episodeIds)).toEqual([
+			[101, 102],
+			[201, 202],
+		]);
+		expect(fixture.paths).toEqual([
+			"/api/v3/system/status",
+			"/api/v5/series/42",
+			"/api/v5/episode?seriesId=42",
+			"/api/v5/series/42",
+			"/api/v5/episode?seriesId=42",
+		]);
+	});
+
 	it("reads exact pinned series and complete episode resources twice, retaining filed and unmonitored members", async () => {
 		const rows = [
 			episode(102, 1, 2, { monitored: false, hasFile: true }),

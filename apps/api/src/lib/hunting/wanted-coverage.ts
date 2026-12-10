@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import { JSONParser, TokenType } from "@streamparser/json";
 import { z } from "zod";
 
-/** Scope availability is pinned to the provider release exercised in the owned lab. */
-const VERIFIED_VERSION = "5.0.0.3041";
+import {
+	isSupportedSonarrMissingVersion,
+	STOCK_SONARR_V5_VERSION,
+} from "./sonarr-missing-version.js";
+
 const PAGE_SIZE = 500;
 const MAX_PAGES = 6;
 const MAX_CATALOG_SIZE = 8192;
@@ -300,11 +303,14 @@ export async function readConfirmedSonarrMissingSelectionScope(read: ReadBody, s
 	return { series, episodes };
 }
 
-async function readWitnessedSonarrCatalog(read: ReadBody) {
+async function readWitnessedSonarrCatalog(read: ReadBody, mode: "missing" | "cutoff") {
 	try {
 		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
-		if (version.version !== VERIFIED_VERSION)
-			return { status: "unavailable", reason: "unsupported-version" } as const;
+		const supported =
+			mode === "missing"
+				? isSupportedSonarrMissingVersion(version.version)
+				: version.version === STOCK_SONARR_V5_VERSION;
+		if (!supported) return { status: "unavailable", reason: "unsupported-version" } as const;
 	} catch {
 		return { status: "unavailable", reason: "provider-unavailable" } as const;
 	}
@@ -409,7 +415,7 @@ export async function readBoundedSonarrMissingSelection(
 	const read = makeBoundedReader(fetch, operationDeadline, MAX_READS + 2);
 	try {
 		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
-		if (version.version !== VERIFIED_VERSION)
+		if (!isSupportedSonarrMissingVersion(version.version))
 			return { ...providerUnavailable, reason: "unsupported-version" } as const;
 	} catch {
 		return providerUnavailable;
@@ -472,7 +478,7 @@ export async function observeWantedCoverage(
 	bookmark?: WantedCoverageBookmark,
 ): Promise<WantedCoverage> {
 	const read = makeBoundedReader(fetch);
-	const catalog = await readWitnessedSonarrCatalog(read);
+	const catalog = await readWitnessedSonarrCatalog(read, mode);
 	if (catalog.status === "unavailable") return wantedCoverageUnavailable(catalog.reason);
 	const { series, through } = catalog;
 
