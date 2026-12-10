@@ -98,7 +98,7 @@ export const CalendarEventList = ({
 					<div className="space-y-2.5">
 						{selectedEvents.map((event, index) => (
 							<CalendarEventCard
-								key={`${event.service}:${event.instanceId}:${String(event.id)}`}
+								key={`${event.service}:${event.occurrenceKey ?? `${event.instanceId}:${String(event.id)}`}`}
 								event={event}
 								serviceMap={serviceMap}
 								onOpenExternal={onOpenExternal}

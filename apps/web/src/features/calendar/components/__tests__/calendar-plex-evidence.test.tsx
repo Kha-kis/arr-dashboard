@@ -33,6 +33,7 @@ vi.mock("../../hooks/use-calendar-state", () => ({
 			searchTerm: "",
 			serviceFilter: "all",
 			instanceFilter: "all",
+			releaseTypes: ["cinema", "digital", "physical"],
 		},
 		handlePreviousMonth: vi.fn(),
 		handleNextMonth: vi.fn(),
@@ -42,6 +43,7 @@ vi.mock("../../hooks/use-calendar-state", () => ({
 		setServiceFilter: vi.fn(),
 		setInstanceFilter: vi.fn(),
 		setIncludeUnmonitored: vi.fn(),
+		toggleReleaseType: vi.fn(),
 		resetFilters: vi.fn(),
 	}),
 }));

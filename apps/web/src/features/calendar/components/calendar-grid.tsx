@@ -3,8 +3,8 @@
 import { BookOpen, Disc3, Film, Tv } from "lucide-react";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getLinuxIsoName, useIncognitoMode } from "../../../lib/incognito";
-import { cn } from "../../../lib/utils";
 import { getServiceGradient } from "../../../lib/theme-gradients";
+import { cn } from "../../../lib/utils";
 import type { DeduplicatedCalendarItem } from "../hooks/use-calendar-data";
 import { formatDateOnly, getViewerCalendarDate } from "../lib/calendar-formatters";
 
@@ -120,6 +120,11 @@ const EventChip = ({ event }: { event: DeduplicatedCalendarItem }) => {
 			<span className="truncate font-medium text-foreground/70 group-hover/chip:text-foreground/90 transition-colors">
 				{title}
 			</span>
+			{event.releaseKind && (
+				<span className="shrink-0 rounded px-1 text-[8px] font-semibold text-foreground/55">
+					{event.releaseKind[0]!.toUpperCase() + event.releaseKind.slice(1)}
+				</span>
+			)}
 		</div>
 	);
 };
@@ -135,12 +140,12 @@ const MoreIndicator = ({
 	dominantColor: string;
 }) => (
 	<div className="flex items-center justify-center gap-[3px] pt-0.5">
-		{hiddenEvents.slice(0, 3).map((e, i) => (
+		{hiddenEvents.slice(0, 3).map((event) => (
 			<span
-				key={i}
+				key={event.occurrenceKey ?? `${event.service}:${event.instanceId}:${String(event.id)}`}
 				className="h-[3px] w-[3px] rounded-full"
 				style={{
-					backgroundColor: `${getServiceGradient(e.service).from}70`,
+					backgroundColor: `${getServiceGradient(event.service).from}70`,
 				}}
 			/>
 		))}
@@ -327,7 +332,10 @@ export const CalendarGrid = ({
 							{/* Event chips */}
 							<div className="flex-1 px-1.5 pb-1.5 space-y-px relative z-10 overflow-y-auto [&::-webkit-scrollbar]:w-0.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-white/10">
 								{events.slice(0, MAX_VISIBLE_CHIPS).map((event) => (
-									<EventChip key={`${key}:${String(event.id)}`} event={event} />
+									<EventChip
+										key={`${key}:${event.occurrenceKey ?? String(event.id)}`}
+										event={event}
+									/>
 								))}
 								{events.length > MAX_VISIBLE_CHIPS && (
 									<MoreIndicator

@@ -4,7 +4,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
 import { ColorThemeProvider } from "../../../../providers/color-theme-provider";
+import type { DeduplicatedCalendarItem } from "../../hooks/use-calendar-data";
+import { formatTime } from "../../lib/calendar-formatters";
 import { CalendarClient } from "../calendar-client";
+import { CalendarEventCard } from "../calendar-event-card";
 
 const today = "2026-09-15";
 const event: CalendarItem = {
@@ -174,6 +177,81 @@ afterEach(() => {
 });
 
 describe("real CalendarClient availability and normal query flow", () => {
+	it("renders distinct release labels and filters them with accessible default-on controls", async () => {
+		const releaseEvent: CalendarItem = {
+			...event,
+			releaseOccurrences: [
+				{ kind: "digital", day: today },
+				{ kind: "physical", day: today },
+			],
+		};
+		payload = {
+			instances: [{ ...source, data: [releaseEvent] }],
+			aggregated: [releaseEvent],
+			totalCount: 1,
+			availability: "available",
+		};
+		show();
+		const releaseFilters = await screen.findByRole("group", { name: "Radarr release types" });
+		const digital = screen.getByRole("button", { name: "Digital" });
+		const physical = screen.getByRole("button", { name: "Physical" });
+		expect(digital).toHaveAttribute("aria-pressed", "true");
+		expect(physical).toHaveAttribute("aria-pressed", "true");
+		expect(screen.getAllByText("Digital", { selector: "h3 span" }).length).toBeGreaterThan(0);
+		expect(screen.getAllByText("Physical", { selector: "h3 span" }).length).toBeGreaterThan(0);
+		fireEvent.click(digital);
+		expect(digital).toHaveAttribute("aria-pressed", "false");
+		expect(screen.queryAllByText("Digital", { selector: "h3 span" })).toHaveLength(0);
+		expect(screen.getAllByText("Physical", { selector: "h3 span" }).length).toBeGreaterThan(0);
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+		expect(screen.getByRole("button", { name: "Digital" })).toHaveAttribute("aria-pressed", "true");
+		expect(screen.getAllByText("Digital", { selector: "h3 span" }).length).toBeGreaterThan(0);
+		expect(releaseFilters).toBeInTheDocument();
+		expect(calendarReads).toBe(1);
+	});
+	it("shows projected Radarr dates as all-day and preserves a timed legacy event", () => {
+		const allInstances = [{ instanceId: "north", instanceName: "Synthetic North" }];
+		const typed: DeduplicatedCalendarItem = {
+			...event,
+			occurrenceKey: "movie:tmdb:42:release:digital:2026-09-15",
+			releaseKind: "digital",
+			allInstances,
+		};
+		const generic: DeduplicatedCalendarItem = {
+			...event,
+			id: 32,
+			occurrenceKey: "movie:tmdb:42:release:generic:2026-09-15",
+			releaseKind: undefined,
+			allInstances,
+		};
+		const timed: DeduplicatedCalendarItem = {
+			...event,
+			id: 33,
+			title: "Synthetic timed episode",
+			service: "sonarr",
+			type: "episode",
+			airDateUtc: "2026-09-15T18:00:00.000Z",
+			allInstances,
+		};
+		render(
+			<ColorThemeProvider>
+				<IncognitoProvider>
+					{[typed, generic, timed].map((item) => (
+						<CalendarEventCard
+							key={item.id}
+							event={item}
+							serviceMap={new Map()}
+							onOpenExternal={vi.fn()}
+							plexUrlMap={new Map()}
+						/>
+					))}
+				</IncognitoProvider>
+			</ColorThemeProvider>,
+		);
+		expect(screen.getAllByText("All day")).toHaveLength(2);
+		expect(screen.getByText(formatTime(timed.airDateUtc!))).toBeInTheDocument();
+	});
+
 	it("retains last-known evidence guidance and links after an unstructured refresh failure", async () => {
 		hasPlex = true;
 		plexAvailable = true;

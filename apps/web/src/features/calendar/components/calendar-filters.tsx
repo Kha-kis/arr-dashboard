@@ -4,7 +4,11 @@ import { Eye, EyeOff, RotateCcw, Search, X } from "lucide-react";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
 import { getServiceGradient } from "../../../lib/theme-gradients";
-import type { ServiceFilterValue } from "../hooks/use-calendar-state";
+import {
+	CALENDAR_RELEASE_TYPES,
+	type CalendarReleaseType,
+	type ServiceFilterValue,
+} from "../hooks/use-calendar-state";
 
 const SERVICE_TABS: Array<{ value: ServiceFilterValue; label: string }> = [
 	{ value: "all", label: "All" },
@@ -19,11 +23,13 @@ interface CalendarFiltersProps {
 	serviceFilter: ServiceFilterValue;
 	instanceFilter: string;
 	includeUnmonitored: boolean;
+	releaseTypes: CalendarReleaseType[];
 	instanceOptions: Array<{ value: string; label: string }>;
 	onSearchChange: (term: string) => void;
 	onServiceFilterChange: (filter: ServiceFilterValue) => void;
 	onInstanceFilterChange: (filter: string) => void;
 	onIncludeUnmonitoredChange: (include: boolean) => void;
+	onReleaseTypeToggle: (releaseType: CalendarReleaseType) => void;
 	onResetFilters: () => void;
 }
 
@@ -32,11 +38,13 @@ export const CalendarFilters = ({
 	serviceFilter,
 	instanceFilter,
 	includeUnmonitored,
+	releaseTypes,
 	instanceOptions,
 	onSearchChange,
 	onServiceFilterChange,
 	onInstanceFilterChange,
 	onIncludeUnmonitoredChange,
+	onReleaseTypeToggle,
 	onResetFilters,
 }: CalendarFiltersProps) => {
 	const [incognitoMode] = useIncognitoMode();
@@ -46,7 +54,8 @@ export const CalendarFilters = ({
 		serviceFilter !== "all" ||
 		instanceFilter !== "all" ||
 		searchTerm.trim().length > 0 ||
-		includeUnmonitored;
+		includeUnmonitored ||
+		releaseTypes.length !== CALENDAR_RELEASE_TYPES.length;
 
 	return (
 		<div
@@ -84,6 +93,27 @@ export const CalendarFilters = ({
 					);
 				})}
 			</div>
+
+			{/* Radarr release type controls */}
+			<fieldset className="flex items-center gap-1">
+				<legend className="sr-only">Radarr release types</legend>
+				{CALENDAR_RELEASE_TYPES.map((releaseType) => {
+					const isActive = releaseTypes.includes(releaseType);
+					const label = releaseType[0]!.toUpperCase() + releaseType.slice(1);
+					return (
+						<button
+							key={releaseType}
+							type="button"
+							aria-pressed={isActive}
+							onClick={() => onReleaseTypeToggle(releaseType)}
+							className="rounded-lg border border-border/10 px-2 py-1.5 text-[10px] font-medium transition-colors hover:bg-white/[0.04]"
+							style={{ color: isActive ? themeGradient.from : undefined }}
+						>
+							{label}
+						</button>
+					);
+				})}
+			</fieldset>
 
 			{/* Instance filter */}
 			{instanceOptions.length > 1 && (

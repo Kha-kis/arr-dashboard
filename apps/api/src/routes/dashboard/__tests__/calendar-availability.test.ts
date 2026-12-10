@@ -102,6 +102,38 @@ async function read(providerRead = true) {
 	return response.json();
 }
 describe("registered Calendar route with real SDK owned HTTP reads", () => {
+	it("returns typed Radarr occurrences on one legacy-compatible movie row with one provider GET", async () => {
+		selected = [add("radarr", "RADARR", RadarrClient)];
+		states.set("radarr", {
+			status: 200,
+			payload: [
+				{
+					id: 1,
+					tmdbId: 990880,
+					inCinemas: "2020-01-10T00:00:00Z",
+					digitalRelease: "2020-02-15T00:00:00Z",
+					physicalRelease: "2020-02-20T00:00:00Z",
+					releaseDate: "2020-01-10T00:00:00Z",
+				},
+			],
+		});
+		const before = reads;
+		const result = await read();
+		expect(reads - before).toBe(1);
+		expect(result.totalCount).toBe(1);
+		expect(result.aggregated).toHaveLength(1);
+		expect(result.aggregated[0]).toMatchObject({
+			id: 1,
+			movieId: 1,
+			airDate: "2020-01-10T00:00:00Z",
+			releaseOccurrences: [
+				{ kind: "cinema", day: "2020-01-10" },
+				{ kind: "digital", day: "2020-02-15" },
+				{ kind: "physical", day: "2020-02-20" },
+			],
+		});
+		expect(result.instances[0].data).toEqual(result.aggregated);
+	});
 	for (const [service, ctor] of providers) {
 		it.each([
 			[200, [], "available", null, 0, 0],

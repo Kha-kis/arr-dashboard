@@ -9,6 +9,7 @@ const filters: CalendarFilters = {
 	instanceFilter: "all",
 	searchTerm: "",
 	includeUnmonitored: false,
+	releaseTypes: ["cinema", "digital", "physical"],
 };
 const range = { start: "2026-10-01", end: "2026-10-31" };
 const event: CalendarItem = {
@@ -109,6 +110,113 @@ describe("selected Calendar source evidence", () => {
 	it("does not invent healthy coverage without a response", () => {
 		const { result } = renderHook(() => useCalendarData(undefined, undefined, filters, range));
 		expect(result.current.availability).toBe("unavailable");
+	});
+	it("projects each Radarr release day before clipping and keeps coincident kinds distinct", () => {
+		const movie: CalendarItem = {
+			...event,
+			airDate: "2026-01-10",
+			releaseOccurrences: [
+				{ kind: "cinema", day: "2026-01-10" },
+				{ kind: "digital", day: "2026-02-15" },
+				{ kind: "physical", day: "2026-02-15" },
+			],
+		};
+		const { result } = renderHook(() =>
+			useCalendarData(
+				{ ...data, instances: [{ ...source, data: [movie] }], aggregated: [movie] },
+				undefined,
+				filters,
+				{ start: "2026-02-01", end: "2026-02-28" },
+			),
+		);
+		expect(result.current.filteredEvents).toHaveLength(2);
+		expect(result.current.filteredEvents.map((item) => item.releaseKind)).toEqual([
+			"digital",
+			"physical",
+		]);
+		expect(result.current.filteredEvents.map((item) => item.occurrenceKey)).toEqual([
+			"movie:tmdb:42:release:digital:2026-02-15",
+			"movie:tmdb:42:release:physical:2026-02-15",
+		]);
+		expect(result.current.filteredEvents.every((item) => item.id === movie.id)).toBe(true);
+		expect(result.current.eventsByDate.get("2026-02-15")).toHaveLength(2);
+		const cinemaOnly = renderHook(() =>
+			useCalendarData(
+				{ ...data, aggregated: [movie] },
+				undefined,
+				{ ...filters, releaseTypes: ["cinema"] },
+				{ start: "2026-01-01", end: "2026-02-28" },
+			),
+		);
+		expect(cinemaOnly.result.current.filteredEvents.map((item) => item.releaseKind)).toEqual([
+			"cinema",
+		]);
+	});
+	it("deduplicates known movie occurrences but keeps unknown identities instance-specific", () => {
+		const occurrence = { kind: "digital" as const, day: "2026-10-15" };
+		const knownEast = {
+			...event,
+			id: 32,
+			instanceId: "east",
+			instanceName: "East",
+			releaseOccurrences: [occurrence],
+		};
+		const knownNorth = { ...event, releaseOccurrences: [occurrence] };
+		const unknownNorth = {
+			...event,
+			id: 41,
+			tmdbId: undefined,
+			imdbId: undefined,
+			movieId: 501,
+			title: "Unknown movie",
+			releaseOccurrences: [occurrence],
+		};
+		const unknownSouth = {
+			...unknownNorth,
+			id: 42,
+			instanceId: "south",
+			movieId: 502,
+		};
+		const { result } = renderHook(() =>
+			useCalendarData(
+				{ ...data, aggregated: [knownNorth, knownEast, unknownNorth, unknownSouth] },
+				undefined,
+				filters,
+				range,
+			),
+		);
+		expect(result.current.filteredEvents).toHaveLength(3);
+		expect(result.current.filteredEvents[0]?.allInstances).toHaveLength(2);
+		expect(result.current.filteredEvents.slice(1).map((item) => item.instanceId)).toEqual([
+			"north",
+			"south",
+		]);
+	});
+	it("keeps missing occurrences legacy, treats empty as explicit, and leaves generic fallback untyped", () => {
+		const legacy: CalendarItem = { ...event, id: 51 };
+		const explicitEmpty: CalendarItem = {
+			...event,
+			id: 52,
+			releaseOccurrences: [],
+		};
+		const generic: CalendarItem = {
+			...event,
+			id: 53,
+			releaseOccurrences: [{ kind: "generic", day: "2026-10-20" }],
+		};
+		const { result } = renderHook(() =>
+			useCalendarData(
+				{ ...data, aggregated: [legacy, explicitEmpty, generic] },
+				undefined,
+				{ ...filters, releaseTypes: [] },
+				range,
+			),
+		);
+		expect(result.current.filteredEvents.map((item) => item.id)).toEqual([51, 53]);
+		expect(result.current.filteredEvents[0]?.releaseKind).toBeUndefined();
+		expect(result.current.filteredEvents[0]?.occurrenceKey).toBeUndefined();
+		expect(result.current.filteredEvents[1]?.releaseKind).toBeUndefined();
+		expect(result.current.filteredEvents[1]?.airDate).toBe("2026-10-20");
 	});
 	it.each([
 		{ service: "sonarr", type: "episode" },

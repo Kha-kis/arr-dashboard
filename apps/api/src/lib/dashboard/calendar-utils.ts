@@ -1,4 +1,4 @@
-import { type CalendarItem, isValidCalendarDate } from "@arr/shared";
+import { type CalendarItem, isValidCalendarDate, type ReleaseOccurrence } from "@arr/shared";
 import { toBoolean, toNumber, toStringArray, toStringValue } from "../data/values.js";
 import { normalizeImages } from "../library/image-normalizer.js";
 
@@ -61,6 +61,22 @@ const selectCalendarDates = (item: unknown, service: CalendarService) => {
 		local: releaseDate,
 		utc: releaseDate,
 	};
+};
+
+/** Retains each valid Radarr release date without changing the legacy primary-date selection. */
+const selectRadarrReleaseOccurrences = (item: UnknownRecord): ReleaseOccurrence[] | undefined => {
+	const validDay = (value: unknown): string | undefined =>
+		isValidCalendarDate(value) ? value.slice(0, 10) : undefined;
+	const explicit = [
+		["cinema", validDay(item.inCinemas)],
+		["digital", validDay(item.digitalRelease)],
+		["physical", validDay(item.physicalRelease)],
+	] as const;
+	const occurrences = explicit.flatMap(([kind, day]) => (day ? [{ kind, day }] : []));
+	if (occurrences.length > 0) return occurrences;
+
+	const genericDay = validDay(item.releaseDate);
+	return genericDay ? [{ kind: "generic", day: genericDay }] : undefined;
 };
 
 /**
@@ -244,6 +260,9 @@ export const normalizeCalendarItem = (item: unknown, service: CalendarService): 
 		movieTitle,
 		movieId,
 		movieSlug,
+		...(service === "radarr"
+			? { releaseOccurrences: selectRadarrReleaseOccurrences(anyItem) }
+			: {}),
 		// Lidarr fields
 		artistName,
 		albumTitle,
