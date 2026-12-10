@@ -1,6 +1,6 @@
 "use client";
 
-import type { PulseItem, PulseSeverity } from "@arr/shared";
+import { isValidCalendarDate, type PulseItem, type PulseSeverity } from "@arr/shared";
 import {
 	Activity,
 	AlertTriangle,
@@ -23,7 +23,6 @@ import {
 	PremiumEmptyState,
 } from "../../../components/layout/premium-components";
 import { usePulseQuery } from "../../../hooks/api/usePulse";
-import { PulseActionButton } from "./pulse-action-button";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import {
 	anonymizeHealthMessage,
@@ -33,6 +32,7 @@ import {
 import { POLLING_STATS } from "../../../lib/polling-intervals";
 import { getServiceGradient, SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { cn } from "../../../lib/utils";
+import { PulseActionButton } from "./pulse-action-button";
 
 // ============================================================================
 // Severity config
@@ -75,6 +75,16 @@ const CATEGORY_ICONS: Record<string, typeof Activity> = {
 	operations: Settings,
 };
 
+const PULSE_TIMESTAMP_PATTERN =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function formatPulseTimestamp(value: string): string | null {
+	if (!PULSE_TIMESTAMP_PATTERN.test(value) || !isValidCalendarDate(value)) return null;
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return null;
+	return date.toLocaleString();
+}
+
 // ============================================================================
 // PulseItemRow
 // ============================================================================
@@ -94,6 +104,7 @@ function PulseItemRow({
 	// aren't mis-anonymized as ARR instance labels by the " is "-split branch.
 	const title = incognito ? anonymizePulseText(item.title, item.source) : item.title;
 	const detail = incognito && item.detail ? anonymizeHealthMessage(item.detail) : item.detail;
+	const formattedTimestamp = formatPulseTimestamp(item.timestamp);
 
 	return (
 		// `id={item.id}` anchors deep-links from curated surfaces (e.g. the
@@ -122,6 +133,13 @@ function PulseItemRow({
 			<div className="min-w-0 flex-1">
 				<p className="text-sm font-medium text-foreground">{title}</p>
 				{detail && <p className="mt-0.5 text-xs text-muted-foreground line-clamp-2">{detail}</p>}
+				<p className="mt-1 text-xs text-muted-foreground/80">
+					{formattedTimestamp ? (
+						<time dateTime={item.timestamp}>Timestamp: {formattedTimestamp}</time>
+					) : (
+						"Timestamp unavailable"
+					)}
+				</p>
 			</div>
 
 			{item.action && <PulseActionButton signalId={item.id} action={item.action} />}

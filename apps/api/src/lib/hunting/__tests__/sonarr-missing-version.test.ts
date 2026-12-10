@@ -49,14 +49,26 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 			name: "an unsupported reported version",
 			response: () => Response.json({ appName: "Sonarr", version: "5.0.0.3042" }),
 			message:
-				"Sonarr Missing supports Sonarr 5.0.0.3041 only. This provider version is unsupported.",
+				"Sonarr Missing supports Sonarr 5.0.0.3041 or 5.0.0.3119 only. This provider version is unsupported.",
+		},
+		{
+			name: "a valid 5.0.0.3041 status and unavailable discovery",
+			response: () => Response.json({ appName: "Sonarr", version: "5.0.0.3041" }),
+			message: "Sonarr Missing scope could not be confirmed.",
+			reads: 2,
+		},
+		{
+			name: "a valid 5.0.0.3119 status and unavailable discovery",
+			response: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
+			message: "Sonarr Missing scope could not be confirmed.",
+			reads: 2,
 		},
 		{
 			name: "an unavailable status read",
 			response: () => new Response(null, { status: 503 }),
 			message: "Sonarr Missing scope could not be confirmed.",
 		},
-	])("charges one status GET and avoids a command after $name", async ({ response, message }) => {
+	])("bounds version handling after $name", async ({ response, message, reads = 1 }) => {
 		vi.spyOn(Date, "now").mockReturnValue(now);
 		const resetAt = BigInt(now + 30 * 60_000);
 		const control = {
@@ -126,8 +138,9 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 
 		const rawRequest = vi.fn(async (_instance, path: string, options: { method: string }) => {
 			expect(options.method).toBe("GET");
-			expect(path).toBe("/api/v3/system/status");
-			return response();
+			if (path === "/api/v3/system/status") return response();
+			expect(path).toMatch(/^\/api\/v5\/wanted\/missing\?/);
+			return new Response(null, { status: 503 });
 		});
 		const app = {
 			prisma,
@@ -140,16 +153,16 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 
 		const result = await executeScopedSonarrMissing(app, instance, "manual");
 
-		expect(doubles.context).toHaveBeenCalledTimes(2);
+		expect(doubles.context).toHaveBeenCalledTimes(1 + reads);
 		expect(doubles.prepareAllowance).toHaveBeenCalledOnce();
-		expect(updateControl).toHaveBeenCalledTimes(2);
+		if (reads === 1) expect(updateControl).toHaveBeenCalledTimes(2);
 		expect(result).toMatchObject({
 			status: "partial",
-			apiCallsMade: 1,
+			apiCallsMade: reads,
 			message,
 		});
-		expect(control.reservedReads).toBe(1);
-		expect(rawRequest).toHaveBeenCalledOnce();
+		expect(control.reservedReads).toBe(reads);
+		expect(rawRequest).toHaveBeenCalledTimes(reads);
 		expect(rawRequest.mock.calls[0]?.[1]).toBe("/api/v3/system/status");
 		expect(rawRequest.mock.calls[0]?.[2]).toMatchObject({ method: "GET" });
 		expect(rawRequest.mock.calls.some(([, path]) => path === "/api/v3/command")).toBe(false);

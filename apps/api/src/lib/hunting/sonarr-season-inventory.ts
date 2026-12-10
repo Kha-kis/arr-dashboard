@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
-const SONARR_VERSION = "5.0.0.3041";
+import { isSupportedSonarrMissingVersion } from "./sonarr-missing-version.js";
+
 const MAX_OPERATION_MS = 8_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
@@ -199,7 +200,8 @@ export async function readSonarrSeasonInventory(
 	};
 
 	const version = versionSchema.parse(await readJson("/api/v3/system/status"));
-	if (version.version !== SONARR_VERSION) throw new Error("Unsupported Sonarr inventory version");
+	if (!isSupportedSonarrMissingVersion(version.version))
+		throw new Error("Unsupported Sonarr inventory version");
 
 	const seriesPath = `/api/v5/series/${requestedSeriesId}`;
 	const episodesPath = `/api/v5/episode?seriesId=${requestedSeriesId}`;

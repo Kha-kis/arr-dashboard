@@ -263,6 +263,12 @@ Per-row sleep is 100ms regardless of phase — that's the politeness budget agai
 | `/dashboard/statistics` | Legacy bare ARR aggregate response; response shape preserved for existing clients | 120s |
 | `/dashboard/statistics/snapshot` | Source-bound, persisted ARR aggregate envelope (`current`, `partial`, `last-known`, `collecting`, or `unavailable`); provider collection runs off the GET path | 10s while collecting/unavailable, 120s otherwise |
 
+`GET /api/dashboard/queue` can include `customFormatScore` on Sonarr and
+Radarr items in both `instances[].data` and `aggregated`. It is the signed
+32-bit integer the provider reports for that queued release. Both providers
+can use zero as a fallback when the quality profile is unavailable. An omitted
+field means the queue response supplied no valid score.
+
 `GET /api/dashboard/calendar` preserves `instances`, `aggregated`, and
 `totalCount` (published schedules only). Each instance requires `availability`
 (`available`, `partial`, or `unavailable`), nullable `reason`
@@ -964,11 +970,12 @@ read-only Wanted coverage remain available.
 Status also exposes per-instance `missingPauseReason`, `upgradePauseReason`,
 `missingHoldReason`, and `nextMissingEligibleAt`. In builds where
 Sonarr Missing is enabled, ARR can offer one native season search for a
-finished, wholly wanted standard season. The qualified provider version is
-Sonarr `5.0.0.3041`. A different reported version yields an unsupported-version
-hold after one charged system-status read. A failed or unreadable status
-response leaves the scope unverifiable. Neither outcome submits a command. ARR
-verifies the entire season under current filters and checks the
+finished, wholly wanted standard season. The v2.25.4 release supports only
+Sonarr `5.0.0.3041` for this path. This source revision supports
+`5.0.0.3041` and `5.0.0.3119`. Any other reported version yields an
+unsupported-version hold after one charged system-status read. A failed or
+unreadable status response leaves the scope unverifiable. Neither outcome
+submits a command. ARR verifies the entire season under current filters and checks the
 active-count limit and overlapping download or import work separately. The
 queue threshold compares a complete active-count sample immediately before
 dispatch: a count equal to or above the configured limit pauses the search.
@@ -1007,7 +1014,9 @@ budget.
 
 Authenticated operators can inspect one verified Sonarr series with
 `GET /api/hunting/wanted-coverage/:instanceId?mode=missing` or `mode=cutoff`.
-The diagnostic supports the qualified Sonarr 5.0.0.3041 scoped read contract.
+In this source revision, the read-only `mode=missing` diagnostic supports
+Sonarr `5.0.0.3041` and `5.0.0.3119`. The `mode=cutoff` diagnostic
+supports only `5.0.0.3041`.
 It returns an observed series count or an unavailable state and always marks
 global coverage incomplete. A response may include an `after` and `witness`
 bookmark to pass together in the next request. The diagnostic validates two
