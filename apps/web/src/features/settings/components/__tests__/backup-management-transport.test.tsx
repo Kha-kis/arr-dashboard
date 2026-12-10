@@ -218,6 +218,51 @@ describe("S5 maintained backup nonrestore management", () => {
 			requests.filter((r) => r.url === "/api/backup" && r.method === "GET").length,
 		).toBeGreaterThan(2);
 	});
+	it.each([
+		{ initialType: "DISABLED", selectedType: "WEEKLY", expectedInterval: 1 },
+		{ initialType: "WEEKLY", selectedType: "WEEKLY", expectedInterval: 1 },
+		{ initialType: "DISABLED", selectedType: "DAILY", expectedInterval: 3 },
+	] as const)(
+		"saves the $selectedType interval explicitly from $initialType settings",
+		async ({ initialType, selectedType, expectedInterval }) => {
+			settings = {
+				...settings,
+				enabled: initialType !== "DISABLED",
+				intervalType: initialType,
+				nextRunAt: initialType === "WEEKLY" ? "2027-05-27T16:22:00.000Z" : null,
+				includeTrashBackups: true,
+			};
+			const view = show(<BackupScheduleSection />);
+			const interval = screen.getByRole("combobox");
+			await waitFor(() => expect(interval).toBeEnabled());
+			expect(interval).toHaveValue(initialType);
+			fireEvent.change(interval, { target: { value: selectedType } });
+			if (selectedType === "DAILY") {
+				fireEvent.change(screen.getAllByRole("spinbutton")[0]!, { target: { value: "3" } });
+			}
+			expect(writes()).toHaveLength(0);
+
+			fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+			await screen.findByText("Settings saved successfully!");
+			expect(writes()).toEqual([
+				{
+					url: "/api/backup/settings",
+					method: "PUT",
+					body: {
+						enabled: true,
+						intervalType: selectedType,
+						intervalValue: expectedInterval,
+						retentionCount: 7,
+						includeTrashBackups: true,
+					},
+				},
+			]);
+			view.unmount();
+			show(<BackupScheduleSection />);
+			await waitFor(() => expect(screen.getByRole("combobox")).toHaveValue(selectedType));
+			expect(writes()).toHaveLength(1);
+		},
+	);
 	it("retains refused schedule draft then explicitly saves hourly retention and reads it back on remount", async () => {
 		const view = show(management());
 		await screen.findByText("synthetic-a.arrb");
