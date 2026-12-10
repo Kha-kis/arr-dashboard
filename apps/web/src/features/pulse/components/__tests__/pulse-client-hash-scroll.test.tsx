@@ -256,3 +256,62 @@ describe("<PulseClient /> tautological self-link suppression", () => {
 		expect(offPageLink?.textContent).toContain("Check connection");
 	});
 });
+
+describe("<PulseClient /> item timestamps", () => {
+	function renderWithTimestamp(timestamp: string) {
+		const response = makeResponse();
+		response.items = response.items.map((item, index) =>
+			index === 0 ? { ...item, timestamp } : item,
+		);
+		mockUsePulseQuery.mockReturnValue({
+			data: response,
+			isLoading: false,
+			isError: false,
+			isFetching: false,
+			dataUpdatedAt: Date.now(),
+		});
+		return render(<PulseClient />, { wrapper: Wrapper });
+	}
+
+	it("shows the item's localized timestamp with semantic time markup", () => {
+		const timestamp = "2026-04-14T09:30:00.000Z";
+		const { container } = renderWithTimestamp(timestamp);
+		const row = container.querySelector("#scheduler-failing-queue-cleaner");
+		const time = row?.querySelector("time");
+
+		expect(time).not.toBeNull();
+		expect(time?.getAttribute("dateTime")).toBe(timestamp);
+		expect(time?.textContent).toBe(`Timestamp: ${new Date(timestamp).toLocaleString()}`);
+	});
+
+	it("shows a neutral fallback and no invalid time value for malformed timestamps", () => {
+		const { container } = renderWithTimestamp("not-a-timestamp");
+		const row = container.querySelector("#scheduler-failing-queue-cleaner");
+
+		expect(row?.querySelector("time")).toBeNull();
+		expect(row?.textContent).toContain("Timestamp unavailable");
+	});
+
+	it.each(["0", "2026-02-30T09:30:00Z", "2026-13-01T09:30:00Z", "2026-04-14T09:30:00"])(
+		"rejects malformed or impossible timestamp %s",
+		(timestamp) => {
+			const { container } = renderWithTimestamp(timestamp);
+			const row = container.querySelector("#scheduler-failing-queue-cleaner");
+
+			expect(row?.querySelector("time")).toBeNull();
+			expect(row?.textContent).toContain("Timestamp unavailable");
+		},
+	);
+
+	it.each(["2026-04-14T09:30:00+02:30", "2026-04-14T09:30:00.1234567Z"])(
+		"accepts timezone-bearing timestamp %s",
+		(timestamp) => {
+			const { container } = renderWithTimestamp(timestamp);
+			const row = container.querySelector("#scheduler-failing-queue-cleaner");
+			const time = row?.querySelector("time");
+
+			expect(time?.getAttribute("dateTime")).toBe(timestamp);
+			expect(time?.textContent).toBe(`Timestamp: ${new Date(timestamp).toLocaleString()}`);
+		},
+	);
+});
