@@ -3,6 +3,7 @@ import {
 	type CalendarItem,
 	getCalendarAvailability,
 	type MultiInstanceCalendarResponse,
+	type ReleaseOccurrence,
 	type ServiceInstanceSummary,
 } from "@arr/shared";
 import { useMemo } from "react";
@@ -11,13 +12,17 @@ import {
 	getCalendarDateKey,
 	isCalendarItemInDateRange,
 } from "../lib/calendar-formatters";
-import type { CalendarFilters } from "./use-calendar-state";
+import type { CalendarFilters, CalendarReleaseType } from "./use-calendar-state";
 
-/**
- * Extended calendar item with information about all instances where this content appears
- */
-export interface DeduplicatedCalendarItem extends CalendarItem {
-	/** All instances where this content appears */
+export interface CalendarEventProjection extends CalendarItem {
+	/** Present only for a projected Radarr occurrence; movie identity remains unchanged. */
+	releaseKind?: CalendarReleaseType;
+	/** Stable identity for one release occurrence across matching provider instances. */
+	occurrenceKey?: string;
+}
+
+/** Extended event with information about all instances where this content appears. */
+export interface DeduplicatedCalendarItem extends CalendarEventProjection {
 	allInstances: Array<{ instanceId: string; instanceName: string }>;
 }
 
@@ -83,15 +88,42 @@ const getContentKey = (item: CalendarItem): string => {
 	return `unknown:${item.id}:${item.instanceId}`;
 };
 
+const getRadarrMovieIdentity = (item: CalendarItem): string => {
+	if (item.tmdbId) return `movie:tmdb:${item.tmdbId}`;
+	if (item.imdbId) return `movie:imdb:${item.imdbId}`;
+	return `movie:radarr-instance:${item.instanceId}:${String(item.movieId ?? item.id)}`;
+};
+
+const projectReleaseOccurrence = (
+	item: CalendarItem,
+	occurrence: ReleaseOccurrence,
+): CalendarEventProjection => ({
+	...item,
+	// Radarr release days are date-only. Do not carry the legacy primary timestamp into this event.
+	airDate: occurrence.day,
+	airDateUtc: undefined,
+	occurrenceKey: `${getRadarrMovieIdentity(item)}:release:${occurrence.kind}:${occurrence.day}`,
+	...(occurrence.kind === "generic" ? {} : { releaseKind: occurrence.kind }),
+});
+
+const expandCalendarItem = (item: CalendarItem): CalendarEventProjection[] => {
+	if (item.service !== "radarr" || item.type !== "movie" || item.releaseOccurrences === undefined) {
+		// Missing means an older server: retain its single, untyped legacy item.
+		return [item];
+	}
+	// A present empty list is an explicit no-occurrence result, not permission to revive the legacy date.
+	return item.releaseOccurrences.map((occurrence) => projectReleaseOccurrence(item, occurrence));
+};
+
 /**
  * Deduplicate calendar items that appear in multiple instances.
  * Returns deduplicated items with allInstances array showing where content appears.
  */
-const deduplicateEvents = (events: CalendarItem[]): DeduplicatedCalendarItem[] => {
+const deduplicateEvents = (events: CalendarEventProjection[]): DeduplicatedCalendarItem[] => {
 	const contentMap = new Map<string, DeduplicatedCalendarItem>();
 
 	for (const item of events) {
-		const key = getContentKey(item);
+		const key = item.occurrenceKey ?? getContentKey(item);
 		const existing = contentMap.get(key);
 
 		if (existing) {
@@ -161,8 +193,12 @@ export const useCalendarData = (
 
 	const filteredEvents = useMemo(() => {
 		const term = filters.searchTerm.trim().toLowerCase();
-		const filtered = aggregated.filter((item) => {
+		const projected = aggregated.flatMap(expandCalendarItem);
+		const filtered = projected.filter((item) => {
 			if (!isCalendarItemInDateRange(item, visibleRange)) {
+				return false;
+			}
+			if (item.releaseKind && !filters.releaseTypes.includes(item.releaseKind)) {
 				return false;
 			}
 			if (filters.serviceFilter !== "all" && item.service !== filters.serviceFilter) {
@@ -211,12 +247,16 @@ export const useCalendarData = (
 				map.set(dateKey, [item]);
 			}
 		}
-		// Sort events within each date by most precise time available
+		// Sort events within each date by the projected occurrence day or most precise legacy time.
 		// (airDateUtc has time precision; airDate is just YYYY-MM-DD)
 		for (const value of map.values()) {
 			value.sort((a, b) => {
-				const timeA = new Date(a.airDateUtc ?? a.releaseDate ?? a.airDate ?? 0).getTime();
-				const timeB = new Date(b.airDateUtc ?? b.releaseDate ?? b.airDate ?? 0).getTime();
+				const timeA = new Date(
+					a.airDateUtc ?? (a.occurrenceKey ? a.airDate : (a.releaseDate ?? a.airDate)) ?? 0,
+				).getTime();
+				const timeB = new Date(
+					b.airDateUtc ?? (b.occurrenceKey ? b.airDate : (b.releaseDate ?? b.airDate)) ?? 0,
+				).getTime();
 				if (timeA !== timeB) {
 					return timeA - timeB;
 				}

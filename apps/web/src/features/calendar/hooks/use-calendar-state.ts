@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createMonthDate, formatDateOnly, getViewerCalendarDate } from "../lib/calendar-formatters";
 
 export type ServiceFilterValue = "all" | "sonarr" | "radarr" | "lidarr" | "readarr";
+export const CALENDAR_RELEASE_TYPES = ["cinema", "digital", "physical"] as const;
+export type CalendarReleaseType = (typeof CALENDAR_RELEASE_TYPES)[number];
 
 export interface CalendarFilters {
 	serviceFilter: ServiceFilterValue;
 	instanceFilter: string;
 	searchTerm: string;
 	includeUnmonitored: boolean;
+	releaseTypes: CalendarReleaseType[];
 }
 
 export interface CalendarState {
@@ -32,6 +35,7 @@ export interface CalendarState {
 	setInstanceFilter: (filter: string) => void;
 	setSearchTerm: (term: string) => void;
 	setIncludeUnmonitored: (include: boolean) => void;
+	toggleReleaseType: (releaseType: CalendarReleaseType) => void;
 	resetFilters: () => void;
 }
 
@@ -46,6 +50,9 @@ export const useCalendarState = (weekStart: 0 | 1 = 0): CalendarState => {
 	const [instanceFilter, setInstanceFilter] = useState<string>("all");
 	const [searchTerm, setSearchTerm] = useState("");
 	const [includeUnmonitored, setIncludeUnmonitored] = useState(false);
+	const [releaseTypes, setReleaseTypes] = useState<CalendarReleaseType[]>([
+		...CALENDAR_RELEASE_TYPES,
+	]);
 
 	const { monthStart, monthEnd, calendarStart, calendarEnd } = useMemo(() => {
 		const start = createMonthDate(currentMonth.getUTCFullYear(), currentMonth.getUTCMonth());
@@ -120,6 +127,15 @@ export const useCalendarState = (weekStart: 0 | 1 = 0): CalendarState => {
 		setServiceFilter("all");
 		setInstanceFilter("all");
 		setIncludeUnmonitored(false);
+		setReleaseTypes([...CALENDAR_RELEASE_TYPES]);
+	}, []);
+
+	const toggleReleaseType = useCallback((releaseType: CalendarReleaseType) => {
+		setReleaseTypes((current) =>
+			current.includes(releaseType)
+				? current.filter((value) => value !== releaseType)
+				: [...current, releaseType],
+		);
 	}, []);
 
 	return {
@@ -135,6 +151,7 @@ export const useCalendarState = (weekStart: 0 | 1 = 0): CalendarState => {
 			instanceFilter,
 			searchTerm,
 			includeUnmonitored,
+			releaseTypes,
 		},
 		setSelectedDate,
 		handlePreviousMonth,
@@ -144,6 +161,7 @@ export const useCalendarState = (weekStart: 0 | 1 = 0): CalendarState => {
 		setInstanceFilter,
 		setSearchTerm,
 		setIncludeUnmonitored,
+		toggleReleaseType,
 		resetFilters,
 	};
 };

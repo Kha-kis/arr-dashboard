@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { calendarItemSchema, multiInstanceCalendarResponseSchema } from "../dashboard.js";
+import {
+	calendarItemSchema,
+	multiInstanceCalendarResponseSchema,
+	scheduledCalendarItemSchema,
+} from "../dashboard.js";
 
 const item = {
 	id: 31,
@@ -26,6 +30,36 @@ const envelope = {
 };
 
 describe("Calendar schedule evidence", () => {
+	it("accepts typed date-only Radarr occurrences while retaining legacy items", () => {
+		const movie = {
+			...item,
+			service: "radarr",
+			type: "movie",
+			releaseOccurrences: [
+				{ kind: "digital", day: "2020-02-15" },
+				{ kind: "physical", day: "2020-02-20" },
+			],
+		};
+		const parsed = scheduledCalendarItemSchema.safeParse(movie);
+		expect(parsed.success).toBe(true);
+		if (parsed.success) expect(parsed.data.releaseOccurrences).toEqual(movie.releaseOccurrences);
+		expect(scheduledCalendarItemSchema.safeParse(item).success).toBe(true);
+	});
+	it.each([
+		[{ kind: "streaming", day: "2020-02-15" }],
+		[{ kind: "digital", day: "2020-02-30" }],
+		[{ kind: "physical", day: "2020-02-29T00:00:00Z" }],
+		[{ kind: "cinema", day: "0000-01-01" }],
+	])("rejects an invalid release occurrence %#", (releaseOccurrences) => {
+		expect(
+			scheduledCalendarItemSchema.safeParse({
+				...item,
+				service: "radarr",
+				type: "movie",
+				releaseOccurrences,
+			}).success,
+		).toBe(false);
+	});
 	it("keeps the optional display schema separate from scheduled publication", () => {
 		const { airDate: _date, ...undated } = item;
 		expect(calendarItemSchema.safeParse(undated).success).toBe(true);

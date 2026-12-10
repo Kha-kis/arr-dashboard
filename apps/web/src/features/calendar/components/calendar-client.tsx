@@ -190,11 +190,13 @@ export const CalendarClient = () => {
 				serviceFilter={filters.serviceFilter}
 				instanceFilter={filters.instanceFilter}
 				includeUnmonitored={filters.includeUnmonitored}
+				releaseTypes={filters.releaseTypes}
 				instanceOptions={instanceOptions}
 				onSearchChange={calendarState.setSearchTerm}
 				onServiceFilterChange={calendarState.setServiceFilter}
 				onInstanceFilterChange={calendarState.setInstanceFilter}
 				onIncludeUnmonitoredChange={calendarState.setIncludeUnmonitored}
+				onReleaseTypeToggle={calendarState.toggleReleaseType}
 				onResetFilters={calendarState.resetFilters}
 			/>
 

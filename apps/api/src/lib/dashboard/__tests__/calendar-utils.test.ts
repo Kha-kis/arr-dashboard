@@ -59,4 +59,63 @@ describe("scheduled Calendar row normalization", () => {
 			).airDate,
 		).toBe("2026-10-15");
 	});
+	it("retains every typed Radarr day while preserving the legacy primary date and movie identity", () => {
+		const row = normalizeCalendarItem(
+			{
+				id: 1,
+				tmdbId: 990880,
+				inCinemas: "2020-01-10T00:00:00Z",
+				digitalRelease: "2020-02-15T00:00:00Z",
+				physicalRelease: "2020-02-20T00:00:00Z",
+				releaseDate: "2020-01-10T00:00:00Z",
+			},
+			"radarr",
+		);
+		expect(row.airDate).toBe("2020-01-10T00:00:00Z");
+		expect(row.movieId).toBe(1);
+		expect(row.releaseOccurrences).toEqual([
+			{ kind: "cinema", day: "2020-01-10" },
+			{ kind: "digital", day: "2020-02-15" },
+			{ kind: "physical", day: "2020-02-20" },
+		]);
+	});
+	it("preserves coincident release kinds as separate occurrences", () => {
+		expect(
+			normalizeCalendarItem(
+				{
+					id: 2,
+					inCinemas: "2026-02-15",
+					digitalRelease: "2026-02-15",
+					physicalRelease: "2026-02-15",
+				},
+				"radarr",
+			).releaseOccurrences,
+		).toEqual([
+			{ kind: "cinema", day: "2026-02-15" },
+			{ kind: "digital", day: "2026-02-15" },
+			{ kind: "physical", day: "2026-02-15" },
+		]);
+	});
+	it("uses a generic occurrence only when no explicit Radarr date is valid", () => {
+		expect(
+			normalizeCalendarItem(
+				{
+					id: 3,
+					inCinemas: "2026-02-30",
+					digitalRelease: null,
+					physicalRelease: "",
+					releaseDate: "2026-03-01T00:00:00Z",
+				},
+				"radarr",
+			).releaseOccurrences,
+		).toEqual([{ kind: "generic", day: "2026-03-01" }]);
+	});
+	it("omits release occurrences when all Radarr dates are absent or invalid", () => {
+		expect(() =>
+			normalizeCalendarItem(
+				{ id: 4, inCinemas: "2026-02-30", digitalRelease: "not-a-date", physicalRelease: null },
+				"radarr",
+			),
+		).toThrow("Calendar item was invalid");
+	});
 });

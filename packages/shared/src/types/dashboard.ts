@@ -438,6 +438,17 @@ export const historyResponseV2Schema = z
 	.strict();
 export type HistoryResponseV2 = z.infer<typeof historyResponseV2Schema>;
 
+export const releaseOccurrenceSchema = z
+	.object({
+		kind: z.enum(["cinema", "digital", "physical", "generic"]),
+		day: z
+			.string()
+			.regex(/^\d{4}-\d{2}-\d{2}$/)
+			.refine(isValidCalendarDate),
+	})
+	.strict();
+export type ReleaseOccurrence = z.infer<typeof releaseOccurrenceSchema>;
+
 export const calendarItemSchema = z.object({
 	id: z.union([z.string(), z.number()]),
 	title: z.string().optional(),
@@ -456,6 +467,14 @@ export const calendarItemSchema = z.object({
 	movieTitle: z.string().optional(),
 	movieId: z.number().optional(),
 	movieSlug: z.string().optional(),
+	// Radarr movies keep one legacy item and optionally expose typed dates on it.
+	releaseOccurrences: z
+		.array(releaseOccurrenceSchema)
+		.max(3)
+		.refine(
+			(occurrences) => new Set(occurrences.map(({ kind }) => kind)).size === occurrences.length,
+		)
+		.optional(),
 	// Lidarr fields
 	artistName: z.string().optional(),
 	albumTitle: z.string().optional(),
@@ -494,7 +513,7 @@ export const calendarItemSchema = z.object({
 export type CalendarItem = z.infer<typeof calendarItemSchema>;
 
 /** Validate the literal Gregorian date before parsing timestamps (which can roll dates over). */
-export const isValidCalendarDate = (value: unknown): value is string => {
+export function isValidCalendarDate(value: unknown): value is string {
 	if (typeof value !== "string") return false;
 	const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(value);
 	if (!match) return false;
@@ -511,7 +530,7 @@ export const isValidCalendarDate = (value: unknown): value is string => {
 		day <= days[month - 1]! &&
 		Number.isFinite(Date.parse(value))
 	);
-};
+}
 
 export const scheduledCalendarItemSchema = calendarItemSchema
 	.extend({

@@ -28,6 +28,17 @@ const localDays = [
 ];
 
 describe("viewer-local Calendar Today", () => {
+	it("enables all Radarr release kinds by default and restores them on filter reset", () => {
+		const { result } = renderHook(() => useCalendarState());
+		expect(result.current.filters.releaseTypes).toEqual(["cinema", "digital", "physical"]);
+		act(() => result.current.toggleReleaseType("cinema"));
+		expect(result.current.filters.releaseTypes).toEqual(["digital", "physical"]);
+		act(() => result.current.setSearchTerm("synthetic"));
+		act(() => result.current.resetFilters());
+		expect(result.current.filters.releaseTypes).toEqual(["cinema", "digital", "physical"]);
+		expect(result.current.filters.searchTerm).toBe("");
+	});
+
 	it.each(localDays)(
 		"initializes month and selected day for $label",
 		({ year, month, day, hour, key }) => {

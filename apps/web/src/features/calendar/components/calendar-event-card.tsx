@@ -12,8 +12,8 @@ import {
 	HardDrive,
 	Tv,
 } from "lucide-react";
-import { getLinuxIsoName, getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
-import { BRAND_COLORS, SERVICE_GRADIENTS, getServiceGradient } from "../../../lib/theme-gradients";
+import { getLinuxInstanceName, getLinuxIsoName, useIncognitoMode } from "../../../lib/incognito";
+import { BRAND_COLORS, getServiceGradient, SERVICE_GRADIENTS } from "../../../lib/theme-gradients";
 import type { DeduplicatedCalendarItem } from "../hooks/use-calendar-data";
 import {
 	buildExternalLink,
@@ -113,6 +113,9 @@ export const CalendarEventCard = ({
 	const details = extractEventDetails(event);
 	const rawTitle = formatEventTitle(event);
 	const title = incognitoMode ? getLinuxIsoName(rawTitle) : rawTitle;
+	const displayedTime = event.occurrenceKey
+		? undefined
+		: (event.airDateUtc ?? event.airDate ?? event.releaseDate);
 	const serviceGradient = getServiceGradient(event.service);
 	const serviceLabel = SERVICE_LABELS[event.service] ?? event.service;
 	const TypeIcon = TYPE_ICONS[event.type] ?? Film;
@@ -217,9 +220,7 @@ export const CalendarEventCard = ({
 							/>
 
 							{/* Time */}
-							<MetaChip icon={Clock}>
-								{formatTime(event.airDateUtc ?? event.airDate ?? event.releaseDate)}
-							</MetaChip>
+							<MetaChip icon={Clock}>{formatTime(displayedTime)}</MetaChip>
 						</div>
 
 						{/* Open in service — hover reveal */}
@@ -252,6 +253,17 @@ export const CalendarEventCard = ({
 						<div className="flex-1 min-w-0">
 							<h3 className="text-[14px] font-semibold text-foreground leading-snug">
 								{title}
+								{event.releaseKind && (
+									<span
+										className="inline-flex ml-2 px-1.5 py-[1px] text-[10px] font-semibold rounded-[4px] align-middle"
+										style={{
+											backgroundColor: `${serviceGradient.from}12`,
+											color: serviceGradient.from,
+										}}
+									>
+										{event.releaseKind[0]!.toUpperCase() + event.releaseKind.slice(1)}
+									</span>
+								)}
 								{episodeCode && (
 									<span
 										className="inline-flex ml-2 px-1.5 py-[1px] text-[10px] font-mono font-bold rounded-[4px] align-middle"
