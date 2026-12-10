@@ -99,6 +99,57 @@ describe("read-only Sonarr Wanted coverage", () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["5.0.0.3041", "5.0.0.3119"])(
+		"continues bounded Missing discovery after the reported version %s",
+		async (reported) => {
+			const status = () => json({ ...version, version: reported });
+			const selector = responses([status(), new Response(null, { status: 503 })]);
+			await expect(
+				readBoundedSonarrMissingSelection(selector, performance.now() + 5000),
+			).resolves.toMatchObject({
+				status: "unavailable",
+			});
+			expect(selector.mock.calls.map(([path]) => path.split("?")[0])).toEqual([
+				"/api/v3/system/status",
+				"/api/v5/wanted/missing",
+			]);
+		},
+	);
+
+	it.each(["5.0.0.3041", "5.0.0.3119"])(
+		"observes Wanted membership after the reported version %s",
+		async (reported) => {
+			const diagnostics = responses([
+				json({ ...version, version: reported }),
+				json(catalog([1])),
+				json(catalog([1])),
+				json(wanted(1)),
+				json(wanted(1)),
+			]);
+			await expect(
+				observeWantedCoverage(diagnostics, "synthetic", "missing"),
+			).resolves.toMatchObject({
+				status: "scoped",
+				seriesId: 1,
+				observedEpisodes: 1,
+			});
+		},
+	);
+
+	it("keeps the cutoff diagnostic on its original version boundary", async () => {
+		const newer = responses([json({ ...version, version: "5.0.0.3119" })]);
+		await expect(observeWantedCoverage(newer, "synthetic", "cutoff")).resolves.toMatchObject({
+			status: "unavailable",
+			reason: "unsupported-version",
+		});
+		expect(newer).toHaveBeenCalledExactlyOnceWith("/api/v3/system/status", expect.any(Number));
+		const stock = responses([...witness([1]), json(wanted(1)), json(wanted(1))]);
+		await expect(observeWantedCoverage(stock, "synthetic", "cutoff")).resolves.toMatchObject({
+			status: "scoped",
+		});
+		expect(stock.mock.calls[3]?.[0]).toContain("/api/v5/wanted/cutoff");
+	});
+
 	it("stops after the first status read when the bounded Missing selector sees an unsupported version", async () => {
 		const fetch = responses([json({ ...version, version: "5.0.0.3042" })]);
 		expect(await readBoundedSonarrMissingSelection(fetch, performance.now() + 5000)).toMatchObject({
