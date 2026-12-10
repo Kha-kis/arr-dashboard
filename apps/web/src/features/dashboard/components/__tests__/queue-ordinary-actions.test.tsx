@@ -113,6 +113,26 @@ afterEach(() => {
 	sessionStorage.clear();
 	localStorage.clear();
 });
+it("shows signed scores on individual release cards and leaves a group header unscored", () => {
+	mount([
+		row("radarr", 1, { customFormatScore: 0 }),
+		row("radarr", 2),
+		row("sonarr", 3, {
+			service: "sonarr",
+			series: { id: 12, title: "Synthetic series" },
+			seriesId: 12,
+			customFormatScore: -4,
+		}),
+		row("sonarr", 4, { service: "sonarr", seriesId: 12, customFormatScore: 25 }),
+	]);
+	expect(screen.getByText("Provider-reported Custom Format Score: 0")).toBeInTheDocument();
+	expect(screen.getAllByText(/Custom Format Score:/)).toHaveLength(1);
+	fireEvent.click(screen.getByRole("button", { name: /Synthetic series/ }));
+	expect(screen.getByText("Provider-reported Custom Format Score: -4")).toBeInTheDocument();
+	expect(screen.getByText("Provider-reported Custom Format Score: 25")).toBeInTheDocument();
+	expect(screen.getAllByText(/Custom Format Score:/)).toHaveLength(3);
+});
+
 describe("maintained ordinary queue UI controls", () => {
 	it.each(["single", "group", "selection"])(
 		"Q6 %s retry selects only eligible exact targets and blocks duplicate pending clicks",

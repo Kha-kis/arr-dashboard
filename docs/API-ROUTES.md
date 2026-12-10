@@ -263,6 +263,12 @@ Per-row sleep is 100ms regardless of phase — that's the politeness budget agai
 | `/dashboard/statistics` | Legacy bare ARR aggregate response; response shape preserved for existing clients | 120s |
 | `/dashboard/statistics/snapshot` | Source-bound, persisted ARR aggregate envelope (`current`, `partial`, `last-known`, `collecting`, or `unavailable`); provider collection runs off the GET path | 10s while collecting/unavailable, 120s otherwise |
 
+`GET /api/dashboard/queue` can include `customFormatScore` on Sonarr and
+Radarr items in both `instances[].data` and `aggregated`. It is the signed
+32-bit integer the provider reports for that queued release. Both providers
+can use zero as a fallback when the quality profile is unavailable. An omitted
+field means the queue response supplied no valid score.
+
 `GET /api/dashboard/calendar` preserves `instances`, `aggregated`, and
 `totalCount` (published schedules only). Each instance requires `availability`
 (`available`, `partial`, or `unavailable`), nullable `reason`
