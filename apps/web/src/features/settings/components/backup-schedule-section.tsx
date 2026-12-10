@@ -38,7 +38,7 @@ export const BackupScheduleSection = () => {
 			await updateSettingsMutation.mutateAsync({
 				enabled: intervalType !== "DISABLED",
 				intervalType,
-				intervalValue,
+				intervalValue: intervalType === "WEEKLY" ? 1 : intervalValue,
 				retentionCount,
 				includeTrashBackups,
 			});
