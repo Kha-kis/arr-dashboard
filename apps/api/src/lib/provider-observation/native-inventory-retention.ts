@@ -390,7 +390,7 @@ export async function pruneNativeInventoryRetentionSlice(
 					return protectedRun(prisma, candidate, cutoff).catch(() => false);
 				})
 				.catch((error: unknown) => {
-					rememberNativeInventoryRetentionBoundary(error, "candidate-enumeration", false);
+					rememberNativeInventoryRetentionBoundary(error, "candidate-metadata-read", false);
 					throw error;
 				});
 			if (options.signal?.aborted) throw CANCELLED;
