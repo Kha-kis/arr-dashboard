@@ -37,6 +37,7 @@ export type NativeInventoryRetentionFailureDiagnostics = {
 
 const RETENTION_OPERATIONS = [
 	"candidate-enumeration",
+	"candidate-metadata-read",
 	"transaction-start",
 	"run-recheck",
 	"protected-check",

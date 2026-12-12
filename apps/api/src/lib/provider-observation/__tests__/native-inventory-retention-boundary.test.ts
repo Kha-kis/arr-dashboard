@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { PrismaClient } from "../../prisma.js";
+import { pruneNativeInventoryRetentionSlice } from "../native-inventory-retention.js";
 import {
 	nativeInventoryRetentionDiagnosticsFrom,
+	nativeInventoryRetentionFailureCode,
 	rememberNativeInventoryRetentionBoundary,
 } from "../native-inventory-retention-diagnostics.js";
 import { parseNativeInventoryRetentionWorkerResult } from "../native-inventory-retention-worker-transport.js";
@@ -20,6 +23,74 @@ const boundary = {
 };
 
 describe("bounded retention failure boundary", () => {
+	it.each([
+		{ selectionFails: true, operation: "candidate-enumeration" },
+		{ selectionFails: false, operation: "candidate-metadata-read" },
+	])(
+		"reports $operation when a read fails before entering the writer",
+		async ({ selectionFails, operation }) => {
+			const error = Object.assign(new Error("synthetic-private-query"), {
+				code: "P1008",
+				meta: { driverAdapterError: { cause: { originalCode: "SQLITE_BUSY" } } },
+			});
+			const candidate = {
+				id: "synthetic-run",
+				instanceId: "synthetic-instance",
+				state: "incomplete",
+				workKey: "paired",
+				connectionGeneration: 1,
+				identityGeneration: 1,
+				createdAt: input.cutoff,
+				updatedAt: input.cutoff,
+				nextAttemptAt: null,
+				lastFailureCategory: null,
+				instance: {
+					userId: "synthetic-owner",
+					service: "PLEX",
+					connectionGeneration: 1,
+					identityGeneration: 1,
+				},
+			};
+			const findCandidates = vi.fn().mockResolvedValue([candidate]);
+			if (selectionFails) findCandidates.mockRejectedValueOnce(error);
+			const readMetadata = vi.fn().mockRejectedValue(error);
+			const transaction = vi.fn();
+			const prisma = {
+				providerNativeInventoryRun: { findMany: findCandidates },
+				providerNativeInventorySnapshot: { findFirst: readMetadata },
+				$transaction: transaction,
+			} as unknown as PrismaClient;
+
+			await expect(pruneNativeInventoryRetentionSlice(prisma, input.cutoff)).rejects.toBe(error);
+			expect(findCandidates).toHaveBeenCalledOnce();
+			expect(readMetadata).toHaveBeenCalledTimes(selectionFails ? 0 : 1);
+			expect(transaction).not.toHaveBeenCalled();
+			const projected = nativeInventoryRetentionDiagnosticsFrom(error);
+			const failureCode = nativeInventoryRetentionFailureCode(error);
+			expect(
+				parseNativeInventoryRetentionWorkerResult(
+					{
+						status: "failed",
+						failurePhase: "retention",
+						failureCode,
+						retentionBoundary: projected.retentionBoundary,
+					},
+					input,
+				),
+			).toEqual({
+				status: "failed",
+				failurePhase: "retention",
+				failureCode: "P1008",
+				retentionBoundary: {
+					operation,
+					transactionEntered: false,
+					nativeCode: "SQLITE_BUSY",
+					retryObserved: false,
+				},
+			});
+		},
+	);
+
 	it("retains observed retry state and bounded elapsed time across worker transport", () => {
 		const error = { code: "P1008" };
 		rememberNativeInventoryRetentionBoundary(error, "transaction-start", false, true);
