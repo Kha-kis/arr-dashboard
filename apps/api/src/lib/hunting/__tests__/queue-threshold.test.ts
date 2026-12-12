@@ -15,6 +15,7 @@
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { assertRestoreRuntimeOperation } from "../../backup/restore-runtime-admission.js";
 import { executeHuntWithSdk } from "../hunt-executor.js";
 import {
 	type HuntWitnessClient,
@@ -331,7 +332,14 @@ async function makeScopedSonarr(
 	options: {
 		queueThreshold?: number;
 		queue?: ScopedQueueResponse;
-		overlapQueue?: () => Response;
+		overlapQueue?: () => Response | Promise<Response>;
+		status?: () => Response | Promise<Response>;
+		command?: () => Response | Promise<Response>;
+		denyFirstRead?: boolean;
+		denyOverlapEntry?: boolean;
+		denyRetirement?: boolean;
+		mixed?: boolean;
+		warn?: () => void;
 		wanted?: (observation: number) => object;
 		discovery?: (observation: number) => object;
 	} = {},
@@ -411,6 +419,13 @@ async function makeScopedSonarr(
 				}: {
 					data: { reservedReads?: { increment: number }; reservedOffers?: { increment: number } };
 				}) => {
+					if (
+						options.denyFirstRead &&
+						data.reservedReads?.increment &&
+						control.reservedReads === 0
+					) {
+						throw new Error("private-admission-error");
+					}
 					control.reservedReads += data.reservedReads?.increment ?? 0;
 					control.reservedOffers += data.reservedOffers?.increment ?? 0;
 					return { count: 1 };
@@ -426,7 +441,12 @@ async function makeScopedSonarr(
 			create: vi.fn(async ({ data }: { data: { phase: string } }) => rememberPhase(data.phase)),
 			updateMany: vi.fn(
 				async ({ where, data }: { where: { phase: string }; data: { phase: string } }) => {
-					if (where.phase !== phase) return { count: 0 };
+					if (
+						where.phase !== phase ||
+						(options.denyRetirement && data.phase === "PROVEN_NOT_OFFERED")
+					) {
+						return { count: 0 };
+					}
 					rememberPhase(data.phase);
 					return { count: 1 };
 				},
@@ -444,6 +464,7 @@ async function makeScopedSonarr(
 	}[] = [];
 	let wantedReads = 0;
 	let discoveryReads = 0;
+	let denyNextTransaction = false;
 	const rawRequest = vi.fn(
 		async (_instance, path: string, request: { method: string; body?: unknown }) => {
 			const url = new URL(path, instance.baseUrl);
@@ -455,6 +476,7 @@ async function makeScopedSonarr(
 				phase,
 			});
 			if (request.method === "POST" && url.pathname === commandPath) {
+				if (options.command) return await options.command();
 				return Response.json(
 					{ id: 52, name: "SeasonSearch", status: "queued", body: offeredCommand },
 					{ status: 201 },
@@ -463,7 +485,8 @@ async function makeScopedSonarr(
 			if (request.method === "GET") {
 				switch (url.pathname) {
 					case "/api/v3/system/status":
-						return Response.json({ appName: "Sonarr", version: "5.0.0.3041" });
+						return await (options.status?.() ??
+							Response.json({ appName: "Sonarr", version: "5.0.0.3041" }));
 					case "/api/v5/series/1":
 						return Response.json({
 							id: 1,
@@ -477,40 +500,62 @@ async function makeScopedSonarr(
 								{
 									seasonNumber: 1,
 									monitored: true,
-									statistics: { episodeCount: 1, totalEpisodeCount: 1 },
+									statistics: {
+										episodeCount: options.mixed ? 2 : 1,
+										totalEpisodeCount: options.mixed ? 2 : 1,
+									},
 								},
 							],
 						});
-					case "/api/v5/episode":
-						return Response.json(scopedWanted().records);
+					case "/api/v5/episode": {
+						const episodes = scopedWanted(options.mixed ? [47, 48] : [47]).records;
+						return Response.json(episodes.map((row) => ({ ...row, monitored: row.id === 47 })));
+					}
 					case wantedPath:
 						if (url.searchParams.has("seriesIds")) {
 							return Response.json(options.wanted?.(++wantedReads) ?? scopedWanted());
 						}
 						return Response.json(options.discovery?.(++discoveryReads) ?? scopedWanted());
-					case queuePath:
-						return url.searchParams.has("status")
-							? await queue(url.searchParams)
-							: (options.overlapQueue?.() ?? overlapQueueResponse());
+					case queuePath: {
+						if (!url.searchParams.has("status"))
+							return options.overlapQueue?.() ?? overlapQueueResponse();
+						const response = await queue(url.searchParams);
+						denyNextTransaction = options.denyOverlapEntry === true;
+						return response;
+					}
 				}
 			}
 			throw new Error(`Unexpected synthetic request: ${request.method} ${url.pathname}`);
 		},
 	);
 	const app = makeMockApp(undefined);
+	const warn = vi.fn(options.warn);
 	const restoreRuntime = {
 		runIndependentOperation: async <T>(work: () => Promise<T>) => await work(),
 	};
-	const prisma = { ...db, $transaction: (work: (tx: typeof db) => Promise<unknown>) => work(db) };
+	const prisma = {
+		...db,
+		$transaction: async (work: (tx: typeof db) => Promise<unknown>) => {
+			if (denyNextTransaction) {
+				denyNextTransaction = false;
+				throw new Error("private-queue-ordering-error");
+			}
+			return await work(db);
+		},
+	};
 	return {
 		calls,
 		claimTransitions,
 		queue,
+		warn,
+		spend: () => [control.reservedReads, control.reservedOffers],
+		policy: () => structuredClone(policy),
 		wire: () => calls.map(({ method, path }) => `${method} ${path}`),
 		run: () =>
 			callExecute(
 				{
 					...app,
+					log: { ...app.log, warn } as FastifyInstance["log"],
 					arrClientFactory: { rawRequest } as unknown as FastifyInstance["arrClientFactory"],
 					prisma: prisma as unknown as FastifyInstance["prisma"],
 					restoreRuntime: restoreRuntime as unknown as FastifyInstance["restoreRuntime"],
@@ -702,6 +747,243 @@ describe("scoped Sonarr Missing Wanted coverage and final queue witness", () => 
 			]);
 		},
 	);
+});
+
+describe("sanitized Sonarr Missing refusal evidence", () => {
+	const reportMessage = "Sonarr Missing proof unavailable";
+	const scopeEvent = (reason: string, rawRequestInvoked: boolean) => ({
+		category: "sonarr-missing-refusal",
+		stage: "status",
+		reason,
+		rawRequestInvoked,
+	});
+	const overlapEvent = (reason: string) => ({
+		category: "sonarr-missing-refusal",
+		stage: "overlap-queue",
+		reason,
+		rawRequestInvoked: true,
+		providerVersion: "5.0.0.3041",
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	it.each([
+		"read-admission",
+		"runtime",
+		"local-deadline",
+		"local-entry-gate",
+		"request-rejected",
+		"http-status",
+	] as const)("distinguishes first status failure at %s", async (reason) => {
+		const f = await makeScopedSonarr({
+			denyFirstRead: reason === "read-admission",
+			status: () => {
+				if (reason === "request-rejected") throw new Error("private-request-setup-error");
+				return new Response("private-response", { status: 503 });
+			},
+		});
+		const rawRequestInvoked = reason === "request-rejected" || reason === "http-status";
+		if (reason === "runtime") {
+			vi.mocked(assertRestoreRuntimeOperation).mockRejectedValueOnce(
+				new Error("private-runtime-error"),
+			);
+		}
+		if (reason === "local-deadline") {
+			vi.mocked(assertRestoreRuntimeOperation).mockImplementationOnce(async () => {
+				vi.spyOn(performance, "now").mockReturnValue(performance.now() + 16_000);
+			});
+		}
+		if (reason === "local-entry-gate") {
+			vi.mocked(assertRestoreRuntimeOperation).mockImplementationOnce(async () => {
+				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60 * 60_000);
+			});
+		}
+		const policy = f.policy();
+		expect(await f.run()).toMatchObject({
+			message: unavailableScope,
+			status: "partial",
+			apiCallsMade: Number(rawRequestInvoked),
+		});
+		expect(f.wire()).toEqual(rawRequestInvoked ? [reads(discoveryReads)[0]] : []);
+		expect(f.spend()).toEqual([reason === "read-admission" ? 0 : 1, 0]);
+		expect(f.claimTransitions).toEqual([]);
+		expect(f.policy()).toEqual(policy);
+		expect(f.warn.mock.calls).toEqual([[scopeEvent(reason, rawRequestInvoked), reportMessage]]);
+	});
+
+	it.each([
+		["http-status", () => new Response("private-response", { status: 503 })],
+		["request-rejected", () => Promise.reject(new Error("private-overlap-error"))],
+		["invalid-body", () => new Response("private malformed JSON")],
+		["row-limit", () => Response.json({ page: 1, pageSize: 512, totalRecords: 513, records: [] })],
+		[
+			"incomplete-page",
+			() => Response.json({ page: 1, pageSize: 512, totalRecords: 1, records: [] }),
+		],
+		["byte-limit", () => new Response("Ã¸".repeat(384 * 1024 + 1))],
+		["invalid-identity", () => overlapQueueResponse([{ id: 9, title: "private-title" }])],
+		[
+			"deadline",
+			() => {
+				vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_001);
+				return overlapQueueResponse();
+			},
+		],
+	] as const)(
+		"reports overlap failure as %s while retiring exactly once",
+		async (reason, queue) => {
+			const f = await makeScopedSonarr({ queueThreshold: 0, overlapQueue: queue });
+			const policy = f.policy();
+			expect(await f.run()).toMatchObject({
+				message:
+					"The complete Sonarr queue could not be verified. The season search was not offered.",
+				status: "partial",
+				apiCallsMade: 20,
+			});
+			expect(f.wire()).toEqual(reads([...fullPreflightReads, queuePath, queuePath]));
+			expect(f.spend()).toEqual([20, 1]);
+			expect(f.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED", "PROVEN_NOT_OFFERED"]);
+			expect(f.policy()).toEqual(policy);
+			expect(f.warn.mock.calls).toEqual([[overlapEvent(reason), reportMessage]]);
+		},
+	);
+
+	it("records a final queue ordering failure before overlap transport entry", async () => {
+		const f = await makeScopedSonarr({ denyOverlapEntry: true });
+		expect(await f.run()).toMatchObject({
+			message:
+				"The complete Sonarr queue could not be verified. The season search was not offered.",
+			status: "partial",
+			apiCallsMade: 19,
+		});
+		expect(f.wire()).toEqual(reads([...fullPreflightReads, queuePath]));
+		expect(f.spend()).toEqual([20, 1]);
+		expect(f.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED", "PROVEN_NOT_OFFERED"]);
+		expect(f.warn.mock.calls).toEqual([
+			[
+				{
+					...overlapEvent("queue-ordering"),
+					rawRequestInvoked: false,
+				},
+				reportMessage,
+			],
+		]);
+	});
+
+	it("contains a throwing logger after a proved no-send", async () => {
+		const f = await makeScopedSonarr({
+			overlapQueue: () => overlapQueueResponse([{ id: 9 }]),
+			warn: () => {
+				throw new Error("private-log-failure");
+			},
+		});
+		expect(await f.run()).toMatchObject({
+			message:
+				"The complete Sonarr queue could not be verified. The season search was not offered.",
+			status: "partial",
+			apiCallsMade: 20,
+		});
+		expect(f.wire()).toEqual(reads([...fullPreflightReads, queuePath, queuePath]));
+		expect(f.spend()).toEqual([20, 1]);
+		expect(f.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED", "PROVEN_NOT_OFFERED"]);
+		expect(f.warn.mock.calls).toEqual([[overlapEvent("invalid-identity"), reportMessage]]);
+	});
+
+	it("keeps the queue refusal when retirement cannot be proved", async () => {
+		const f = await makeScopedSonarr({
+			denyRetirement: true,
+			overlapQueue: () => overlapQueueResponse([{ id: 9 }]),
+		});
+		expect(await f.run()).toMatchObject({
+			message: "The final Sonarr queue could not be verified. Sonarr Missing offer remains held.",
+			status: "partial",
+			apiCallsMade: 20,
+		});
+		expect(f.wire()).toEqual(reads([...fullPreflightReads, queuePath, queuePath]));
+		expect(f.spend()).toEqual([20, 1]);
+		expect(f.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED"]);
+		expect(f.warn.mock.calls).toEqual([[overlapEvent("invalid-identity"), reportMessage]]);
+	});
+
+	it.each(["discovery", "scoped-series"] as const)(
+		"records an already verified version when %s fails",
+		async (stage) => {
+			const f = await makeScopedSonarr({
+				status: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
+				...(stage === "discovery" ? { discovery: () => ({}) } : { wanted: () => ({}) }),
+			});
+			expect(await f.run()).toMatchObject({ message: unavailableScope, status: "partial" });
+			expect(f.wire()).toEqual(
+				reads(
+					stage === "discovery" ? discoveryReads.slice(0, 2) : [...scopeStartReads, wantedPath],
+				),
+			);
+			expect(f.spend()).toEqual([stage === "discovery" ? 2 : 5, 0]);
+			expect(f.claimTransitions).toEqual([]);
+			expect(f.warn.mock.calls).toEqual([
+				[
+					{
+						category: "sonarr-missing-refusal",
+						stage,
+						reason: "read-unavailable",
+						providerVersion: "5.0.0.3119",
+					},
+					reportMessage,
+				],
+			]);
+		},
+	);
+
+	it("keeps mixed and overlapping seasons withheld and acknowledges a selected season", async () => {
+		const mixed = await makeScopedSonarr({ mixed: true });
+		expect(await mixed.run()).toMatchObject({
+			message: expect.stringContaining("No finished, wholly wanted standard Sonarr season"),
+		});
+		expect(mixed.wire()).toEqual(reads([...fullScopeReads, ...inventoryReads]));
+		expect(mixed.spend()).toEqual([12, 0]);
+		expect(mixed.claimTransitions).toEqual([]);
+		expect(mixed.warn).not.toHaveBeenCalled();
+
+		const overlap = await makeScopedSonarr({
+			overlapQueue: () => overlapQueueResponse([queueEpisode(91, 1, 1, 47)]),
+		});
+		expect(await overlap.run()).toMatchObject({
+			message: "Sonarr already has conflicting queue or import work for this season.",
+		});
+		expect(overlap.wire()).toEqual(reads([...fullPreflightReads, queuePath, queuePath]));
+		expect(overlap.spend()).toEqual([20, 1]);
+		expect(overlap.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED", "PROVEN_NOT_OFFERED"]);
+		expect(overlap.warn).not.toHaveBeenCalled();
+
+		const selected = await makeScopedSonarr();
+		expect(await selected.run()).toMatchObject({
+			message: expect.stringContaining(acknowledgedOffer),
+		});
+		expect(selected.wire()).toEqual([
+			...reads([...fullPreflightReads, queuePath, queuePath]),
+			`POST ${commandPath}`,
+		]);
+		expect(selected.spend()).toEqual([20, 1]);
+		expect(selected.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED", "ACKNOWLEDGED"]);
+		expect(selected.warn).not.toHaveBeenCalled();
+	});
+
+	it("keeps an uncertain provider command held", async () => {
+		const f = await makeScopedSonarr({
+			command: () => Promise.reject(new Error("private-lost-reply")),
+		});
+		expect(await f.run()).toMatchObject({
+			status: "error",
+			apiCallsMade: 21,
+			commandOutcomeUnknown: true,
+		});
+		expect(f.wire()).toEqual([
+			...reads([...fullPreflightReads, queuePath, queuePath]),
+			`POST ${commandPath}`,
+		]);
+		expect(f.spend()).toEqual([20, 1]);
+		expect(f.claimTransitions).toEqual(["PREPARED", "DISPATCH_MARKED"]);
+		expect(f.warn).not.toHaveBeenCalled();
+	});
 });
 
 // Exercise command admission only inside the isolated test.

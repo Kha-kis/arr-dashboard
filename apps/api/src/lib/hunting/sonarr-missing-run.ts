@@ -14,6 +14,7 @@ import {
 	advanceSonarrMissingCursor,
 	canEnterSonarrMissingTransport,
 	markSonarrMissingOffer,
+	type OverlapObservation,
 	offerMarkedSonarrMissingEpisode,
 	readSonarrMissingCursor,
 	renewSonarrMissingBudget,
@@ -34,7 +35,10 @@ import {
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
 import { isWhollyWantedSonarrSeason } from "./sonarr-missing-selection.js";
-import { SUPPORTED_SONARR_MISSING_VERSIONS } from "./sonarr-missing-version.js";
+import {
+	SUPPORTED_SONARR_MISSING_VERSIONS,
+	type SupportedSonarrMissingVersion,
+} from "./sonarr-missing-version.js";
 import {
 	readSonarrSeasonInventory,
 	type SonarrSeasonCandidate,
@@ -190,6 +194,38 @@ export async function getSonarrMissingAvailability(
 	}
 }
 
+type FirstStatusFailure =
+	| "read-admission"
+	| "runtime"
+	| "local-deadline"
+	| "local-entry-gate"
+	| "request-rejected"
+	| "http-status"
+	| "response-unusable";
+
+type SonarrMissingRefusal =
+	| { stage: "status"; reason: FirstStatusFailure; rawRequestInvoked: boolean }
+	| {
+			stage: "discovery" | "scoped-series";
+			reason: "read-unavailable";
+			providerVersion?: SupportedSonarrMissingVersion;
+	  }
+	| (OverlapObservation & {
+			stage: "overlap-queue";
+			providerVersion?: SupportedSonarrMissingVersion;
+	  });
+
+function logSonarrMissingRefusal(app: FastifyInstance, evidence: SonarrMissingRefusal) {
+	try {
+		app.log.warn(
+			{ category: "sonarr-missing-refusal", ...evidence },
+			"Sonarr Missing proof unavailable",
+		);
+	} catch {
+		// A diagnostic must not change the refusal or its settlement.
+	}
+}
+
 /** Ordinary Missing path for one finished, wholly wanted standard Sonarr season. */
 export async function executeScopedSonarrMissing(
 	app: FastifyInstance,
@@ -284,24 +320,40 @@ export async function executeScopedSonarrMissing(
 			);
 			const authority = { ...baseAuthority, budgetResetAtMs, entryDeadline };
 			const discovery = await readSonarrMissingCursor(prisma, authority);
+			const scopeObservation: { providerVersion?: SupportedSonarrMissingVersion } = {};
+			let firstReadReason: FirstStatusFailure = "local-deadline";
 			const readProvider = async (path: string, remaining: number) => {
+				const firstRead = calls === 0;
 				const readDeadline = Math.min(entryDeadline, performance.now() + remaining);
+				if (firstRead) firstReadReason = "read-admission";
 				const read = await reserveSonarrMissingRead(
 					prisma,
 					{ ...authority, operationDeadline: readDeadline },
 					budgetResetAtMs,
 				);
+				if (firstRead) firstReadReason = "runtime";
 				await assertRestoreRuntimeOperation(restoreRuntime);
+				if (firstRead) firstReadReason = "local-deadline";
 				const timeout = Math.floor(readDeadline - performance.now());
-				if (timeout < 1 || !canEnterSonarrMissingTransport(authority, budgetResetAtMs)) {
+				if (timeout < 1) throw new Error("Sonarr Missing scope deadline elapsed");
+				if (!canEnterSonarrMissingTransport(authority, budgetResetAtMs)) {
+					if (firstRead) firstReadReason = "local-entry-gate";
 					throw new Error("Sonarr Missing scope deadline elapsed");
 				}
-				return rawRequest(read.instance, path, { method: "GET", redirect: "error", timeout });
+				if (firstRead) firstReadReason = "request-rejected";
+				const response = await rawRequest(read.instance, path, {
+					method: "GET",
+					redirect: "error",
+					timeout,
+				});
+				if (firstRead) firstReadReason = response.ok ? "response-unusable" : "http-status";
+				return response;
 			};
 			const coverage = await readBoundedSonarrMissingSelection(
 				readProvider,
 				entryDeadline,
 				discovery.position,
+				scopeObservation,
 			);
 			// A discovery hint can advance past an unavailable scope or oversized page.
 			// It certifies no inventory coverage and never replaces a claim.
@@ -321,7 +373,20 @@ export async function executeScopedSonarrMissing(
 						return result(
 							"Sonarr Missing discovery page exceeded the read limit. The next run can try another page.",
 						);
-					default:
+					case "provider-unavailable":
+						logSonarrMissingRefusal(app, {
+							stage: "status",
+							reason: firstReadReason,
+							rawRequestInvoked: calls > 0,
+						});
+						return result("Sonarr Missing scope could not be confirmed.");
+					case "discovery-unavailable":
+					case "scope-unavailable":
+						logSonarrMissingRefusal(app, {
+							stage: coverage.reason === "discovery-unavailable" ? "discovery" : "scoped-series",
+							reason: "read-unavailable",
+							...scopeObservation,
+						});
 						return result("Sonarr Missing scope could not be confirmed.");
 				}
 			}
@@ -463,6 +528,15 @@ export async function executeScopedSonarrMissing(
 				},
 			);
 			const queueEvidence = "queueEvidence" in offer ? offer.queueEvidence : undefined;
+			if (queueEvidence?.kind === "unverifiable" && queueEvidence.overlap) {
+				const { reason, rawRequestInvoked } = queueEvidence.overlap;
+				logSonarrMissingRefusal(app, {
+					stage: "overlap-queue",
+					reason,
+					rawRequestInvoked,
+					...scopeObservation,
+				});
+			}
 			const busyQueue =
 				queueEvidence?.kind === "at-limit"
 					? `The final Sonarr active queue was at or above the limit (${queueEvidence.count} active, limit ${queueEvidence.threshold}). `

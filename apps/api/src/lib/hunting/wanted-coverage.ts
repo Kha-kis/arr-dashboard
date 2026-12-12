@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
 	isSupportedSonarrMissingVersion,
 	STOCK_SONARR_V5_VERSION,
+	type SupportedSonarrMissingVersion,
 } from "./sonarr-missing-version.js";
 
 const PAGE_SIZE = 500;
@@ -402,6 +403,7 @@ export async function readBoundedSonarrMissingSelection(
 	fetch: ReadResponse,
 	operationDeadline: number,
 	cursor?: WantedCatalogCursor,
+	observation?: { providerVersion?: SupportedSonarrMissingVersion },
 ) {
 	const coverage = { globalCoverage: "incomplete" } as const;
 	const providerUnavailable = {
@@ -417,6 +419,7 @@ export async function readBoundedSonarrMissingSelection(
 		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
 		if (!isSupportedSonarrMissingVersion(version.version))
 			return { ...providerUnavailable, reason: "unsupported-version" } as const;
+		if (observation) observation.providerVersion = version.version;
 	} catch {
 		return providerUnavailable;
 	}

@@ -17,6 +17,7 @@ import {
 	readBoundedHuntSonarrResponse,
 	readSonarrEpisodeSearchResponse,
 	readSonarrSeasonSearchResponse,
+	type SonarrResponseFailure,
 } from "./sonarr-episode-search-receipt.js";
 import { isWantedDiscoveryCursor, type WantedCatalogCursor } from "./wanted-coverage.js";
 
@@ -577,10 +578,20 @@ const SEASON_OVERLAP_QUEUE_PATH = `/api/v3/queue?page=1&pageSize=${SEASON_QUEUE_
 const MAX_ACTIVE_QUEUE_BYTES = 256 * 1024;
 const MAX_SEASON_QUEUE_BYTES = 768 * 1024;
 const MAX_QUEUE_AGE_MS = 1000;
+type SeasonQueueFailure =
+	| "incomplete-page"
+	| "row-limit"
+	| "invalid-identity"
+	| "ambiguous-identity";
+// rawRequest may fail during local setup before fetch.
+export type OverlapObservation = {
+	rawRequestInvoked: boolean;
+	reason: SeasonQueueFailure | SonarrResponseFailure | "queue-ordering" | "request-rejected";
+};
 type FinalQueueEvidence =
 	| { kind: "at-limit"; count: number; threshold: number }
 	| { kind: "active-unverifiable" }
-	| { kind: "unverifiable" }
+	| { kind: "unverifiable"; overlap?: OverlapObservation }
 	| { kind: "scope-conflict" };
 const held = { kind: "held" } as const;
 const unknown = { kind: "unknown" } as const;
@@ -649,19 +660,19 @@ function readActiveQueueCount(body: unknown): number | undefined {
 function checkSeasonQueue(
 	body: unknown,
 	target: Extract<SonarrOfferTarget, { episodeIds: readonly number[] }>,
-): "clear" | "scope-conflict" | "unverifiable" {
-	if (!body || typeof body !== "object") return "unverifiable";
+): "clear" | "scope-conflict" | SeasonQueueFailure {
+	if (!body || typeof body !== "object") return "incomplete-page";
 	const count = readQueueCount(body);
 	const records: unknown = Reflect.get(body, "records");
+	if (count !== undefined && count > SEASON_QUEUE_SIZE) return "row-limit";
 	if (
 		count === undefined ||
-		count > SEASON_QUEUE_SIZE ||
 		Reflect.get(body, "page") !== 1 ||
 		Reflect.get(body, "pageSize") !== SEASON_QUEUE_SIZE ||
 		!Array.isArray(records) ||
 		records.length !== count
 	) {
-		return "unverifiable";
+		return "incomplete-page";
 	}
 	const seen = new Set<number>();
 	const downloadScopes = new Map<string, string>();
@@ -669,7 +680,7 @@ function checkSeasonQueue(
 	const members = new Set(target.episodeIds);
 	let conflict = false;
 	for (const entry of records) {
-		if (!entry || typeof entry !== "object") return "unverifiable";
+		if (!entry || typeof entry !== "object") return "invalid-identity";
 		const id = Reflect.get(entry, "id");
 		const series = Reflect.get(entry, "seriesId");
 		const episode = Reflect.get(entry, "episodeId");
@@ -694,7 +705,7 @@ function checkSeasonQueue(
 			Reflect.get(details, "seriesId") !== series ||
 			Reflect.get(details, "seasonNumber") !== season
 		) {
-			return "unverifiable";
+			return "invalid-identity";
 		}
 		const scope = `${series}/${season}`;
 		const knownScope = downloadScopes.get(download);
@@ -703,7 +714,7 @@ function checkSeasonQueue(
 			(knownScope !== undefined && knownScope !== scope) ||
 			(knownEpisodeScope !== undefined && knownEpisodeScope !== scope)
 		) {
-			return "unverifiable";
+			return "ambiguous-identity";
 		}
 		seen.add(id);
 		downloadScopes.set(download, scope);
@@ -750,6 +761,7 @@ async function readFinalQueue(
 	instance: Awaited<ReturnType<typeof checkCurrentOffer>>["instance"],
 	path: string,
 	deadline: number,
+	observation?: OverlapObservation,
 ) {
 	let reply: Promise<Response> | undefined;
 	let open = true;
@@ -759,16 +771,19 @@ async function readFinalQueue(
 			await assertOfferControl(tx, marked);
 			assertRestoreRuntimeTicket(runtime);
 			if (!open) return;
-			reply = factory.rawRequest(instance, path, {
-				method: "GET",
-				redirect: "error",
-				timeout: remainingMs(deadline),
-			});
+			if (observation) observation.reason = "deadline";
+			const timeout = remainingMs(deadline);
+			if (observation) {
+				observation.reason = "request-rejected";
+				observation.rawRequestInvoked = true;
+			}
+			reply = factory.rawRequest(instance, path, { method: "GET", redirect: "error", timeout });
 			// A quick failed response can precede database settlement.
 			void reply.catch(() => {});
 		}, transactionOptions(deadline));
 	} catch (error) {
 		open = false;
+		if (observation && reply) observation.reason = "queue-ordering";
 		// No caller will consume this response after an unconfirmed ordering
 		// transaction. Close its stream before releasing Restore admission.
 		const discarded = await reply?.catch(() => undefined);
@@ -883,7 +898,11 @@ export async function offerMarkedSonarrMissingEpisode(
 					if (!canEnterSonarrMissingTransport(request, budgetResetAtMs))
 						return await retireUnsent();
 					if (performance.now() >= queueDeadline) continue;
-					queueEvidence = { kind: "unverifiable" };
+					const observation: OverlapObservation = {
+						rawRequestInvoked: false,
+						reason: "queue-ordering",
+					};
+					queueEvidence = { kind: "unverifiable", overlap: observation };
 					const overlapResponse = await readFinalQueue(
 						prisma,
 						marked,
@@ -892,16 +911,24 @@ export async function offerMarkedSonarrMissingEpisode(
 						instance,
 						SEASON_OVERLAP_QUEUE_PATH,
 						queueDeadline,
+						observation,
 					);
+					observation.reason = "body-read";
+					const responseObservation: { failure?: SonarrResponseFailure } = {};
 					const overlap = await readBoundedHuntSonarrResponse(
 						overlapResponse,
 						200,
 						queueDeadline,
 						MAX_SEASON_QUEUE_BYTES,
+						responseObservation,
 					);
 					const status = checkSeasonQueue(overlap, target);
-					if (status !== "clear") {
+					if (status === "scope-conflict") {
 						queueEvidence = { kind: status };
+						return await retireUnsent();
+					}
+					if (status !== "clear") {
+						observation.reason = responseObservation.failure ?? status;
 						return await retireUnsent();
 					}
 					queueEvidence = undefined;
