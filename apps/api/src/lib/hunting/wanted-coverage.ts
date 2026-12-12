@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { JSONParser, TokenType } from "@streamparser/json";
 import { z } from "zod";
+import type { RawArrRequestFailureObservation } from "../arr/client-factory.js";
 
 import {
 	isSupportedSonarrMissingVersion,
@@ -83,7 +84,41 @@ export function wantedCoverageUnavailable(reason: UnavailableReason): WantedCove
 	return { status: "unavailable", globalCoverage: "incomplete", reason, bookmark: null };
 }
 
-type ReadResponse = (path: string, remainingMs: number) => Promise<Response>;
+export type ScopedWantedReadObservation = {
+	pass: "initial" | "confirmation";
+	page: number;
+	reason:
+		| "local-read-limit"
+		| "read-admission"
+		| "runtime"
+		| "local-deadline"
+		| "local-entry-gate"
+		| "request-rejected"
+		| "http-status"
+		| "response-unusable"
+		| "body-read"
+		| "byte-limit"
+		| "decode"
+		| "page-envelope"
+		| "row-evidence"
+		| "page-limit"
+		| NonNullable<RawArrRequestFailureObservation["reason"]>;
+	rawRequestInvoked: boolean;
+	httpStatus?: number;
+	pageSize?: number;
+	totalRecords?: number;
+};
+
+export type SonarrMissingSelectionObservation = {
+	providerVersion?: SupportedSonarrMissingVersion;
+	scopedWanted?: ScopedWantedReadObservation;
+};
+
+type ReadResponse = (
+	path: string,
+	remainingMs: number,
+	observation?: ScopedWantedReadObservation,
+) => Promise<Response>;
 
 class ResponseByteLimitExceeded extends Error {}
 
@@ -92,20 +127,43 @@ function makeBoundedReader(read: ReadResponse, operationDeadline = Infinity, max
 	let reads = 0;
 	let bytes = 0;
 	const remaining = () => Math.floor(deadline - performance.now());
-	return async (path: string, maxBytes: number, consume: (chunk: Uint8Array) => void) => {
-		if (reads === maxReads || remaining() <= 0) throw new Error("Diagnostic read limit");
+	return async (
+		path: string,
+		maxBytes: number,
+		consume: (chunk: Uint8Array) => void,
+		observation?: ScopedWantedReadObservation,
+	) => {
+		if (reads === maxReads) throw new Error("Diagnostic read limit");
+		if (observation) observation.reason = "local-deadline";
+		if (remaining() <= 0) throw new Error("Diagnostic read limit");
 		reads++;
-		const response = await read(path, Math.max(1, remaining()));
-		if (!response.ok || !response.body) {
+		if (observation) observation.reason = "request-rejected";
+		const timeout = Math.max(1, remaining());
+		const response = observation
+			? await read(path, timeout, observation)
+			: await read(path, timeout);
+		const ok = response.ok;
+		if (observation) {
+			const status = response.status;
+			if (Number.isInteger(status) && status >= 100 && status <= 599) {
+				observation.httpStatus = status;
+			}
+			observation.reason = ok ? "response-unusable" : "http-status";
+		}
+		if (!ok || !response.body) {
 			void response.body?.cancel().catch(() => {});
 			throw new Error("Diagnostic response unavailable");
 		}
+		if (observation) observation.reason = "body-read";
 		const reader = response.body.getReader();
 		let responseBytes = 0;
 		let finished = false;
 		try {
+			if (observation) observation.reason = "local-deadline";
 			while (remaining() > 0) {
+				if (observation) observation.reason = "body-read";
 				const result = await reader.read();
+				if (observation) observation.reason = "local-deadline";
 				if (remaining() <= 0) throw new Error("Diagnostic time limit");
 				if (result.done) {
 					finished = true;
@@ -113,11 +171,14 @@ function makeBoundedReader(read: ReadResponse, operationDeadline = Infinity, max
 				}
 				responseBytes += result.value.byteLength;
 				bytes += result.value.byteLength;
+				if (observation) observation.reason = "byte-limit";
 				if (bytes > MAX_TOTAL_BYTES) throw new Error("Diagnostic byte limit");
 				if (responseBytes > maxBytes) {
 					throw new ResponseByteLimitExceeded("Diagnostic byte limit");
 				}
+				if (observation) observation.reason = "decode";
 				consume(result.value);
+				if (observation) observation.reason = "local-deadline";
 			}
 			if (!finished || remaining() <= 0) throw new Error("Diagnostic time limit");
 		} finally {
@@ -129,12 +190,22 @@ function makeBoundedReader(read: ReadResponse, operationDeadline = Infinity, max
 
 type ReadBody = ReturnType<typeof makeBoundedReader>;
 
-async function readJson(read: ReadBody, path: string): Promise<unknown> {
+async function readJson(
+	read: ReadBody,
+	path: string,
+	observation?: ScopedWantedReadObservation,
+): Promise<unknown> {
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	const chunks: string[] = [];
-	await read(path, MAX_RESPONSE_BYTES, (chunk) => {
-		chunks.push(decoder.decode(chunk, { stream: true }));
-	});
+	await read(
+		path,
+		MAX_RESPONSE_BYTES,
+		(chunk) => {
+			chunks.push(decoder.decode(chunk, { stream: true }));
+		},
+		observation,
+	);
+	if (observation) observation.reason = "decode";
 	chunks.push(decoder.decode());
 	return JSON.parse(chunks.join(""));
 }
@@ -166,11 +237,17 @@ async function readScope<T>(
 	mode: "missing" | "cutoff",
 	seriesId: number,
 	project: (record: unknown) => T,
+	observation?: SonarrMissingSelectionObservation,
+	pass: ScopedWantedReadObservation["pass"] = "initial",
 ): Promise<Map<number, T>> {
 	let total: number | undefined;
 	let pageSize: number | undefined;
 	const seen = new Map<number, T>();
 	for (let page = 1; page <= MAX_PAGES; page++) {
+		const evidence: ScopedWantedReadObservation | undefined = observation
+			? { pass, page, reason: "local-read-limit", rawRequestInvoked: false }
+			: undefined;
+		if (observation) observation.scopedWanted = evidence;
 		const query = new URLSearchParams({
 			seriesIds: String(seriesId),
 			page: String(page),
@@ -179,7 +256,13 @@ async function readScope<T>(
 			sortDirection: "descending",
 			monitored: "true",
 		});
-		const result = wantedSchema.parse(await readJson(read, "/api/v5/wanted/" + mode + "?" + query));
+		const body = await readJson(read, `/api/v5/wanted/${mode}?${query}`, evidence);
+		if (evidence) evidence.reason = "page-envelope";
+		const result = wantedSchema.parse(body);
+		if (evidence) {
+			evidence.pageSize = result.pageSize;
+			evidence.totalRecords = result.totalRecords;
+		}
 		total ??= result.totalRecords;
 		pageSize ??= result.pageSize;
 		const expectedPageCount = Math.min(pageSize, total - seen.size);
@@ -190,6 +273,7 @@ async function readScope<T>(
 			result.records.length !== expectedPageCount
 		)
 			throw new Error("Incomplete scoped inventory");
+		if (evidence) evidence.reason = "row-evidence";
 		for (const raw of result.records) {
 			const record = wantedIdentitySchema.parse(raw);
 			if (record.seriesId !== seriesId || seen.has(record.id)) {
@@ -197,7 +281,11 @@ async function readScope<T>(
 			}
 			seen.set(record.id, project(raw));
 		}
-		if (seen.size === total) return seen;
+		if (seen.size === total) {
+			if (observation) delete observation.scopedWanted;
+			return seen;
+		}
+		if (evidence) evidence.reason = "page-limit";
 	}
 	throw new Error("Scoped page limit");
 }
@@ -213,9 +301,10 @@ export async function readConfirmedWantedScope<T>(
 	seriesId: number,
 	project: (record: unknown) => T,
 	agree: (first: T, second: T) => boolean,
+	observation?: SonarrMissingSelectionObservation,
 ): Promise<ReadonlyMap<number, T>> {
-	const first = await readScope(read, mode, seriesId, project);
-	const confirmed = await readScope(read, mode, seriesId, project);
+	const first = await readScope(read, mode, seriesId, project, observation);
+	const confirmed = await readScope(read, mode, seriesId, project, observation, "confirmation");
 	if (first.size !== confirmed.size) throw new Error("Scoped membership or evidence changed");
 	for (const [id, value] of confirmed) {
 		if (!first.has(id) || !agree(first.get(id) as T, value)) {
@@ -253,7 +342,11 @@ export function readFreshMonitoredMissingScope(
 }
 
 /** Witness episode fields used by Missing selection. Series policy and dispatch require separate checks. */
-export function readConfirmedMonitoredMissingScope(read: ReadBody, seriesId: number) {
+export function readConfirmedMonitoredMissingScope(
+	read: ReadBody,
+	seriesId: number,
+	observation?: SonarrMissingSelectionObservation,
+) {
 	return readConfirmedWantedScope(
 		read,
 		"missing",
@@ -263,6 +356,7 @@ export function readConfirmedMonitoredMissingScope(read: ReadBody, seriesId: num
 			first.seasonNumber === second.seasonNumber &&
 			first.episodeNumber === second.episodeNumber &&
 			first.airDateUtc === second.airDateUtc,
+		observation,
 	);
 }
 
@@ -288,9 +382,13 @@ async function readMonitoredMissingSeries(read: ReadBody, seriesId: number) {
 }
 
 /** Verify the bounded set of provider fields needed by one series' Missing selection. */
-export async function readConfirmedSonarrMissingSelectionScope(read: ReadBody, seriesId: number) {
+export async function readConfirmedSonarrMissingSelectionScope(
+	read: ReadBody,
+	seriesId: number,
+	observation?: SonarrMissingSelectionObservation,
+) {
 	const series = await readMonitoredMissingSeries(read, seriesId);
-	const episodes = await readConfirmedMonitoredMissingScope(read, seriesId);
+	const episodes = await readConfirmedMonitoredMissingScope(read, seriesId, observation);
 	const confirmed = await readMonitoredMissingSeries(read, seriesId);
 	if (
 		series.qualityProfileId !== confirmed.qualityProfileId ||
@@ -403,7 +501,7 @@ export async function readBoundedSonarrMissingSelection(
 	fetch: ReadResponse,
 	operationDeadline: number,
 	cursor?: WantedCatalogCursor,
-	observation?: { providerVersion?: SupportedSonarrMissingVersion },
+	observation?: SonarrMissingSelectionObservation,
 ) {
 	const coverage = { globalCoverage: "incomplete" } as const;
 	const providerUnavailable = {
@@ -463,7 +561,7 @@ export async function readBoundedSonarrMissingSelection(
 	};
 	const unavailable = { ...selected, status: "unavailable", reason: "scope-unavailable" } as const;
 	try {
-		const scope = await readConfirmedSonarrMissingSelectionScope(read, seriesId);
+		const scope = await readConfirmedSonarrMissingSelectionScope(read, seriesId, observation);
 		for (const [id, memberSeries] of discovery.membership) {
 			if (memberSeries === seriesId && !scope.episodes.has(id)) return unavailable;
 		}

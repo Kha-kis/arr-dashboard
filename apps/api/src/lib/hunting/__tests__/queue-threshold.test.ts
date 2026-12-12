@@ -335,12 +335,12 @@ async function makeScopedSonarr(
 		overlapQueue?: () => Response | Promise<Response>;
 		status?: () => Response | Promise<Response>;
 		command?: () => Response | Promise<Response>;
-		denyFirstRead?: boolean;
+		denyReadAfter?: number;
 		denyOverlapEntry?: boolean;
 		denyRetirement?: boolean;
 		mixed?: boolean;
 		warn?: () => void;
-		wanted?: (observation: number) => object;
+		wanted?: (observation: number) => object | Response;
 		discovery?: (observation: number) => object;
 	} = {},
 ) {
@@ -419,11 +419,7 @@ async function makeScopedSonarr(
 				}: {
 					data: { reservedReads?: { increment: number }; reservedOffers?: { increment: number } };
 				}) => {
-					if (
-						options.denyFirstRead &&
-						data.reservedReads?.increment &&
-						control.reservedReads === 0
-					) {
+					if (data.reservedReads?.increment && control.reservedReads === options.denyReadAfter) {
 						throw new Error("private-admission-error");
 					}
 					control.reservedReads += data.reservedReads?.increment ?? 0;
@@ -513,7 +509,8 @@ async function makeScopedSonarr(
 					}
 					case wantedPath:
 						if (url.searchParams.has("seriesIds")) {
-							return Response.json(options.wanted?.(++wantedReads) ?? scopedWanted());
+							const body = options.wanted?.(++wantedReads) ?? scopedWanted();
+							return body instanceof Response ? body : Response.json(body);
 						}
 						return Response.json(options.discovery?.(++discoveryReads) ?? scopedWanted());
 					case queuePath: {
@@ -549,6 +546,7 @@ async function makeScopedSonarr(
 		queue,
 		warn,
 		spend: () => [control.reservedReads, control.reservedOffers],
+		cursorWrites: () => db.huntDispatchCursor.create.mock.calls,
 		policy: () => structuredClone(policy),
 		wire: () => calls.map(({ method, path }) => `${method} ${path}`),
 		run: () =>
@@ -775,7 +773,7 @@ describe("sanitized Sonarr Missing refusal evidence", () => {
 		"http-status",
 	] as const)("distinguishes first status failure at %s", async (reason) => {
 		const f = await makeScopedSonarr({
-			denyFirstRead: reason === "read-admission",
+			denyReadAfter: reason === "read-admission" ? 0 : undefined,
 			status: () => {
 				if (reason === "request-rejected") throw new Error("private-request-setup-error");
 				return new Response("private-response", { status: 503 });
@@ -904,34 +902,158 @@ describe("sanitized Sonarr Missing refusal evidence", () => {
 		expect(f.warn.mock.calls).toEqual([[overlapEvent("invalid-identity"), reportMessage]]);
 	});
 
-	it.each(["discovery", "scoped-series"] as const)(
-		"records an already verified version when %s fails",
-		async (stage) => {
-			const f = await makeScopedSonarr({
-				status: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
-				...(stage === "discovery" ? { discovery: () => ({}) } : { wanted: () => ({}) }),
+	it("records an already verified version when discovery fails", async () => {
+		const f = await makeScopedSonarr({
+			status: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
+			discovery: () => ({}),
+		});
+		expect(await f.run()).toMatchObject({ message: unavailableScope, status: "partial" });
+		expect(f.wire()).toEqual(reads(discoveryReads.slice(0, 2)));
+		expect(f.spend()).toEqual([2, 0]);
+		expect(f.claimTransitions).toEqual([]);
+		expect(f.warn.mock.calls).toEqual([
+			[
+				{
+					category: "sonarr-missing-refusal",
+					stage: "discovery",
+					reason: "read-unavailable",
+					providerVersion: "5.0.0.3119",
+				},
+				reportMessage,
+			],
+		]);
+	});
+
+	it.each([
+		{
+			name: "malformed fifth response",
+			fixture: { wanted: () => ({ unrelated: "synthetic-private-data" }) },
+			scopedWanted: {
+				pass: "initial",
+				page: 1,
+				reason: "page-envelope",
+				rawRequestInvoked: true,
+				httpStatus: 200,
+			},
+		},
+		{
+			name: "valid fifth response with refusal before call six",
+			fixture: { denyReadAfter: 5 },
+			scopedWanted: {
+				pass: "confirmation",
+				page: 1,
+				reason: "read-admission",
+				rawRequestInvoked: false,
+			},
+		},
+	])("distinguishes $name at exactly five calls", async ({ fixture, scopedWanted }) => {
+		const input = {
+			status: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
+			...fixture,
+		};
+		const f = await makeScopedSonarr(input);
+		const throwing = await makeScopedSonarr({
+			...input,
+			warn: () => {
+				throw new Error("synthetic diagnostic write failure");
+			},
+		});
+		for (const run of [f, throwing]) {
+			const policy = run.policy();
+			expect(await run.run()).toMatchObject({
+				message: unavailableScope,
+				status: "partial",
+				apiCallsMade: 5,
+				itemsSearched: 0,
+				itemsGrabbed: 0,
 			});
-			expect(await f.run()).toMatchObject({ message: unavailableScope, status: "partial" });
-			expect(f.wire()).toEqual(
-				reads(
-					stage === "discovery" ? discoveryReads.slice(0, 2) : [...scopeStartReads, wantedPath],
-				),
-			);
-			expect(f.spend()).toEqual([stage === "discovery" ? 2 : 5, 0]);
-			expect(f.claimTransitions).toEqual([]);
-			expect(f.warn.mock.calls).toEqual([
+			expect(run.wire()).toEqual(reads([...scopeStartReads, wantedPath]));
+			expect(Object.fromEntries(run.calls[4]?.query ?? [])).toEqual({
+				seriesIds: "1",
+				page: "1",
+				pageSize: "500",
+				sortKey: "airDateUtc",
+				sortDirection: "descending",
+				monitored: "true",
+			});
+			expect(run.spend()).toEqual([5, 0]);
+			expect(run.claimTransitions).toEqual([]);
+			expect(run.cursorWrites()).toEqual([
 				[
 					{
-						category: "sonarr-missing-refusal",
-						stage,
-						reason: "read-unavailable",
-						providerVersion: "5.0.0.3119",
+						data: expect.objectContaining({
+							scope: "CATALOG",
+							seriesId: 0,
+							afterId: 1,
+							throughId: 0,
+						}),
 					},
-					reportMessage,
 				],
 			]);
+			expect(run.policy()).toEqual(policy);
+		}
+		expect(f.warn.mock.calls).toEqual([
+			[
+				{
+					category: "sonarr-missing-refusal",
+					stage: "scoped-series",
+					reason: "read-unavailable",
+					providerVersion: "5.0.0.3119",
+					scopedWanted,
+				},
+				reportMessage,
+			],
+		]);
+		expect(throwing.warn.mock.calls).toEqual(f.warn.mock.calls);
+	});
+
+	it.each([
+		{
+			name: "HTTP refusal",
+			wanted: () => new Response("synthetic private body", { status: 503 }),
+			evidence: { reason: "http-status", httpStatus: 503 },
 		},
-	);
+		{
+			name: "invalid JSON",
+			wanted: () => new Response("synthetic invalid JSON"),
+			evidence: { reason: "decode", httpStatus: 200 },
+		},
+		{
+			name: "body over the byte cap",
+			wanted: () => new Response(new Uint8Array(4 * 1024 * 1024 + 1)),
+			evidence: { reason: "byte-limit", httpStatus: 200 },
+		},
+		{
+			name: "row outside the selected series",
+			wanted: () => {
+				const body = scopedWanted();
+				return { ...body, records: [{ ...body.records[0], seriesId: 2 }] };
+			},
+			evidence: { reason: "row-evidence", httpStatus: 200, pageSize: 500, totalRecords: 1 },
+		},
+	])("classifies scoped $name with a fixed event", async ({ wanted, evidence }) => {
+		const f = await makeScopedSonarr({ wanted });
+		expect(await f.run()).toMatchObject({
+			message: unavailableScope,
+			status: "partial",
+			apiCallsMade: 5,
+		});
+		expect(f.wire()).toEqual(reads([...scopeStartReads, wantedPath]));
+		expect(f.spend()).toEqual([5, 0]);
+		expect(f.claimTransitions).toEqual([]);
+		expect(f.warn.mock.calls).toEqual([
+			[
+				{
+					category: "sonarr-missing-refusal",
+					stage: "scoped-series",
+					reason: "read-unavailable",
+					providerVersion: "5.0.0.3041",
+					scopedWanted: { pass: "initial", page: 1, rawRequestInvoked: true, ...evidence },
+				},
+				reportMessage,
+			],
+		]);
+	});
 
 	it("keeps mixed and overlapping seasons withheld and acknowledges a selected season", async () => {
 		const mixed = await makeScopedSonarr({ mixed: true });

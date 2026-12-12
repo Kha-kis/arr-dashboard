@@ -95,6 +95,11 @@ export interface ClientInstanceData {
 	label?: string;
 }
 
+/** Optional coarse observation for a caller that handles a raw request failure. */
+export type RawArrRequestFailureObservation = {
+	reason?: "request-setup" | "transport" | "transport-timeout";
+};
+
 // ============================================================================
 // Factory Implementation
 // ============================================================================
@@ -270,8 +275,11 @@ export class ArrClientFactory {
 			timeout?: number;
 			headers?: Record<string, string>;
 			redirect?: "error" | "follow" | "manual";
+			failureObservation?: RawArrRequestFailureObservation;
 		},
 	): Promise<Response> {
+		const failure = options?.failureObservation;
+		if (failure) failure.reason = "request-setup";
 		const instanceLabel = instance.label ?? instance.id;
 		let apiKey: string;
 		try {
@@ -297,15 +305,20 @@ export class ArrClientFactory {
 		}
 		const timeout = options?.timeout ?? this.defaultTimeout;
 		try {
-			return await fetch(url, {
+			const request = {
 				method: options?.method ?? "GET",
 				headers,
 				body,
 				signal: AbortSignal.timeout(timeout),
 				...(options?.redirect !== undefined ? { redirect: options.redirect } : {}),
-			});
+			};
+			if (failure) failure.reason = "transport";
+			const response = await fetch(url, request);
+			if (failure) delete failure.reason;
+			return response;
 		} catch (error) {
 			if (error instanceof Error && error.name === "TimeoutError") {
+				if (failure && failure.reason === "transport") failure.reason = "transport-timeout";
 				throw new Error(`Request to ${instanceLabel} (${path}) timed out after ${timeout}ms`);
 			}
 			throw new Error(
