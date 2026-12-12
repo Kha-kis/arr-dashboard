@@ -1345,7 +1345,13 @@ describe("marked Sonarr season dispatch", () => {
 			"independent",
 			async () => true,
 		);
-		expect(outcome).toEqual({ kind: "not-offered", queueEvidence: { kind: "unverifiable" } });
+		expect(outcome).toEqual({
+			kind: "not-offered",
+			queueEvidence: {
+				kind: "unverifiable",
+				overlap: { reason: "ambiguous-identity", rawRequestInvoked: true },
+			},
+		});
 		expect(rawRequest.mock.calls.map((call) => call[2]?.method)).toEqual(["GET", "GET"]);
 		expect(f.mark).toHaveBeenLastCalledWith(
 			expect.objectContaining({

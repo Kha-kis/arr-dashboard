@@ -78,36 +78,53 @@ export function readSonarrSeasonSearchReceipt(
 
 const MAX_RECEIPT_BYTES = 16 * 1024;
 
+export type SonarrResponseFailure =
+	| "http-status"
+	| "missing-body"
+	| "deadline"
+	| "byte-limit"
+	| "invalid-body"
+	| "body-read";
+
 export async function readBoundedHuntSonarrResponse(
 	response: Response,
 	status: number,
 	deadline: number,
 	maxBytes: number,
+	observation?: { failure?: SonarrResponseFailure },
 ): Promise<unknown> {
+	const unavailable = (failure: SonarrResponseFailure) => {
+		if (observation) observation.failure = failure;
+		return null;
+	};
 	if (response.status !== status || !response.body) {
 		void response.body?.cancel().catch(() => {});
-		return null;
+		return unavailable(response.status !== status ? "http-status" : "missing-body");
 	}
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	let bytes = 0;
 	let text = "";
 	let finished = false;
+	let readFailure: SonarrResponseFailure = "body-read";
 	try {
 		while (performance.now() < deadline) {
+			readFailure = "body-read";
 			const { done, value } = await reader.read();
 			if (done) {
 				finished = true;
 				break;
 			}
 			bytes += value.byteLength;
-			if (bytes > maxBytes) return null;
+			if (bytes > maxBytes) return unavailable("byte-limit");
+			readFailure = "invalid-body";
 			text += decoder.decode(value, { stream: true });
 		}
-		if (!finished || performance.now() >= deadline) return null;
+		if (!finished || performance.now() >= deadline) return unavailable("deadline");
+		readFailure = "invalid-body";
 		return JSON.parse(text + decoder.decode());
 	} catch {
-		return null;
+		return unavailable(readFailure);
 	} finally {
 		if (!finished) void reader.cancel().catch(() => {});
 		reader.releaseLock();

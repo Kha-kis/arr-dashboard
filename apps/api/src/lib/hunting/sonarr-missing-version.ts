@@ -2,6 +2,10 @@
 export const STOCK_SONARR_V5_VERSION = "5.0.0.3041";
 export const SUPPORTED_SONARR_MISSING_VERSIONS = [STOCK_SONARR_V5_VERSION, "5.0.0.3119"] as const;
 
-export function isSupportedSonarrMissingVersion(version: string): boolean {
+export type SupportedSonarrMissingVersion = (typeof SUPPORTED_SONARR_MISSING_VERSIONS)[number];
+
+export function isSupportedSonarrMissingVersion(
+	version: string,
+): version is SupportedSonarrMissingVersion {
 	return SUPPORTED_SONARR_MISSING_VERSIONS.some((supported) => version === supported);
 }
