@@ -23,6 +23,55 @@ const boundary = {
 };
 
 describe("bounded retention failure boundary", () => {
+	it("preserves a direct SQLite cause when the first read fails before a writer", async () => {
+		const error = new Error("synthetic-private-query", {
+			cause: { originalCode: "SQLITE_BUSY", message: "synthetic-private-driver" },
+		});
+		const findMany = vi.fn().mockRejectedValue(error);
+		const transaction = vi.fn();
+		const prisma = {
+			providerNativeInventoryRun: { findMany },
+			$transaction: transaction,
+		} as unknown as PrismaClient;
+
+		await expect(pruneNativeInventoryRetentionSlice(prisma, input.cutoff)).rejects.toBe(error);
+		expect(findMany).toHaveBeenCalledOnce();
+		expect(transaction).not.toHaveBeenCalled();
+		const message = {
+			status: "failed",
+			failurePhase: "retention",
+			failureCode: nativeInventoryRetentionFailureCode(error),
+			retentionBoundary: nativeInventoryRetentionDiagnosticsFrom(error).retentionBoundary,
+		};
+		expect(parseNativeInventoryRetentionWorkerResult(structuredClone(message), input)).toEqual({
+			status: "failed",
+			failurePhase: "retention",
+			failureCode: "unknown",
+			retentionBoundary: { ...boundary, operation: "candidate-enumeration" },
+		});
+	});
+
+	it("keeps nested codes authoritative and reads only bounded own data from direct causes", () => {
+		const getter = vi.fn(() => "SQLITE_LOCKED");
+		const direct = { originalCode: "SQLITE_BUSY_SNAPSHOT" };
+		const project = (error: object) => {
+			rememberNativeInventoryRetentionBoundary(error, "candidate-enumeration", false);
+			return nativeInventoryRetentionDiagnosticsFrom(error).retentionBoundary?.nativeCode;
+		};
+		expect(project({ cause: direct })).toBe("SQLITE_BUSY_SNAPSHOT");
+		expect(project({ cause: { originalCode: "SQLITE_LOCKED" } })).toBe("SQLITE_LOCKED");
+		const meta = { driverAdapterError: { cause: { originalCode: "SQLITE_BUSY" } } };
+		expect(project({ meta, cause: direct })).toBe("SQLITE_BUSY");
+		expect(project({ cause: { originalCode: "synthetic-private" } })).toBe("unknown");
+		expect(project(Object.create({ cause: direct }))).toBe("unknown");
+		expect(project({ cause: Object.create(direct) })).toBe("unknown");
+		expect(project(Object.defineProperty({}, "cause", { get: getter }))).toBe("unknown");
+		expect(project({ cause: Object.defineProperty({}, "originalCode", { get: getter }) })).toBe(
+			"unknown",
+		);
+		expect(getter).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		{ selectionFails: true, operation: "candidate-enumeration" },
 		{ selectionFails: false, operation: "candidate-metadata-read" },

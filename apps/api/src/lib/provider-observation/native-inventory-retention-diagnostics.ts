@@ -64,7 +64,7 @@ export type NativeInventoryRetentionBoundary = {
 };
 const retentionBoundaries = new WeakMap<object, NativeInventoryRetentionBoundary>();
 
-/** Never read an accessor, inherited property, error message or cause. */
+/** Inspect only the requested own data property, without invoking getters. */
 function ownData(value: unknown, key: string): unknown {
 	try {
 		if (typeof value !== "object" || value === null) return undefined;
@@ -83,10 +83,13 @@ export function rememberNativeInventoryRetentionBoundary(
 	retryObserved = false,
 ): void {
 	if (typeof error !== "object" || error === null) return;
-	const nativeCode = ownData(
+	const adapterCode = ownData(
 		ownData(ownData(ownData(error, "meta"), "driverAdapterError"), "cause"),
 		"originalCode",
 	);
+	// A runtime read can fail before Prisma wraps the driver's cause in metadata.
+	const nativeCode =
+		adapterCode === undefined ? ownData(ownData(error, "cause"), "originalCode") : adapterCode;
 	retentionBoundaries.set(error, {
 		operation,
 		transactionEntered,
