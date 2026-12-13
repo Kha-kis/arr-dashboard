@@ -5,28 +5,29 @@
  * API key decryption, and error handling.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import {
+	NetworkError,
+	NotFoundError,
+	ProwlarrClient,
+	RadarrClient,
+	SonarrClient,
+	TimeoutError,
+	UnauthorizedError,
+	ValidationError,
+} from "arr-sdk";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServiceType } from "../../../lib/prisma.js";
+import { Encryptor } from "../../auth/encryption.js";
 import {
 	ArrClientFactory,
 	ArrError,
 	arrErrorToHttpStatus,
 	arrErrorToResponse,
+	type ClientInstanceData,
 	isArrError,
 	isNotFoundError,
-	type ClientInstanceData,
+	type RawArrRequestFailureObservation,
 } from "../client-factory.js";
-import {
-	SonarrClient,
-	RadarrClient,
-	ProwlarrClient,
-	NotFoundError,
-	UnauthorizedError,
-	ValidationError,
-	TimeoutError,
-	NetworkError,
-} from "arr-sdk";
-import { Encryptor } from "../../auth/encryption.js";
 
 // Mock the arr-sdk module to match actual SDK signatures
 vi.mock("arr-sdk", () => {
@@ -157,6 +158,43 @@ describe("ArrClientFactory - raw request redirect policy", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+
+	it.each([
+		["request-setup", new Error("synthetic setup failure"), 0],
+		["transport", new TypeError("synthetic transport failure"), 1],
+		["transport-timeout", new DOMException("synthetic timeout", "TimeoutError"), 1],
+	] as const)(
+		"observes %s without repeating or replacing a failed request",
+		async (reason, error, calls) => {
+			const fetch = vi.fn().mockRejectedValue(error);
+			vi.stubGlobal("fetch", fetch);
+			try {
+				const encryptor = createMockEncryptor();
+				if (reason === "request-setup")
+					vi.mocked(encryptor.decrypt).mockImplementation(() => {
+						throw error;
+					});
+				const factory = new ArrClientFactory(encryptor);
+				const failureObservation: RawArrRequestFailureObservation = {};
+				const request = factory.rawRequest(createMockInstance("SONARR"), "/synthetic", {
+					method: "GET",
+					redirect: "error",
+					failureObservation,
+				});
+				const message =
+					reason === "request-setup"
+						? /Failed to decrypt API key/
+						: reason === "transport-timeout"
+							? /timed out/
+							: /Network request/;
+				await expect(request).rejects.toThrow(message);
+				expect(fetch).toHaveBeenCalledTimes(calls);
+				expect(failureObservation).toEqual({ reason });
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		},
+	);
 
 	it("leaves existing raw-request redirect defaults unchanged", async () => {
 		const fetch = vi.fn().mockResolvedValue(new Response("synthetic"));

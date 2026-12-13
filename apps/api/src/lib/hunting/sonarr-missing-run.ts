@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import type { ArrClientFactory } from "../arr/client-factory.js";
+import type { ArrClientFactory, RawArrRequestFailureObservation } from "../arr/client-factory.js";
 import {
 	assertRestoreRuntimeOperation,
 	requireRestoreRuntimeDestination,
@@ -46,6 +46,8 @@ import {
 import {
 	readBoundedSonarrMissingSelection,
 	readFreshMonitoredMissingScope,
+	type ScopedWantedReadObservation,
+	type SonarrMissingSelectionObservation,
 } from "./wanted-coverage.js";
 
 type EligibleSeason = Readonly<{ candidate: SonarrSeasonCandidate; position: number }>;
@@ -209,6 +211,7 @@ type SonarrMissingRefusal =
 			stage: "discovery" | "scoped-series";
 			reason: "read-unavailable";
 			providerVersion?: SupportedSonarrMissingVersion;
+			scopedWanted?: ScopedWantedReadObservation;
 	  }
 	| (OverlapObservation & {
 			stage: "overlap-queue";
@@ -320,34 +323,57 @@ export async function executeScopedSonarrMissing(
 			);
 			const authority = { ...baseAuthority, budgetResetAtMs, entryDeadline };
 			const discovery = await readSonarrMissingCursor(prisma, authority);
-			const scopeObservation: { providerVersion?: SupportedSonarrMissingVersion } = {};
+			const scopeObservation: SonarrMissingSelectionObservation = {};
 			let firstReadReason: FirstStatusFailure = "local-deadline";
-			const readProvider = async (path: string, remaining: number) => {
+			const readProvider = async (
+				path: string,
+				remaining: number,
+				observation?: ScopedWantedReadObservation,
+			) => {
 				const firstRead = calls === 0;
 				const readDeadline = Math.min(entryDeadline, performance.now() + remaining);
 				if (firstRead) firstReadReason = "read-admission";
+				if (observation) observation.reason = "read-admission";
 				const read = await reserveSonarrMissingRead(
 					prisma,
 					{ ...authority, operationDeadline: readDeadline },
 					budgetResetAtMs,
 				);
 				if (firstRead) firstReadReason = "runtime";
+				if (observation) observation.reason = "runtime";
 				await assertRestoreRuntimeOperation(restoreRuntime);
 				if (firstRead) firstReadReason = "local-deadline";
+				if (observation) observation.reason = "local-deadline";
 				const timeout = Math.floor(readDeadline - performance.now());
 				if (timeout < 1) throw new Error("Sonarr Missing scope deadline elapsed");
 				if (!canEnterSonarrMissingTransport(authority, budgetResetAtMs)) {
 					if (firstRead) firstReadReason = "local-entry-gate";
+					if (observation) observation.reason = "local-entry-gate";
 					throw new Error("Sonarr Missing scope deadline elapsed");
 				}
 				if (firstRead) firstReadReason = "request-rejected";
-				const response = await rawRequest(read.instance, path, {
-					method: "GET",
-					redirect: "error",
-					timeout,
-				});
-				if (firstRead) firstReadReason = response.ok ? "response-unusable" : "http-status";
-				return response;
+				if (observation) {
+					observation.reason = "request-rejected";
+					observation.rawRequestInvoked = true;
+				}
+				const failureObservation: RawArrRequestFailureObservation | undefined = observation
+					? {}
+					: undefined;
+				try {
+					const response = await rawRequest(read.instance, path, {
+						method: "GET",
+						redirect: "error",
+						timeout,
+						...(failureObservation ? { failureObservation } : {}),
+					});
+					if (firstRead) firstReadReason = response.ok ? "response-unusable" : "http-status";
+					return response;
+				} catch (error) {
+					if (observation && failureObservation?.reason) {
+						observation.reason = failureObservation.reason;
+					}
+					throw error;
+				}
 			};
 			const coverage = await readBoundedSonarrMissingSelection(
 				readProvider,
