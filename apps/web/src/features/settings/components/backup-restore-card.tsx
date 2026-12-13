@@ -102,7 +102,7 @@ export const BackupRestoreCard = ({
 					failure.category === "restore-rate-limited"
 						? `Restore request was rate limited before publication. Wait up to ${failure.retryAfterSeconds} seconds, then select the backup and confirm again.`
 						: failure.category === "invalid-backup"
-							? "Backup or password was rejected before publication. Select the backup and enter its password again."
+							? "Backup or password was rejected before publication. Check the file and password. Older backups may lack required settings. If available, select a newer backup."
 							: "Restore was rejected before publication because another operation is active. Wait for it to finish before a new confirmed request.",
 				);
 			}
