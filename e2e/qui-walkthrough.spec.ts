@@ -6,9 +6,8 @@
  * filter→pagination flow, modal open/close, badge visibility,
  * and the perf regression that the per-card polling has been removed.
  *
- * CI fixture strategy: the dropdown only renders when `hasQui` is true
- * (a qui ServiceInstance exists in the user's serviceLookup) AND
- * `torrentStateCounts` has at least one non-`none` value. The CI auth
+ * CI fixture strategy: an enabled qUI service can show the dropdown before
+ * the Library response makes the torrent observation and counts available. The CI auth
  * setup creates a fresh user with no services configured — so we use
  * Playwright's network mocking to intercept `/api/services` (inject a
  * qui instance) and `/api/library*` (inject realistic torrentStateCounts
@@ -19,19 +18,16 @@
  * because the real responses already include qui data.
  */
 
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 
-/**
- * Locator for the Torrent state dropdown — Phase 2.1 added this. Identified
- * by uniquely-shaped option values (`value="seeding"` and `value="stalled_dl"`)
- * that no other dropdown on the page uses.
- */
 function torrentStateSelect(page: Page) {
-	return page
-		.locator("select")
-		.filter({ has: page.locator('option[value="seeding"]') })
-		.filter({ has: page.locator('option[value="stalled_dl"]') })
-		.first();
+	return page.getByRole("combobox", { name: "Torrent state", exact: true });
+}
+
+async function expectTorrentStateCounts(dropdown: Locator) {
+	await expect(dropdown).toBeEnabled();
+	await expect(dropdown.locator('option[value="all"]')).toHaveText("All torrent states (7)");
+	await expect(dropdown.locator('option[value="seeding"]')).toHaveText("Seeding (3)");
 }
 
 /**
@@ -238,10 +234,7 @@ function buildMockLibraryItems(): MockLibraryItem[] {
 	];
 }
 
-async function gotoLibrary(
-	page: Page,
-	options: { includeQuiObservationStatus?: boolean } = {},
-) {
+async function gotoLibrary(page: Page, options: { includeQuiObservationStatus?: boolean } = {}) {
 	// Set up qui-data mocks BEFORE navigating — Playwright's page.route
 	// matchers must be installed before the page makes the requests.
 	await setupQuiMocks(page, options);
@@ -250,9 +243,7 @@ async function gotoLibrary(
 	await expect(page.getByRole("heading", { name: /your collection|library/i }).first()).toBeVisible(
 		{ timeout: 15_000 },
 	);
-	// Then wait for the Torrent state dropdown to render — counts come from
-	// the page-level /library response and gate the dropdown's visibility.
-	// Without this wait, fast tests race the count fetch.
+	// Attachment also holds for the disabled control in the missing-observation case.
 	await expect(torrentStateSelect(page)).toBeAttached({ timeout: 15_000 });
 }
 
@@ -264,16 +255,7 @@ test.describe("qui walkthrough — filter dropdown gating + counts", () => {
 
 	test("dropdown options include count suffixes in `(N)` format", async ({ page }) => {
 		await gotoLibrary(page);
-		const dropdown = torrentStateSelect(page);
-		const optionTexts = await dropdown.locator("option").allTextContents();
-		const torrentStateOptions = optionTexts.filter((t) =>
-			/Seeding|Stalled|Downloading|No available qUI data/i.test(t),
-		);
-		const hasCounts = torrentStateOptions.some((t) => /\(\d+\)/.test(t));
-		expect(
-			hasCounts,
-			`expected count suffix in at least one option. Got: ${torrentStateOptions.join(" | ")}`,
-		).toBe(true);
+		await expectTorrentStateCounts(torrentStateSelect(page));
 	});
 
 	test('"No available qUI data" option is present (renamed from "No qui data")', async ({
@@ -288,10 +270,14 @@ test.describe("qui walkthrough — filter dropdown gating + counts", () => {
 	});
 });
 
-test("missing qUI observation status keeps filters disabled and hides torrent badges", async ({ page }) => {
+test("missing qUI observation status keeps filters disabled and hides torrent badges", async ({
+	page,
+}) => {
 	await gotoLibrary(page, { includeQuiObservationStatus: false });
 	await expect(page.getByRole("heading", { name: "Mock Show 1", exact: true })).toBeVisible();
-	await expect(torrentStateSelect(page)).toBeDisabled();
+	const dropdown = torrentStateSelect(page);
+	await expect(dropdown).toBeDisabled();
+	await expect(dropdown.locator('option[value="all"]')).toHaveText("All torrent states");
 	await expect(page.locator('[aria-label*="Torrent:"]')).toHaveCount(0);
 });
 
@@ -300,30 +286,33 @@ test.describe("qui walkthrough — filter behavior", () => {
 		await gotoLibrary(page);
 		const dropdown = torrentStateSelect(page);
 
-		// Capture the All count from the option label, e.g. "All torrent states (2112)"
-		const allText = (await dropdown.locator('option[value="all"]').textContent()) ?? "";
-		const allMatch = allText.match(/\((\d+)\)/);
-		const allCount = allMatch ? Number.parseInt(allMatch[1]!, 10) : 0;
-		expect(
-			allCount,
-			"expected non-zero library size for the test to be meaningful",
-		).toBeGreaterThan(0);
+		await expectTorrentStateCounts(dropdown);
 
-		// Capture the Seeding count
-		const seedingText = (await dropdown.locator('option[value="seeding"]').textContent()) ?? "";
-		const seedingMatch = seedingText.match(/\((\d+)\)/);
-		const seedingCount = seedingMatch ? Number.parseInt(seedingMatch[1]!, 10) : -1;
-		expect(
-			seedingCount,
-			`expected Seeding option with count. Got: "${seedingText}"`,
-		).toBeGreaterThanOrEqual(0);
+		const cards = page.getByRole("heading", { level: 3, name: /^Mock Show \d+$/ });
+		await expect(cards).toHaveText([
+			"Mock Show 1",
+			"Mock Show 2",
+			"Mock Show 3",
+			"Mock Show 4",
+			"Mock Show 5",
+			"Mock Show 6",
+			"Mock Show 7",
+		]);
 
-		// Filter and verify the page reacts (refetch + re-render)
-		await dropdown.selectOption("seeding");
-		await page.waitForTimeout(1500);
-
-		// The select should now show "seeding" as its value
+		await Promise.all([
+			page.waitForResponse((response) => {
+				const url = new URL(response.url());
+				return (
+					response.ok() &&
+					response.request().method() === "GET" &&
+					url.pathname === "/api/library" &&
+					url.searchParams.get("torrentState") === "seeding"
+				);
+			}),
+			dropdown.selectOption("seeding"),
+		]);
 		await expect(dropdown).toHaveValue("seeding");
+		await expect(cards).toHaveText(["Mock Show 1", "Mock Show 2", "Mock Show 3"]);
 	});
 });
 
