@@ -133,6 +133,46 @@ it("requires an explicit destructive-account/session confirmation before submiss
 });
 
 describe.each(["upload", "stored"] as const)("real %s Restore form", (selection) => {
+	it.each([400, 409])(
+		"explains possible missing settings after invalid-backup %i",
+		async (status) => {
+			const posts: string[] = [];
+			vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+				if (options.method !== "POST") return backupReadResponse(url);
+				posts.push(url);
+				return response({ error: "Restore request rejected", category: "invalid-backup" }, status);
+			});
+			show({ tab: true });
+			if (selection === "upload") selectUpload();
+			else
+				fireEvent.click(await screen.findByRole("button", { name: "Select backup for restore" }));
+			fireEvent.change(screen.getByLabelText("Backup password (optional)"), {
+				target: { value: "synthetic-password" },
+			});
+			confirm();
+			fireEvent.click(screen.getByRole("button", { name: "Restore backup" }));
+
+			const alert = await screen.findByRole("alert");
+			expect(alert).toHaveTextContent(/older backups may lack required settings/i);
+			expect(alert).toHaveTextContent(/check the file and password/i);
+			expect(alert).toHaveTextContent(/if available, select a newer backup/i);
+			expect(alert).not.toHaveTextContent(/synthetic-password|synthetic-(private-)?backup/i);
+			expect(screen.queryByText("Stored backup selected")).not.toBeInTheDocument();
+			expect(screen.getByLabelText("Encrypted backup file")).toHaveValue("");
+			expect(screen.getByLabelText("Backup password (optional)")).toHaveValue("");
+			expect(screen.getByRole("checkbox", { name: /replace accounts/i })).not.toBeChecked();
+			expect(screen.getByRole("button", { name: "Restore backup" })).toBeDisabled();
+			if (selection === "upload") selectUpload();
+			else
+				fireEvent.click(await screen.findByRole("button", { name: "Select backup for restore" }));
+			expect(screen.queryByText(/older backups/i)).not.toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Restore backup" })).toBeDisabled();
+			expect(posts).toEqual([
+				selection === "upload" ? "/api/backup/restore" : "/api/backup/restore-from-file",
+			]);
+		},
+	);
+
 	it("sends only selected input once, clears the password and does not offer an ordinary terminal retry", async () => {
 		let posts = 0;
 		const cleared = vi.fn();
@@ -239,6 +279,7 @@ it("shows rate-limit wait/reselect guidance without ending the account session o
 	fireEvent.click(screen.getByRole("button", { name: "Restore backup" }));
 	await screen.findByText(/restore request was rate limited before publication/i);
 	expect(screen.getByRole("alert")).toHaveTextContent(/wait up to 300 seconds/i);
+	expect(screen.getByRole("alert")).not.toHaveTextContent(/older backups/i);
 	expect(screen.getByText("synthetic-old-cache")).toBeInTheDocument();
 	expect(client.getQueryData(authKeys.currentUser)).not.toBeNull();
 	expect(getPendingUnauthorizedRevision()).toBe(0);
@@ -288,12 +329,14 @@ it.each([
 		confirm();
 		fireEvent.click(screen.getByRole("button", { name: "Restore backup" }));
 		await waitFor(() => expect(screen.queryByText("synthetic-old-cache")).not.toBeInTheDocument());
+		expect(screen.queryByText(/older backups/i)).not.toBeInTheDocument();
 		expect(client.getQueryData(["synthetic-library"])).toBeUndefined();
 		expect(client.getQueryData(authKeys.currentUser)).toBeNull();
 		unmount();
 		show();
 		if (status === 200) await screen.findByText(/restore committed/i);
 		else await screen.findByText(/may have committed|may already have committed/i);
+		expect(screen.queryByText(/older backups/i)).not.toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "Restore backup" })).toBeDisabled();
 		expect(screen.queryByText(/synthetic-private-transport/)).not.toBeInTheDocument();
 		expect(posts).toBe(1);
