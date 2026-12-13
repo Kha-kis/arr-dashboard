@@ -544,7 +544,7 @@ export class BackupService {
 		// 13. Create backup info (excluding internal path from public response)
 		const backupInfo: BackupFileInfo = {
 			id: generateBackupId(backupPath),
-			filename,
+			filename: path.basename(backupPath),
 			type,
 			timestamp,
 			size: stats.size,
