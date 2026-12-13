@@ -26,8 +26,14 @@ describe("manual backup creation identity", () => {
 
 	beforeEach(async () => {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "backup-created-filename-"));
-		const secretsPath = path.join(directory, "secrets.json");
-		manualDir = path.join(directory, "backups", "manual");
+	});
+
+	async function setup(directoryName = "arrdata") {
+		if (!directory) throw new Error("Missing synthetic temporary directory");
+		const dataDir = path.join(directory, directoryName);
+		await fs.mkdir(dataDir);
+		const secretsPath = path.join(dataDir, "secrets.json");
+		manualDir = path.join(dataDir, "backups", "manual");
 		await fs.writeFile(
 			secretsPath,
 			JSON.stringify({
@@ -48,11 +54,11 @@ describe("manual backup creation identity", () => {
 		app = Fastify();
 		app.decorate("prisma", prisma);
 		app.decorate("config", {
-			DATABASE_URL: `file:${path.join(directory, "unused.db")}`,
+			DATABASE_URL: `file:${path.join(dataDir, "unused.db")}`,
 		} as FastifyInstance["config"]);
 		app.decorate("secretsSynchronized", true);
 		await app.register(registerBackupRoutes, { prefix: "/api/backup" });
-	});
+	}
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -72,12 +78,16 @@ describe("manual backup creation identity", () => {
 		return app;
 	}
 
-	async function create() {
-		const response = await server().inject({
+	function requestCreate() {
+		return server().inject({
 			method: "POST",
 			url: "/api/backup/create",
 			payload: {},
 		});
+	}
+
+	async function create() {
+		const response = await requestCreate();
 		expect(response.statusCode).toBe(200);
 		return response.json<BackupFileInfo>();
 	}
@@ -106,27 +116,54 @@ describe("manual backup creation identity", () => {
 	}
 
 	it("returns the saved timestamp name, ID and size without a collision", async () => {
+		await setup();
 		const created = await create();
 		expect(created.filename).toBe(FILE_NAME);
 		await checkSavedArchive(created, FIRST);
 	});
 
-	it("returns the suffixed archive identity after a timestamp collision and preserves the first archive", async () => {
-		const first = await create();
-		const firstBytes = await fs.readFile(path.join(manualDir, first.filename));
-		exportDatabase.mockResolvedValueOnce(SECOND);
+	it.each(["arrdata", "arrdata.json.local"])(
+		"keeps collision retries in the original backup directory under %s",
+		async (directoryName) => {
+			await setup(directoryName);
+			const write = vi.spyOn(fs, "writeFile");
+			const first = await create();
+			const firstBytes = await fs.readFile(path.join(manualDir, first.filename));
+			exportDatabase.mockResolvedValueOnce(SECOND);
 
-		const second = await create();
-		expect(second.id).not.toBe(first.id);
-		expect(second.size).toBeGreaterThan(first.size);
-		expect(await fs.readFile(path.join(manualDir, first.filename))).toEqual(firstBytes);
-		expect(await checkSavedArchive(first, FIRST)).toEqual(firstBytes);
-		await checkSavedArchive(second, SECOND);
-		expect(second.filename).toMatch(
-			/^arr-dashboard-backup-2026-01-02T03-04-05-678Z-[0-9a-f]{8}\.json$/,
-		);
-		expect((await fs.readdir(manualDir)).sort()).toEqual([first.filename, second.filename].sort());
-	});
+			const response = await requestCreate();
+			const writes = await Promise.allSettled(write.mock.results.map(({ value }) => value));
+			expect(await fs.readFile(path.join(manualDir, first.filename))).toEqual(firstBytes);
+			for (const [, , options] of write.mock.calls) {
+				expect(options).toMatchObject({ flag: "wx", mode: 0o600 });
+			}
+			expect({
+				status: response.statusCode,
+				originalDirectory: write.mock.calls.map(
+					([filename]) => path.dirname(String(filename)) === manualDir,
+				),
+				outcomes: writes.map((outcome) =>
+					outcome.status === "rejected" ? outcome.reason.code : outcome.status,
+				),
+			}).toEqual({
+				status: 200,
+				originalDirectory: [true, true, true],
+				outcomes: ["fulfilled", "EEXIST", "fulfilled"],
+			});
+
+			const second = response.json<BackupFileInfo>();
+			expect(second.id).not.toBe(first.id);
+			expect(second.size).toBeGreaterThan(first.size);
+			expect(await checkSavedArchive(first, FIRST)).toEqual(firstBytes);
+			await checkSavedArchive(second, SECOND);
+			expect(second.filename).toMatch(
+				/^arr-dashboard-backup-2026-01-02T03-04-05-678Z-[0-9a-f]{8}\.json$/,
+			);
+			expect((await fs.readdir(manualDir)).sort()).toEqual(
+				[first.filename, second.filename].sort(),
+			);
+		},
+	);
 
 	it.each([
 		["EEXIST", 5],
@@ -134,6 +171,7 @@ describe("manual backup creation identity", () => {
 	] as const)(
 		"propagates %s after %i exclusive write attempt(s) without publishing a backup",
 		async (code, attempts) => {
+			await setup();
 			const first = await service.createBackup("2.25.4");
 			const priorBytes = await fs.readFile(path.join(manualDir, first.filename));
 			const error = Object.assign(new Error("Synthetic write failure"), { code });
@@ -141,7 +179,8 @@ describe("manual backup creation identity", () => {
 
 			await expect(service.createBackup("2.25.4")).rejects.toBe(error);
 			expect(write).toHaveBeenCalledTimes(attempts);
-			for (const [, , options] of write.mock.calls) {
+			for (const [filename, , options] of write.mock.calls) {
+				expect(path.dirname(String(filename))).toBe(manualDir);
 				expect(options).toMatchObject({ flag: "wx", mode: 0o600 });
 			}
 			expect(await fs.readdir(manualDir)).toEqual([first.filename]);
