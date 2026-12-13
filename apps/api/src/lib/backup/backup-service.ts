@@ -18,6 +18,7 @@
  */
 
 import crypto from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -39,17 +40,17 @@ import {
 	parseTimestampFromFilename,
 	readSecrets,
 } from "./backup-file-utils.js";
-import { BACKUP_VERSION } from "./backup-validation.js";
 import {
 	MAX_STORED_RESTORE_ENVELOPE_BYTES,
 	readStoredRestoreEnvelope,
 } from "./backup-restore-input.js";
 import {
-	prepareRestoreData,
-	RestorePreparationError,
 	type PreparedRestoreData,
+	prepareRestoreData,
 	type RestoreDestinationContext,
+	RestorePreparationError,
 } from "./backup-restore-preparation.js";
+import { BACKUP_VERSION } from "./backup-validation.js";
 
 const log = loggers.backup;
 
@@ -59,6 +60,35 @@ const RECOMMENDED_MAX_BACKUP_SIZE_MB = 100; // 100 MB recommended limit for back
 const WARNING_BACKUP_SIZE_MB = 50; // Log warning when backup exceeds this size
 
 type BackupType = "manual" | "scheduled" | "update";
+
+/** An incomplete scan cannot establish absence or authorize a deletion. */
+class BackupScanError extends Error {
+	constructor() {
+		super("Backup storage is unavailable");
+	}
+}
+
+function newestFirst(a: BackupFileInfo, b: BackupFileInfo) {
+	return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
+}
+
+/** Use the same stable ordering for initial selection and each fresh deletion decision. */
+export function scheduledRetentionPlan(backups: readonly BackupFileInfo[], retentionCount: number) {
+	// Restored settings can exceed the upper limit on settings updates.
+	if (!Number.isInteger(retentionCount) || retentionCount < 1) {
+		throw new Error("Invalid scheduled backup retention count");
+	}
+	if (new Set(backups.map((backup) => backup.id)).size !== backups.length) {
+		throw new BackupScanError();
+	}
+	const scheduled = backups.filter((backup) => backup.type === "scheduled").sort(newestFirst);
+	return { totalScheduled: scheduled.length, toDelete: scheduled.slice(retentionCount) };
+}
+
+function absentIfMissing(error: unknown): undefined {
+	if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+	throw error;
+}
 
 type CreateBackupOptions = {
 	includeTrashBackups?: boolean;
@@ -558,8 +588,8 @@ export class BackupService {
 	 * List all backups from filesystem
 	 * Returns public BackupFileInfo without internal path
 	 */
-	async listBackups(): Promise<BackupFileInfo[]> {
-		const internalBackups = await this.listBackupsInternal();
+	async listBackups(purpose: "read" | "retention" = "read"): Promise<BackupFileInfo[]> {
+		const internalBackups = await this.listBackupsInternal(purpose);
 
 		// Strip internal path field from public response
 		return internalBackups.map(({ path, ...publicInfo }) => publicInfo);
@@ -568,23 +598,44 @@ export class BackupService {
 	/**
 	 * List all backups with internal path information (server-side only)
 	 */
-	private async listBackupsInternal(): Promise<BackupFileInfoInternal[]> {
-		await ensureBackupsDirectory(this.backupsDir);
-
+	private async listBackupsInternal(
+		purpose: "read" | "retention" | "delete",
+	): Promise<BackupFileInfoInternal[]> {
 		const backups: BackupFileInfoInternal[] = [];
 		const types: BackupType[] = ["manual", "scheduled", "update"];
+		const directories = new Map<string, BigIntStats>();
 
-		for (const type of types) {
-			const typeDir = path.join(this.backupsDir, type);
+		try {
+			await ensureBackupsDirectory(this.backupsDir);
+			directories.set(this.backupsDir, await fs.stat(this.backupsDir, { bigint: true }));
+			for (const type of types) {
+				const typeDir = path.join(this.backupsDir, type);
+				const entry = await fs.lstat(typeDir, { bigint: true }).catch(absentIfMissing);
+				if (!entry) continue; // This optional type may never have been written.
+				// Match the writer's directory resolution. A dangling alias is not an absent type.
+				const before = entry.isSymbolicLink() ? await fs.stat(typeDir, { bigint: true }) : entry;
+				if (!before.isDirectory()) throw new BackupScanError();
+				if (purpose !== "read") {
+					// Two names for one directory cannot establish scheduled-only ownership.
+					for (const other of directories.values()) {
+						if (other.dev === before.dev && other.ino === before.ino) throw new BackupScanError();
+					}
+				}
+				directories.set(typeDir, before);
 
-			try {
 				const files = await fs.readdir(typeDir);
 
 				for (const filename of files) {
 					if (!filename.endsWith(".json")) continue;
 
 					const backupPath = path.join(typeDir, filename);
-					const stats = await fs.stat(backupPath);
+					// Only regular archives qualify. Keep number-valued mtime rounding for
+					// legacy names, where fractional milliseconds can change retention order.
+					const stats = await fs.lstat(backupPath).catch(absentIfMissing);
+					if (!stats?.isFile()) {
+						if (purpose === "read") continue;
+						throw new BackupScanError();
+					}
 
 					// Parse timestamp from filename instead of decrypting the file
 					const timestamp = parseTimestampFromFilename(filename, stats.mtime);
@@ -598,13 +649,29 @@ export class BackupService {
 						path: backupPath,
 					});
 				}
-			} catch (_error) {
-				// Type directory doesn't exist yet, skip
 			}
+
+			// Validate even a parent whose last entry disappeared. For mutation,
+			// also refuse a directory changed after an earlier entry was inspected.
+			for (const [directory, before] of directories) {
+				const after = await fs.stat(directory, { bigint: true });
+				if (
+					!after.isDirectory() ||
+					before.dev !== after.dev ||
+					before.ino !== after.ino ||
+					(purpose !== "read" &&
+						(before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs))
+				) {
+					throw new BackupScanError();
+				}
+			}
+		} catch {
+			// Filesystem errors can include private absolute paths.
+			throw new BackupScanError();
 		}
 
 		// Sort by timestamp descending (newest first)
-		backups.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+		backups.sort(newestFirst);
 
 		return backups;
 	}
@@ -621,17 +688,28 @@ export class BackupService {
 	 * Get a specific backup by ID with internal path (server-side only)
 	 */
 	async getBackupByIdInternal(id: string): Promise<BackupFileInfoInternal | null> {
-		const backups = await this.listBackupsInternal();
+		const backups = await this.listBackupsInternal("read");
 		return backups.find((b) => b.id === id) || null;
 	}
 
 	/**
 	 * Delete a backup by ID
 	 */
-	async deleteBackup(id: string): Promise<void> {
-		const backup = await this.getBackupByIdInternal(id);
+	async deleteBackup(id: string, retention?: { retentionCount: number }): Promise<void> {
+		const backups = await this.listBackupsInternal("delete");
+		const [backup, duplicate] = backups.filter((entry) => entry.id === id);
+		if (duplicate) throw new BackupScanError();
 		if (!backup) {
 			throw new Error(`Backup with ID ${id} not found`);
+		}
+
+		// A complete scan may now place the selected ID among the newest N.
+		// Authorize only that original target using the scan that supplies its path.
+		if (retention !== undefined) {
+			const { toDelete } = scheduledRetentionPlan(backups, retention.retentionCount);
+			if (!toDelete.includes(backup)) {
+				throw new Error("Backup is no longer eligible for scheduled deletion");
+			}
 		}
 
 		await fs.unlink(backup.path);
