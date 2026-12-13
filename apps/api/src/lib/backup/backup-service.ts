@@ -498,7 +498,8 @@ export class BackupService {
 		const envelopeJson = JSON.stringify(encryptedEnvelope);
 
 		// 9. Generate filename from the captured timestamp.
-		const filename = `arr-dashboard-backup-${timestamp.replace(/[:.]/g, "-")}.json`;
+		const filenameStem = `arr-dashboard-backup-${timestamp.replace(/[:.]/g, "-")}`;
+		const filename = `${filenameStem}.json`;
 
 		// 10. Determine backup path (organized by type)
 		const typeDir = path.join(this.backupsDir, type);
@@ -524,7 +525,7 @@ export class BackupService {
 					attempt < 4
 				) {
 					const suffix = crypto.randomBytes(4).toString("hex");
-					finalPath = backupPath.replace(".json", `-${suffix}.json`);
+					finalPath = path.join(typeDir, `${filenameStem}-${suffix}.json`);
 					attempt++;
 				} else {
 					// Re-throw on other errors or if retries exhausted
