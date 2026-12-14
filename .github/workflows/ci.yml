@@ -176,6 +176,12 @@ jobs:
           TEST_DB: "true"
           TEST_DATABASE_URL: postgresql://arr_backup_test:arr_backup_test@127.0.0.1:5432/arr_backup_test
 
+      - name: Run manual backup create/download on SQLite
+        run: pnpm exec vitest run src/routes/__tests__/backup-create-download.integration.test.ts --reporter=verbose
+        working-directory: apps/api
+        env:
+          TEST_DB: "true"
+
   api-sqlite:
     name: API SQLite (${{ matrix.shardIndex }}/${{ matrix.shardTotal }})
     runs-on: ubuntu-latest
