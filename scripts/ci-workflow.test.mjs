@@ -450,6 +450,22 @@ test("explicit SQLite and PostgreSQL persistence contracts keep their native inp
 	);
 });
 
+test("manual backup create/download runs once with SQLite database tests enabled", () => {
+	const file = "src/routes/__tests__/backup-create-download.integration.test.ts";
+	const steps = jobs["database-contracts"].steps;
+	const matches = steps.filter((item) => item.run?.includes(file));
+	assert.deepEqual(matches, [
+		{
+			name: "Run manual backup create/download on SQLite",
+			run: `pnpm exec vitest run ${file} --reporter=verbose`,
+			"working-directory": "apps/api",
+			env: { TEST_DB: "true" },
+		},
+	]);
+	const postgres = step("database-contracts", "Run backup round-trip contract on PostgreSQL");
+	assert.ok(steps.indexOf(postgres) < steps.indexOf(matches[0]), "preserve PostgreSQL coverage");
+});
+
 test("three Playwright shards consume one build for the checked-out revision", () => {
 	assert.deepEqual(jobs.e2e.strategy, {
 		"fail-fast": false,
