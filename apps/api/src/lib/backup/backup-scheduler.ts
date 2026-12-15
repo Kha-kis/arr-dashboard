@@ -12,7 +12,7 @@ import {
 } from "../scheduler-registry/scheduler-registry.js";
 import { getErrorMessage } from "../utils/error-message.js";
 import { getAppVersion } from "../utils/version.js";
-import { BackupService } from "./backup-service.js";
+import { BackupService, scheduledRetentionPlan } from "./backup-service.js";
 
 const CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 
@@ -251,28 +251,22 @@ export class BackupScheduler {
 	 */
 	private async cleanupOldBackups(retentionCount: number) {
 		try {
-			// Get all scheduled backups
-			const allBackups = await this.backupService.listBackups();
-			const scheduledBackups = allBackups
-				.filter((b) => b.type === "scheduled")
-				.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+			const allBackups = await this.backupService.listBackups("retention");
+			const { totalScheduled, toDelete } = scheduledRetentionPlan(allBackups, retentionCount);
 
-			// Keep only the most recent N backups
-			const backupsToDelete = scheduledBackups.slice(retentionCount);
-
-			if (backupsToDelete.length > 0) {
+			if (toDelete.length > 0) {
 				this.logger.info(
 					{
-						totalScheduled: scheduledBackups.length,
+						totalScheduled,
 						retentionCount,
-						deletingCount: backupsToDelete.length,
+						deletingCount: toDelete.length,
 					},
 					"Cleaning up old scheduled backups",
 				);
 
-				for (const backup of backupsToDelete) {
+				for (const backup of toDelete) {
 					try {
-						await this.backupService.deleteBackup(backup.id);
+						await this.backupService.deleteBackup(backup.id, { retentionCount, selected: backup });
 						this.logger.debug(
 							{ backupId: backup.id, filename: backup.filename },
 							"Deleted old backup",
@@ -280,8 +274,9 @@ export class BackupScheduler {
 					} catch (error) {
 						this.logger.error(
 							{ err: error, backupId: backup.id, filename: backup.filename },
-							"Failed to delete old backup",
+							"Stopped scheduled backup cleanup",
 						);
+						break;
 					}
 				}
 			}
