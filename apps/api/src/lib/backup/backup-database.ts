@@ -158,6 +158,20 @@ export function assertPreparedRestorePublication(
 		// Execution-time ownership and live conservation still run at publication.
 		validateSingletonCollections(value.records);
 		validateRestoreRecords(value.records);
+		if (value.records.libraryCleanupConfig?.length) {
+			// Replacement inserts the archived users, so a live user cannot satisfy this relation.
+			const users = recordsById(value.records.users);
+			for (const config of value.records.libraryCleanupConfig) {
+				if (
+					!config ||
+					typeof config !== "object" ||
+					!("userId" in config) ||
+					typeof config.userId !== "string" ||
+					!users.has(config.userId)
+				)
+					throw new RestorePreparationError("invalid-backup");
+			}
+		}
 		prepareLibraryCleanupApprovals(value.records);
 		prepareLibrarySyncSettings(value.records);
 	} catch {

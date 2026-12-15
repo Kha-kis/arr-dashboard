@@ -43,7 +43,10 @@ const destinationId = "synthetic-destination";
 const source = new Encryptor(sourceKey);
 const date = "2026-10-09T00:00:00.000Z";
 
-async function prepare(version: BackupFormatVersion = "1.3") {
+async function prepare(
+	version: BackupFormatVersion = "1.3",
+	libraryCleanupConfig: Array<{ id: string; userId: string }> = [],
+) {
 	const apiKey = source.encrypt("synthetic-provider-key");
 	const backup: BackupData = {
 		version,
@@ -57,6 +60,13 @@ async function prepare(version: BackupFormatVersion = "1.3") {
 					[],
 				]),
 			),
+			...(version === "1.6" && {
+				searchGrabAttempts: [],
+				searchGrabClaims: [],
+				notificationOutboxEvents: [],
+				notificationOutboxDeliveries: [],
+				libraryCleanupConfig,
+			}),
 			users: [
 				{
 					id: "synthetic-owner",
@@ -104,6 +114,42 @@ describe("Restore publication preflight before maintenance", () => {
 		expect(prepared.records.serviceInstances).toHaveLength(1);
 		expect(prepared.records.sessions).toEqual([]);
 	});
+	it("accepts an archived Library Cleanup owner without changing the configuration", async () => {
+		const config = { id: "cleanup", userId: "synthetic-owner" };
+		const prepared = await prepare("1.6", [config]);
+		expect(() =>
+			databaseOperations.assertPreparedRestorePublication(prepared, destinationId),
+		).not.toThrow();
+		expect(prepared.records.libraryCleanupConfig).toEqual([config]);
+	});
+
+	it("refuses a missing Library Cleanup owner before any database access", async () => {
+		const prepared = await prepare("1.6", [
+			{ id: "cleanup", userId: "synthetic-owner" },
+			{ id: "other-cleanup", userId: "absent-owner" },
+		]);
+		const before = structuredClone(prepared);
+		const accesses: PropertyKey[] = [];
+		type Client = Parameters<typeof databaseOperations.restorePreparedDatabase>[0];
+		const client = new Proxy({} as Client, {
+			get(_target, key) {
+				accesses.push(key);
+				throw new Error("unexpected database access");
+			},
+		});
+		await expect(
+			databaseOperations.restorePreparedDatabase(client, prepared, destinationId),
+		).rejects.toThrow(BackupCompatibilityError);
+		expect.soft(accesses).toEqual([]);
+		const preflight = () =>
+			databaseOperations.assertPreparedRestorePublication(prepared, destinationId);
+		expect(preflight).toThrow(RestorePreparationError);
+		expect(preflight).toThrow(
+			expect.objectContaining({ category: "invalid-backup", message: "invalid-backup" }),
+		);
+		expect(prepared).toEqual(before);
+	});
+
 	it.each(["", "other-destination"])("refuses destination mismatch %j", async (identity) => {
 		const prepared = await prepare();
 		const before = structuredClone(prepared);
