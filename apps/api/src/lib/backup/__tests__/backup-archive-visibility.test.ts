@@ -5,9 +5,11 @@ import type { BackupFileInfo, ListBackupsResponse } from "@arr/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerBackupRoutes } from "../../../routes/backup.js";
+import { withCleanupOperationGuard } from "../../library-cleanup/cleanup-maintenance-gate.js";
 import type { PrismaClient } from "../../prisma.js";
 import { encryptBackupData } from "../backup-crypto.js";
 import { generateBackupId } from "../backup-file-utils.js";
+import { registerBackupMutationGuard } from "../backup-mutation-gate.js";
 import { BackupScheduler } from "../backup-scheduler.js";
 import { BackupService } from "../backup-service.js";
 
@@ -33,6 +35,7 @@ beforeEach(async () => {
 	app.decorate("config", {
 		DATABASE_URL: `file:${path.join(root, "unused.db")}`,
 	} as FastifyInstance["config"]);
+	registerBackupMutationGuard(app);
 	await app.register(registerBackupRoutes, { prefix: "/api/backup" });
 });
 
@@ -259,6 +262,224 @@ function beforePrune(turn: number, change: () => Promise<void>) {
 	});
 }
 
+function signal() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
+
+describe("scheduled deletion eligibility", () => {
+	it.each(["explicit first", "trailing IO", "prune first", "failed prune"] as const)(
+		"orders separate service instances through settlement with %s",
+		async (cut) => {
+			const a = await archive("scheduled", 1);
+			const b = await archive("scheduled", 2);
+			const c = await archive("scheduled", 3);
+			const update = await archive("update", 4);
+			const explicitFirst = cut === "explicit first";
+			const paused = signal();
+			const release = signal();
+			const queued = signal();
+			const debug = vi.spyOn(app.log, "debug");
+			const error = vi.spyOn(app.log, "error");
+			const attempts: string[] = [];
+			const completed: string[] = [];
+			const unlink = fs.unlink;
+			const remove = vi.spyOn(fs, "unlink").mockImplementation(async (file) => {
+				attempts.push(String(file));
+				if (cut !== "trailing IO" && file === (explicitFirst ? c.file : a.file)) {
+					paused.resolve();
+					await release.promise;
+				}
+				if (cut === "failed prune" && file === a.file) throw new Error("synthetic unlink failure");
+				await unlink(file);
+				completed.push(String(file));
+			});
+			// The second update-directory validation follows the fresh scheduled
+			// directory check. The other cuts pause after validation, inside unlink.
+			const stat = fs.stat;
+			let updates = 0;
+			vi.spyOn(fs, "stat").mockImplementation(async (file, options) => {
+				if (cut === "trailing IO" && file === update.directory && ++updates === 2) {
+					paused.resolve();
+					await release.promise;
+				}
+				return stat(file, options);
+			});
+			const scans = vi.spyOn(fs, "mkdir");
+			const original = BackupService.prototype.deleteBackup;
+			const requests = vi
+				.spyOn(BackupService.prototype, "deleteBackup")
+				.mockImplementation(function (this: BackupService, ...args: Parameters<typeof original>) {
+					const pending = original.apply(this, args);
+					if (args[0] === (explicitFirst ? a : c).info.id) queued.resolve();
+					return pending;
+				});
+			const explicit = async () =>
+				app.inject({ method: "DELETE", url: `/api/backup/${c.info.id}` });
+			const prune = () => withCleanupOperationGuard(() => cleanup(2));
+			const first = explicitFirst ? explicit() : prune();
+			await paused.promise;
+			const second = explicitFirst ? prune() : explicit();
+			// Wait for admission only. Never await a queued DELETE while holding its predecessor.
+			await queued.promise;
+			const scansBeforeRelease = scans.mock.calls.length;
+			release.resolve();
+			const [response] = await Promise.all(explicitFirst ? [first, second] : [second, first]);
+			expect(requests.mock.contexts[0]).not.toBe(requests.mock.contexts[1]);
+			expect(requests.mock.calls.map(([id]) => id)).toEqual(
+				(explicitFirst ? [c, a] : [a, c]).map((entry) => entry.info.id),
+			);
+			// Selection and the first caller's lookup only. A waiting caller must rescan after settlement.
+			expect.soft(scansBeforeRelease).toBe(2);
+			expect(response?.statusCode).toBe(200);
+			expect(attempts).toEqual(explicitFirst ? [c.file] : [a.file, c.file]);
+			const stopped = explicitFirst || cut === "failed prune";
+			expect(completed).toEqual(stopped ? [c.file] : [a.file, c.file]);
+			expect(remove.mock.settledResults.map((r) => r.type)).toEqual(
+				explicitFirst ? ["fulfilled"] : [stopped ? "rejected" : "fulfilled", "fulfilled"],
+			);
+			expect(debug).toHaveBeenCalledTimes(stopped ? 0 : 1);
+			expect(error).toHaveBeenCalledTimes(stopped ? 1 : 0);
+			expect((await fs.readdir(a.directory)).sort()).toEqual(
+				stopped ? [a.info.filename, b.info.filename] : [b.info.filename],
+			);
+			for (const entry of stopped ? [a, b, update] : [b, update])
+				expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+		},
+	);
+
+	it.each(["target", "peer", "peer during directory validation", "peer during membership read"])(
+		"refuses a changed fallback timestamp on the %s",
+		async (who) => {
+			const a = await archive("scheduled", 1);
+			const b = await archive("scheduled", 2);
+			const update = await archive("update", 3);
+			const first = path.join(a.directory, "legacy-a.json");
+			const second = path.join(a.directory, "legacy-b.json");
+			await fs.rename(a.file, first);
+			await fs.rename(b.file, second);
+			await fs.utimes(first, 100, 100);
+			await fs.utimes(second, 200, 200);
+			const before = await fs.stat(a.directory, { bigint: true });
+			const change = vi.fn(async () => {
+				if (who === "target") await fs.utimes(first, 300, 300);
+				else await fs.utimes(second, 50, 50);
+			});
+			if (who === "peer during directory validation") {
+				const stat = fs.stat;
+				let pass = 0;
+				vi.spyOn(fs, "stat").mockImplementation(async (file, options) => {
+					if (file === update.directory && ++pass === 2) await change();
+					return stat(file, options);
+				});
+			} else if (who === "peer during membership read") {
+				afterEnumeration(a.directory, change, 3);
+			} else {
+				afterEnumeration(update.directory, change, 2);
+			}
+			const unlink = vi.spyOn(fs, "unlink");
+			const debug = vi.spyOn(app.log, "debug");
+			await cleanup(1);
+			expect(change).toHaveBeenCalledOnce();
+			expect.soft(unlink).not.toHaveBeenCalled();
+			expect.soft(debug).not.toHaveBeenCalled();
+			const after = await fs.stat(a.directory, { bigint: true });
+			expect([after.mtimeNs, after.ctimeNs]).toEqual([before.mtimeNs, before.ctimeNs]);
+			expect((await fs.stat(first)).mtimeMs).toBeGreaterThan((await fs.stat(second)).mtimeMs);
+			expect(await fs.readFile(first)).toEqual(a.bytes);
+			expect(await fs.readFile(second)).toEqual(b.bytes);
+		},
+	);
+
+	it("keeps remaining archives when membership changes during the file recheck", async () => {
+		const oldest = await archive("scheduled", 1);
+		const retained = await archive("scheduled", 2);
+		const newest = await archive("scheduled", 3);
+		const parked = path.join(root, "parked");
+		const change = vi.fn(() => fs.rename(newest.file, parked));
+		const prune = beforePrune(1, async () => {
+			const lstat = fs.lstat;
+			let samples = 0;
+			vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+				if (file === retained.file && options?.bigint && ++samples === 2) await change();
+				return lstat(file, options);
+			});
+		});
+		const unlink = vi.spyOn(fs, "unlink");
+		const debug = vi.spyOn(app.log, "debug");
+
+		await cleanup(2);
+
+		expect(prune.mock.calls.map(([id]) => id)).toEqual([oldest.info.id]);
+		expect(change).toHaveBeenCalledOnce();
+		expect.soft(unlink).not.toHaveBeenCalled();
+		expect.soft(debug).not.toHaveBeenCalled();
+		expect(await fs.readFile(parked)).toEqual(newest.bytes);
+		for (const entry of [oldest, retained]) {
+			expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+		}
+	});
+
+	it("keeps file identity private and refuses a copied selection", async () => {
+		const a = await archive("scheduled", 1);
+		const b = await archive("scheduled", 2);
+		const selection = await service.listBackups("retention");
+		expect(selection).toStrictEqual([b.info, a.info]);
+		expect((await app.inject("/api/backup")).json()).toEqual({ backups: [b.info, a.info] });
+		const unlink = vi.spyOn(fs, "unlink");
+		await expect(
+			service.deleteBackup(a.info.id, {
+				retentionCount: 1,
+				selected: { ...selection[1]! },
+			}),
+		).rejects.toThrow("unavailable");
+		expect(unlink).not.toHaveBeenCalled();
+		for (const entry of [a, b]) expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+	});
+
+	it("refuses a scheduled file with another hard link", async () => {
+		const a = await archive("scheduled", 1);
+		const b = await archive("scheduled", 2);
+		const alias = path.join(root, "also-a");
+		await fs.link(a.file, alias);
+		const unlink = vi.spyOn(fs, "unlink");
+		await cleanup(1);
+		expect(unlink).not.toHaveBeenCalled();
+		expect(await fs.readFile(alias)).toEqual(a.bytes);
+		for (const entry of [a, b]) expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+	});
+
+	it("preserves a different file at the selected path with unchanged rank", async () => {
+		const a = await archive("scheduled", 1);
+		const b = await archive("scheduled", 2);
+		const c = await archive("scheduled", 3);
+		const parked = path.join(root, "original");
+		const replacement = payloads.get(4)!;
+		await fs.utimes(a.file, 100, 100);
+		const original = await fs.lstat(a.file, { bigint: true });
+		const change = beforePrune(1, async () => {
+			await fs.rename(a.file, parked);
+			await fs.writeFile(a.file, replacement, { flag: "wx" });
+			await fs.utimes(a.file, 100, 100);
+		});
+		const unlink = vi.spyOn(fs, "unlink");
+		const debug = vi.spyOn(app.log, "debug");
+		await cleanup(2);
+		expect(change).toHaveBeenCalledOnce();
+		expect.soft(unlink).not.toHaveBeenCalled();
+		expect.soft(debug).not.toHaveBeenCalled();
+		expect(await fs.readFile(parked)).toEqual(a.bytes);
+		const current = await fs.lstat(a.file, { bigint: true });
+		expect(current.ino).not.toBe(original.ino);
+		expect([current.size, current.mtimeNs]).toEqual([original.size, original.mtimeNs]);
+		expect(await fs.readFile(a.file)).toEqual(replacement);
+		for (const entry of [b, c]) expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+	});
+});
+
 it("preserves both remaining archives when the newest leaves between complete scans", async () => {
 	const a = await archive("scheduled", 1);
 	const b = await archive("scheduled", 2);
@@ -271,7 +492,7 @@ it("preserves both remaining archives when the newest leaves between complete sc
 	const unlink = vi.spyOn(fs, "unlink");
 	const debug = vi.spyOn(app.log, "debug");
 	await cleanup(2);
-	expect(reads.mock.calls.filter(([dir]) => dir === a.directory)).toHaveLength(2);
+	expect(reads.mock.calls.filter(([dir]) => dir === a.directory)).toHaveLength(3);
 	expect(remove.mock.calls.map(([id]) => id)).toEqual([a.info.id]);
 	expect(await fs.readFile(parked)).toEqual(c.bytes);
 	expect.soft(unlink.mock.calls).toEqual([]);
@@ -337,7 +558,7 @@ it("prunes each original over-limit ID on a clean multi-file pass", async () => 
 	const reads = vi.spyOn(fs, "readdir");
 	const unlink = vi.spyOn(fs, "unlink");
 	await cleanup(2);
-	expect(reads.mock.calls.filter(([dir]) => dir === a.directory)).toHaveLength(4);
+	expect(reads.mock.calls.filter(([dir]) => dir === a.directory)).toHaveLength(7);
 	expect(unlink.mock.calls).toEqual([[c.file], [b.file], [a.file]]);
 	expect((await fs.readdir(a.directory)).sort()).toEqual([d.info.filename, e.info.filename]);
 	for (const entry of [d, e]) expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
@@ -395,7 +616,7 @@ it.each([false, true])(
 		});
 		const unlink = vi.spyOn(fs, "unlink");
 		await cleanup(1);
-		expect(scans).toBe(2);
+		expect(scans).toBe(3);
 		expect(await fs.readFile(a.file)).toEqual(a.bytes);
 		if (reverse) {
 			expect(unlink).not.toHaveBeenCalled();
@@ -435,9 +656,9 @@ it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
 		const unlink = vi.spyOn(fs, "unlink");
 		await cleanup(retentionCount);
 		expect(remove).not.toHaveBeenCalled();
-		await expect(service.deleteBackup(a.info.id, { retentionCount })).rejects.toThrow(
-			"Invalid scheduled backup retention count",
-		);
+		await expect(
+			service.deleteBackup(a.info.id, { retentionCount, selected: a.info }),
+		).rejects.toThrow("Invalid scheduled backup retention count");
 		expect(unlink).not.toHaveBeenCalled();
 		expect(await fs.readFile(a.file)).toEqual(a.bytes);
 	},
@@ -450,9 +671,9 @@ it("restricts pruning to scheduled excess while explicit DELETE can remove a ret
 	const kept = await archive("scheduled", 4);
 	const unlink = vi.spyOn(fs, "unlink");
 	for (const entry of [manual, update, kept]) {
-		await expect(service.deleteBackup(entry.info.id, { retentionCount: 1 })).rejects.toThrow(
-			"no longer eligible",
-		);
+		await expect(
+			service.deleteBackup(entry.info.id, { retentionCount: 1, selected: entry.info }),
+		).rejects.toThrow("no longer eligible");
 	}
 	expect(unlink).not.toHaveBeenCalled();
 	const response = await app.inject({ method: "DELETE", url: `/api/backup/${kept.info.id}` });
@@ -599,7 +820,8 @@ it("stops after an incomplete later lookup and selects afresh on a subsequent cl
 	const c = await archive("scheduled", 3);
 	const d = await archive("scheduled", 4);
 	const e = await archive("scheduled", 5);
-	const changed = vanish(d, 3);
+	// Selection and the first prune take three reads, including its final membership check.
+	const changed = vanish(d, 4);
 	const unlink = vi.spyOn(fs, "unlink");
 	await cleanup(2);
 	expect(changed).toHaveBeenCalledOnce();

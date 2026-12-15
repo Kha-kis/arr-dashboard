@@ -266,7 +266,7 @@ export class BackupScheduler {
 
 				for (const backup of toDelete) {
 					try {
-						await this.backupService.deleteBackup(backup.id, { retentionCount });
+						await this.backupService.deleteBackup(backup.id, { retentionCount, selected: backup });
 						this.logger.debug(
 							{ backupId: backup.id, filename: backup.filename },
 							"Deleted old backup",
