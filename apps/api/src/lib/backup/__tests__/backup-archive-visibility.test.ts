@@ -57,6 +57,17 @@ async function archive(type: Kind, day: number) {
 	return { directory, file, bytes, info };
 }
 
+async function readArchiveSnapshot(file: string) {
+	const handle = await fs.open(file, "r");
+	try {
+		const stats = await handle.stat({ bigint: true });
+		const bytes = await handle.readFile();
+		return { stats, bytes };
+	} finally {
+		await handle.close();
+	}
+}
+
 // Order is part of the witness. Change the real filesystem after enumeration,
 // before the first stat, and only on the selected scan of this directory.
 function afterEnumeration(directory: string, change: () => Promise<void>, pass = 1) {
@@ -388,9 +399,11 @@ describe("scheduled deletion eligibility", () => {
 			expect.soft(debug).not.toHaveBeenCalled();
 			const after = await fs.stat(a.directory, { bigint: true });
 			expect([after.mtimeNs, after.ctimeNs]).toEqual([before.mtimeNs, before.ctimeNs]);
-			expect((await fs.stat(first)).mtimeMs).toBeGreaterThan((await fs.stat(second)).mtimeMs);
-			expect(await fs.readFile(first)).toEqual(a.bytes);
-			expect(await fs.readFile(second)).toEqual(b.bytes);
+			const firstSnapshot = await readArchiveSnapshot(first);
+			const secondSnapshot = await readArchiveSnapshot(second);
+			expect(firstSnapshot.stats.mtimeNs).toBeGreaterThan(secondSnapshot.stats.mtimeNs);
+			expect(firstSnapshot.bytes).toEqual(a.bytes);
+			expect(secondSnapshot.bytes).toEqual(b.bytes);
 		},
 	);
 
@@ -422,6 +435,47 @@ describe("scheduled deletion eligibility", () => {
 			expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
 		}
 	});
+
+	it.each(["existing", "absent", "absent with unchanged root stamps"])(
+		"refuses to prune when a manual directory (%s) becomes a scheduled alias",
+		async (manualState) => {
+			const oldest = await archive("scheduled", 1);
+			const retained = await archive("scheduled", 2);
+			const backupsDirectory = path.dirname(oldest.directory);
+			const manualDirectory = path.join(backupsDirectory, "manual");
+			const manual = manualState === "existing" ? await archive("manual", 3) : undefined;
+			const parked = path.join(root, "prior-manual");
+			const rootStats = await fs.stat(backupsDirectory, { bigint: true });
+			const change = afterEnumeration(
+				oldest.directory,
+				async () => {
+					if (manual) await fs.rename(manualDirectory, parked);
+					await fs.symlink(oldest.directory, manualDirectory, "junction");
+					if (manualState === "absent with unchanged root stamps") {
+						const stat = fs.stat;
+						vi.spyOn(fs, "stat").mockImplementation(async (file, options) =>
+							file === backupsDirectory && options?.bigint ? rootStats : stat(file, options),
+						);
+					}
+				},
+				3,
+			);
+			const unlink = vi.spyOn(fs, "unlink");
+			const debug = vi.spyOn(app.log, "debug");
+
+			await cleanup(1);
+
+			expect(change).toHaveBeenCalledOnce();
+			expect.soft(unlink).not.toHaveBeenCalled();
+			expect.soft(debug).not.toHaveBeenCalled();
+			for (const entry of [oldest, retained]) {
+				expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
+			}
+			if (manual) {
+				expect(await fs.readFile(path.join(parked, manual.info.filename))).toEqual(manual.bytes);
+			}
+		},
+	);
 
 	it("keeps file identity private and refuses a copied selection", async () => {
 		const a = await archive("scheduled", 1);
@@ -472,10 +526,10 @@ describe("scheduled deletion eligibility", () => {
 		expect.soft(unlink).not.toHaveBeenCalled();
 		expect.soft(debug).not.toHaveBeenCalled();
 		expect(await fs.readFile(parked)).toEqual(a.bytes);
-		const current = await fs.lstat(a.file, { bigint: true });
-		expect(current.ino).not.toBe(original.ino);
-		expect([current.size, current.mtimeNs]).toEqual([original.size, original.mtimeNs]);
-		expect(await fs.readFile(a.file)).toEqual(replacement);
+		const current = await readArchiveSnapshot(a.file);
+		expect(current.stats.ino).not.toBe(original.ino);
+		expect([current.stats.size, current.stats.mtimeNs]).toEqual([original.size, original.mtimeNs]);
+		expect(current.bytes).toEqual(replacement);
 		for (const entry of [b, c]) expect(await fs.readFile(entry.file)).toEqual(entry.bytes);
 	});
 });

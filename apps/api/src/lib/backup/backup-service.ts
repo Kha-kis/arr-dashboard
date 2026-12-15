@@ -76,7 +76,15 @@ async function scheduledFile(path: string): Promise<BigIntStats> {
 	return stats;
 }
 
-async function verifyBackupDirectory(directory: string, before: BigIntStats, forMutation: boolean) {
+async function verifyBackupDirectory(
+	directory: string,
+	before: BigIntStats | undefined,
+	forMutation: boolean,
+) {
+	if (!before) {
+		if (await fs.lstat(directory).catch(absentIfMissing)) throw new BackupScanError();
+		return;
+	}
 	const after = await fs.stat(directory, { bigint: true });
 	if (
 		!after.isDirectory() ||
@@ -642,15 +650,21 @@ export class BackupService {
 		const backups: ScannedBackup[] = [];
 		const types: BackupType[] = ["manual", "scheduled", "update"];
 		const directories = new Map<string, BigIntStats>();
-		let scheduledDirectory: { path: string; stats: BigIntStats; names: Set<string> } | undefined;
+		const absentDirectories: string[] = [];
+		let scheduledDirectory: { path: string; names: Set<string> } | undefined;
 
 		try {
 			await ensureBackupsDirectory(this.backupsDir);
-			directories.set(this.backupsDir, await fs.stat(this.backupsDir, { bigint: true }));
+			const rootStats = await fs.stat(this.backupsDir, { bigint: true });
+			directories.set(this.backupsDir, rootStats);
 			for (const type of types) {
 				const typeDir = path.join(this.backupsDir, type);
 				const entry = await fs.lstat(typeDir, { bigint: true }).catch(absentIfMissing);
-				if (!entry) continue; // This optional type may never have been written.
+				if (!entry) {
+					// An optional type may never have been written.
+					if (verifyPruneMembership) absentDirectories.push(typeDir);
+					continue;
+				}
 				// Match the writer's directory resolution. A dangling alias is not an absent type.
 				const before = entry.isSymbolicLink() ? await fs.stat(typeDir, { bigint: true }) : entry;
 				if (!before.isDirectory()) throw new BackupScanError();
@@ -666,7 +680,7 @@ export class BackupService {
 				if (verifyPruneMembership && type === "scheduled") {
 					const names = new Set(files);
 					if (names.size !== files.length) throw new BackupScanError();
-					scheduledDirectory = { path: typeDir, stats: before, names };
+					scheduledDirectory = { path: typeDir, names };
 				}
 
 				for (const filename of files) {
@@ -728,9 +742,19 @@ export class BackupService {
 					throw new BackupScanError();
 				}
 			}
-			// Detect a namespace change after an earlier file was rechecked.
+			// Recheck every directory that established scheduled-only ownership.
 			if (scheduledDirectory) {
-				await verifyBackupDirectory(scheduledDirectory.path, scheduledDirectory.stats, true);
+				const checks = await Promise.allSettled([
+					...[...directories]
+						.filter(([directory]) => directory !== this.backupsDir)
+						.map(([directory, before]) => verifyBackupDirectory(directory, before, true)),
+					...absentDirectories.map((directory) =>
+						verifyBackupDirectory(directory, undefined, true),
+					),
+				]);
+				if (checks.some((check) => check.status === "rejected")) throw new BackupScanError();
+				// Check the root after the type checks have settled.
+				await verifyBackupDirectory(this.backupsDir, rootStats, true);
 			}
 		} catch {
 			// Filesystem errors can include private absolute paths.
