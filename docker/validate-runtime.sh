@@ -51,6 +51,45 @@ for provider in sqlite postgresql; do
 done
 
 echo ""
+echo "Checking packaged Next.js semver..."
+# Check the version-scoped Next 16.4.5 package patch in the built image.
+if ! node - /app/web <<'NODE'
+const assert = require("node:assert/strict");
+const { realpathSync, statSync } = require("node:fs");
+const { createRequire } = require("node:module");
+const { isAbsolute, join, relative, sep } = require("node:path");
+
+const webRoot = realpathSync(process.argv[2]);
+
+function inside(file) {
+    const absolute = realpathSync(file);
+    const rel = relative(webRoot, absolute);
+    assert.ok(rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel),
+        "Module resolves outside the packaged web root: " + file);
+    return absolute;
+}
+
+for (const entryFile of ["server.js", "apps/web/server.js"]) {
+    const entry = inside(join(webRoot, entryFile));
+    assert.ok(statSync(entry).isFile(), "Missing packaged web entry: " + entryFile);
+    const load = createRequire(entry);
+    const bundledPath = inside(load.resolve("next/dist/compiled/semver"));
+    const loadFromBundle = createRequire(bundledPath);
+    const managedPath = inside(loadFromBundle.resolve("semver"));
+    const manifestPath = inside(loadFromBundle.resolve("semver/package.json"));
+    assert.equal(loadFromBundle(manifestPath).version, "7.8.6", entryFile);
+    const managed = loadFromBundle(managedPath);
+    assert.equal(load(bundledPath), managed, "Next's bundled entry did not load the managed package");
+    assert.equal(managed.satisfies("22.23.1", "^22.0.0"), true, entryFile);
+    console.log("  OK: " + entryFile + " resolves managed semver 7.8.6 inside the web image");
+}
+NODE
+then
+    echo "FAIL: packaged web dependency validation"
+    ERRORS=$((ERRORS + 1))
+fi
+
+echo ""
 echo "Checking startup scripts..."
 check_file "/app/start.sh"
 check_file "/app/runtime-health.cjs"
@@ -65,6 +104,6 @@ if [ "$ERRORS" -gt 0 ]; then
     echo "FAILED: $ERRORS runtime validation error(s) detected"
     exit 1
 else
-    echo "PASSED: both provider packages and shared runtime files validated"
+    echo "PASSED: provider packages, shared runtime files and web dependency validated"
     exit 0
 fi
