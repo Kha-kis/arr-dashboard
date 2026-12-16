@@ -697,45 +697,77 @@ describe("Plex publication authority", () => {
 		},
 	);
 
-	it("settles a stalled canonical collection without publishing its late result and allows retry", async () => {
-		vi.useFakeTimers();
-		const fixture = prisma();
-		fixture.rows.push({ generation: "previous" });
-		let release!: (value: Awaited<ReturnType<PlexClient["getAccounts"]>>) => void;
-		authority.client = dataClient();
-		vi.mocked(authority.client.getAccounts).mockReturnValueOnce(
-			new Promise((resolve) => {
-				release = resolve;
-			}),
-		);
-		let settled = false;
-		const running = refreshPlexCache({ prisma: fixture.db, instance: ownedSnapshot(), log }).then(
-			(result) => {
-				settled = true;
-				return result;
-			},
-		);
-		try {
-			await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1);
-			expect(settled).toBe(true);
-			const result = await running;
-			expect(result).toMatchObject({ complete: false, upserted: 0 });
-			expect(authority.events).toContain("failure");
-			expect(fixture.rows).toEqual([{ generation: "previous" }]);
-			release([{ id: 1, name: "Synthetic account" }]);
-			await vi.advanceTimersByTimeAsync(0);
-			expect(fixture.rows).toEqual([{ generation: "previous" }]);
-			expect(authority.events).not.toContain("create");
+	it.each([false, true])(
+		"settles a stalled canonical collection and permits retry (superseded: %s)",
+		async (superseded) => {
+			vi.useFakeTimers();
+			vi.mocked(log.info).mockClear();
+			vi.mocked(log.error).mockClear();
+			const fixture = prisma();
+			fixture.rows.push({ generation: "previous" });
+			let release!: (value: Awaited<ReturnType<PlexClient["getAccounts"]>>) => void;
 			authority.client = dataClient();
-			await expect(
-				refreshPlexCache({ prisma: fixture.db, instance: ownedSnapshot(), log }),
-			).resolves.toMatchObject({ complete: true, errors: 0, upserted: 1 });
-		} finally {
-			release?.([{ id: 1, name: "Synthetic account" }]);
-			await running;
-			vi.useRealTimers();
-		}
-	});
+			vi.mocked(authority.client.getAccounts).mockReturnValueOnce(
+				new Promise((resolve) => {
+					release = resolve;
+				}),
+			);
+			let settled = false;
+			const running = refreshPlexCache({ prisma: fixture.db, instance: ownedSnapshot(), log }).then(
+				(result) => {
+					settled = true;
+					return result;
+				},
+			);
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(authority.client.getAccounts).toHaveBeenCalledTimes(1);
+				fixture.setClaimMatches(!superseded);
+				await vi.advanceTimersByTimeAsync(10 * 60 * 1000 + 1);
+				expect(settled).toBe(true);
+				const result = await running;
+				expect(result).toMatchObject({ complete: false, upserted: 0 });
+				if (superseded) {
+					expect(result).toMatchObject({
+						superseded: true,
+						errorMessages: [],
+						block: { reasons: ["superseded"] },
+					});
+				} else {
+					expect(result).toMatchObject({
+						errorMessages: ["Plex canonical collection deadline exceeded"],
+						block: { reasons: ["collection-deadline-exceeded"] },
+					});
+				}
+				expect(log.info).toHaveBeenCalledWith(
+					expect.objectContaining({
+						category: "plex-canonical-collection",
+						outcome: "deadline-exceeded",
+					}),
+					expect.any(String),
+				);
+				expect(log.error).not.toHaveBeenCalledWith(
+					{ category: "plex-cache-publication-rejected" },
+					expect.any(String),
+				);
+				expect(authority.events).toContain("failure");
+				expect(fixture.rows).toEqual([{ generation: "previous" }]);
+				release([{ id: 1, name: "Synthetic account" }]);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(fixture.rows).toEqual([{ generation: "previous" }]);
+				expect(authority.events).not.toContain("create");
+				fixture.setClaimMatches(true);
+				authority.client = dataClient();
+				await expect(
+					refreshPlexCache({ prisma: fixture.db, instance: ownedSnapshot(), log }),
+				).resolves.toMatchObject({ complete: true, errors: 0, upserted: 1 });
+			} finally {
+				release?.([{ id: 1, name: "Synthetic account" }]);
+				await running;
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("serializes both publication-rejected boundaries without provider canaries", async () => {
 		const canaries = [
@@ -1575,14 +1607,26 @@ describe("Plex publication authority", () => {
 	});
 
 	it("17. rolls back cache, status, attempt, and ledger state when the target write fails", async () => {
+		vi.mocked(log.error).mockClear();
 		const fixture = prisma();
 		fixture.rows.push({ id: "old-cache" });
 		fixture.targetRows.push({ id: "old-target", generationId: "previous-generation" });
-		fixture.setTargetWriteError(new Error("target write failed"));
+		fixture.setTargetWriteError(new Error("Plex canonical collection deadline exceeded"));
 
 		const result = await refreshPlexCache({ prisma: fixture.db, instance: ownedSnapshot(), log });
 
-		expect(result).toMatchObject({ complete: false, upserted: 0 });
+		expect(result).toMatchObject({
+			complete: false,
+			upserted: 0,
+			errorMessages: [
+				"Atomic Plex cache publication failed: Plex canonical collection deadline exceeded",
+			],
+			block: { reasons: ["publication-error"] },
+		});
+		expect(log.error).toHaveBeenCalledWith(
+			{ category: "plex-cache-publication-rejected" },
+			expect.any(String),
+		);
 		expect(fixture.rows).toEqual([{ id: "old-cache" }]);
 		expect(fixture.targetRows).toEqual([{ id: "old-target", generationId: "previous-generation" }]);
 		expect(fixture.status).toMatchObject({

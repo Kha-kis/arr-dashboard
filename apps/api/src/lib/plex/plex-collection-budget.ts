@@ -3,6 +3,12 @@ import type { PlexReadContext, PlexReadPhase } from "./plex-client.js";
 
 const CANONICAL_COLLECTION_BUDGET_MS = 10 * 60 * 1000;
 
+export class PlexCollectionDeadlineError extends Error {
+	constructor() {
+		super("Plex canonical collection deadline exceeded");
+	}
+}
+
 /**
  * Bounds collection only, never a publication transaction. If a dependency
  * ignores cancellation, its late result has no path back to the publisher.
@@ -17,7 +23,7 @@ export async function collectWithinPlexBudget<T>(
 	const startedAt = performance.now();
 	let lastRead: PlexReadPhase | "not-started" = "not-started";
 	let requests = 0;
-	const timeoutError = new Error("Plex canonical collection deadline exceeded");
+	const timeoutError = new PlexCollectionDeadlineError();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_resolve, reject) => {
 		timer = setTimeout(() => {
