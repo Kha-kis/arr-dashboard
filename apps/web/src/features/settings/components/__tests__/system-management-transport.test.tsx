@@ -441,3 +441,56 @@ describe("S6 maintained System transport", () => {
 		).toBeGreaterThan(1);
 	});
 });
+
+it("holds one log-list refresh and keeps the prior files after a refusal until retry", async () => {
+	const target = "/api/system/logs";
+	const oldLog = "synthetic-old.log";
+	const newLog = "synthetic-new.log";
+	const logResponse = (name: string) =>
+		json({
+			success: true,
+			data: {
+				directory: "synthetic",
+				files: [{ name, size: 512, modified: "2026-10-25T12:00:00Z" }],
+			},
+		});
+	const logReads = () => requests.filter(({ url }) => url === target);
+	const send = respond;
+	respond = async (request) => (request.url === target ? logResponse(oldLog) : send(request));
+
+	const { client } = show(<SystemTab />);
+	await screen.findByText(oldLog);
+	await waitFor(() => expect(client.isFetching()).toBe(0));
+	const refresh = screen.getByRole("button", { name: /^Refresh$/ });
+
+	const held = hold();
+	respond = async (request) => {
+		if (request.url !== target) return send(request);
+		await held.promise;
+		return json({ error: "Synthetic log list refused" }, 503);
+	};
+	act(() => {
+		fireEvent.click(refresh);
+		fireEvent.click(refresh);
+	});
+	expect(logReads().slice(1)).toEqual([{ url: target, method: "GET", body: null }]);
+	expect(refresh).toHaveAccessibleName("Refreshing…");
+	expect(refresh).toHaveAttribute("aria-busy", "true");
+	expect(refresh).toHaveAttribute("aria-disabled", "true");
+	expect(refresh.querySelector(".animate-spin")).not.toBeNull();
+
+	await act(async () => held.release());
+	expect(
+		await screen.findByText("Showing the last known log files. They may have changed."),
+	).toBeInTheDocument();
+	expect(screen.getByText(oldLog)).toBeInTheDocument();
+	expect(refresh).toHaveAccessibleName("Refresh");
+	expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+
+	respond = async (request) => (request.url === target ? logResponse(newLog) : send(request));
+	fireEvent.click(refresh);
+	expect(await screen.findByText(newLog)).toBeInTheDocument();
+	expect(screen.queryByText("Failed to load log files")).not.toBeInTheDocument();
+	expect(logReads()).toHaveLength(3);
+	expect(writes()).toEqual([]);
+});

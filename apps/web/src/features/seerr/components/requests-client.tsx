@@ -12,7 +12,7 @@ import {
 	WifiOff,
 } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
 	PremiumEmptyState,
@@ -32,6 +32,7 @@ import {
 	useSeerrStatus,
 } from "../../../hooks/api/useSeerr";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
+import { cn } from "../../../lib/utils";
 import { useSeerrInstances } from "../hooks/use-seerr-instances";
 import { notifySeerrActionError } from "../lib/seerr-action-error";
 import { isSeerrCircuitBreakerError } from "../lib/seerr-utils";
@@ -140,6 +141,25 @@ export const RequestsClient = () => {
 		refetch: refetchCounts,
 		error: countsError,
 	} = useSeerrRequestCount(currentInstanceId);
+	// Each selection owns its manual refresh while other instances can still be refreshed.
+	const countRefreshesInFlight = useRef(new Set<string>());
+	const [pendingCountRefreshes, setPendingCountRefreshes] = useState(() => new Set<string>());
+	const isRefreshingCounts = pendingCountRefreshes.has(currentInstanceId);
+
+	const refreshCounts = async () => {
+		const pending = countRefreshesInFlight.current;
+		if (pending.has(currentInstanceId)) return;
+
+		pending.add(currentInstanceId);
+		setPendingCountRefreshes(new Set(pending));
+		try {
+			await refetchCounts({ cancelRefetch: false });
+		} finally {
+			pending.delete(currentInstanceId);
+			setPendingCountRefreshes(new Set(pending));
+		}
+	};
+
 	const isCircuitBreakerError = isSeerrCircuitBreakerError(countsError);
 	const { data: seerrStatus } = useSeerrStatus(currentInstanceId);
 
@@ -281,11 +301,13 @@ export const RequestsClient = () => {
 						</Button>
 						<Button
 							variant="secondary"
-							onClick={() => void refetchCounts()}
-							className="gap-2 border-border/50 bg-card/50 backdrop-blur-xs hover:bg-card/80"
+							onClick={() => void refreshCounts()}
+							aria-busy={isRefreshingCounts}
+							aria-disabled={isRefreshingCounts}
+							className="gap-2 border-border/50 bg-card/50 backdrop-blur-xs hover:bg-card/80 aria-disabled:opacity-50"
 						>
-							<RefreshCw className="h-4 w-4" />
-							Refresh
+							<RefreshCw className={cn("h-4 w-4", isRefreshingCounts && "animate-spin")} />
+							{isRefreshingCounts ? "Refreshing…" : "Refresh"}
 						</Button>
 					</div>
 				}

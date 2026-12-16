@@ -1,7 +1,7 @@
 "use client";
 
 import { Activity, RefreshCw, Settings, Target } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
 	PremiumPageHeader,
 	PremiumPageLoading,
@@ -10,6 +10,7 @@ import {
 } from "../../../components/layout";
 import { Alert, AlertDescription, Button } from "../../../components/ui";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
+import { cn } from "../../../lib/utils";
 import { useHuntingStatus } from "../hooks/useHuntingStatus";
 import { HuntingActivity } from "./hunting-activity";
 import { HuntingConfig } from "./hunting-config";
@@ -30,6 +31,21 @@ export const HuntingClient = () => {
 
 	const [activeTab, setActiveTab] = useState<HuntingTab>("overview");
 	const { status, isLoading, isUnavailable, isFetching, refetch } = useHuntingStatus();
+	const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
+	const statusRefreshInFlight = useRef(false);
+
+	const refreshStatus = async () => {
+		if (statusRefreshInFlight.current) return;
+
+		statusRefreshInFlight.current = true;
+		setIsRefreshingStatus(true);
+		try {
+			await refetch({ cancelRefetch: false });
+		} finally {
+			statusRefreshInFlight.current = false;
+			setIsRefreshingStatus(false);
+		}
+	};
 
 	// Tab configuration with gradient styling
 	const tabs: PremiumTab[] = [
@@ -88,11 +104,13 @@ export const HuntingClient = () => {
 				actions={
 					<Button
 						variant="secondary"
-						onClick={() => void refetch()}
-						className="gap-2 border-border/50 bg-card/50 backdrop-blur-xs hover:bg-card/80"
+						onClick={() => void refreshStatus()}
+						aria-busy={isRefreshingStatus}
+						aria-disabled={isRefreshingStatus}
+						className="gap-2 border-border/50 bg-card/50 backdrop-blur-xs hover:bg-card/80 aria-disabled:opacity-50"
 					>
-						<RefreshCw className="h-4 w-4" />
-						Refresh
+						<RefreshCw className={cn("h-4 w-4", isRefreshingStatus && "animate-spin")} />
+						{isRefreshingStatus ? "Refreshing…" : "Refresh"}
 					</Button>
 				}
 			/>

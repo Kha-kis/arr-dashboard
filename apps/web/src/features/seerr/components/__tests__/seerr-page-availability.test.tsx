@@ -39,6 +39,12 @@ const connection: ServiceInstanceSummary = {
 	updatedAt: "2026-01-01T00:00:00Z",
 	tags: [],
 };
+const secondConnection = {
+	...connection,
+	id: "owned-second-seerr",
+	label: "Synthetic second Seerr",
+	isDefault: false,
+};
 const requests: SeerrPageResult<SeerrRequest> = {
 	pageInfo: { pages: 1, pageSize: 50, results: 1, page: 1 },
 	results: [
@@ -99,6 +105,7 @@ const cachedMessage =
 	"Seerr connections could not be verified. Showing last-known connections; availability may have changed.";
 let clients: QueryClient[] = [];
 let serviceRead: () => Promise<Response>;
+let countRead: (url: string) => Promise<Response>;
 let reads: { url: string; method: string; body: unknown }[];
 let unexpected: string[];
 
@@ -123,6 +130,7 @@ beforeEach(() => {
 	reads = [];
 	unexpected = [];
 	serviceRead = async () => response({ services: [] });
+	countRead = async () => response(counts);
 	vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
 		const method = init?.method ?? "GET";
@@ -132,10 +140,13 @@ beforeEach(() => {
 			return response({ error: "Unexpected mutation" }, 500);
 		}
 		if (url === "/api/services") return serviceRead();
-		if (url === "/api/seerr/requests/owned-seerr/count") return response(counts);
-		if (url === "/api/seerr/status/owned-seerr") return response(status);
-		if (url === "/api/seerr/requests/owned-seerr?filter=pending&sort=added&take=50") {
-			return response(requests);
+		for (const instance of [connection, secondConnection]) {
+			if (url === `/api/seerr/requests/${instance.id}/count`) return countRead(url);
+			if (url === `/api/seerr/status/${instance.id}`) return response(status);
+			if (url === `/api/seerr/status/${instance.id}/health`) return response({ status: "healthy" });
+			if (url === `/api/seerr/requests/${instance.id}?filter=pending&sort=added&take=50`) {
+				return response(requests);
+			}
 		}
 		if (url === "/api/seerr/discover/owned-seerr/genres/movie") return response([]);
 		if (
@@ -165,7 +176,13 @@ function mount(
 ) {
 	const client = new QueryClient({
 		defaultOptions: {
-			queries: { retryDelay: 0, gcTime: 0, staleTime: Infinity, refetchOnWindowFocus: false },
+			queries: {
+				retry: false,
+				retryDelay: 0,
+				gcTime: 0,
+				staleTime: Infinity,
+				refetchOnWindowFocus: false,
+			},
 			mutations: { retry: false },
 		},
 	});
@@ -362,4 +379,110 @@ describe.each([
 		expectNoSetupOrDiagnostics();
 		expect(reads.every(({ method, body }) => method === "GET" && body === undefined)).toBe(true);
 	});
+});
+
+it("holds one Requests count refresh, restores the control after refusal and allows retry", async () => {
+	serviceRead = async () => response({ services: [connection] });
+	const { client } = mount(RequestsClient, [connection]);
+	const refresh = await screen.findByRole("button", { name: /^Refresh$/ });
+	const target = "/api/seerr/requests/owned-seerr/count";
+	const countReads = () => reads.filter(({ url }) => url === target);
+	await waitFor(() => expect(client.isFetching()).toBe(0));
+
+	let releaseCount!: () => void;
+	const held = new Promise<void>((resolve) => {
+		releaseCount = resolve;
+	});
+	countRead = async () => {
+		await held;
+		return response({ error: privateDiagnostic }, 503);
+	};
+	try {
+		const before = countReads().length;
+		act(() => {
+			fireEvent.click(refresh);
+			fireEvent.click(refresh);
+		});
+		expect(countReads().slice(before)).toEqual([{ url: target, method: "GET", body: undefined }]);
+		expect(refresh).toHaveAccessibleName("Refreshing…");
+		expect(refresh).toHaveAttribute("aria-busy", "true");
+		expect(refresh).toHaveAttribute("aria-disabled", "true");
+		expect(refresh.querySelector(".animate-spin")).not.toBeNull();
+
+		await act(async () => releaseCount());
+		expect(await screen.findByText("Seerr Instance Unreachable")).toBeInTheDocument();
+		expect(refresh).toHaveAccessibleName("Refresh");
+		expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+
+		countRead = async () => response(counts);
+		fireEvent.click(refresh);
+		await waitFor(() =>
+			expect(screen.queryByText("Seerr Instance Unreachable")).not.toBeInTheDocument(),
+		);
+		expect(countReads()).toHaveLength(before + 2);
+	} finally {
+		await act(async () => releaseCount());
+	}
+});
+
+it("keeps the Requests badge refresh pending only for the selected instance", async () => {
+	serviceRead = async () => response({ services: [connection, secondConnection] });
+	const { client } = mount(RequestsClient, [connection, secondConnection]);
+	const refresh = await screen.findByRole("button", { name: /^Refresh$/ });
+	const selector = screen.getByRole("option", { name: secondConnection.label }).closest("select")!;
+	const firstTarget = "/api/seerr/requests/owned-seerr/count";
+	const secondTarget = "/api/seerr/requests/owned-second-seerr/count";
+	const countReads = (url: string) => reads.filter((read) => read.url === url);
+	await waitFor(() => expect(client.isFetching()).toBe(0));
+
+	let releaseFirst!: () => void;
+	let releaseSecond!: () => void;
+	const firstPending = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	const secondPending = new Promise<void>((resolve) => {
+		releaseSecond = resolve;
+	});
+	let holdSecond = false;
+	countRead = async (url) => {
+		if (url === firstTarget) await firstPending;
+		if (url === secondTarget && holdSecond) await secondPending;
+		return response(counts);
+	};
+
+	try {
+		fireEvent.click(refresh);
+		expect(refresh).toHaveAccessibleName("Refreshing…");
+		const firstCount = countReads(firstTarget).length;
+
+		fireEvent.change(selector, { target: { value: secondConnection.id } });
+		await waitFor(() =>
+			expect(client.getQueryState(seerrKeys.requestCount(secondConnection.id))?.fetchStatus).toBe(
+				"idle",
+			),
+		);
+		expect(refresh).toHaveAccessibleName("Refresh");
+		const secondCount = countReads(secondTarget).length;
+		holdSecond = true;
+		fireEvent.click(refresh);
+		expect(refresh).toHaveAccessibleName("Refreshing…");
+		expect(countReads(secondTarget)).toHaveLength(secondCount + 1);
+
+		fireEvent.change(selector, { target: { value: connection.id } });
+		expect(refresh).toHaveAccessibleName("Refreshing…");
+		fireEvent.click(refresh);
+		expect(countReads(firstTarget)).toHaveLength(firstCount);
+		await act(async () => releaseFirst());
+		await waitFor(() => expect(refresh).toHaveAccessibleName("Refresh"));
+
+		fireEvent.change(selector, { target: { value: secondConnection.id } });
+		expect(refresh).toHaveAccessibleName("Refreshing…");
+		await act(async () => releaseSecond());
+		await waitFor(() => expect(refresh).toHaveAccessibleName("Refresh"));
+	} finally {
+		await act(async () => {
+			releaseFirst();
+			releaseSecond();
+		});
+	}
 });

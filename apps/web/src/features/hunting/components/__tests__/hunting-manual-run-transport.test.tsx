@@ -6,8 +6,10 @@ import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster, toast } from "../../../../components/ui/toast";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
+import { huntingKeys } from "../../../../lib/query-keys";
 import { ColorThemeProvider } from "../../../../providers/color-theme-provider";
 import type { HuntConfigWithInstance, InstanceHuntStatus } from "../../lib/hunting-types";
+import { HuntingClient } from "../hunting-client";
 import { HuntingConfig } from "../hunting-config";
 import { HuntingOverview } from "../hunting-overview";
 
@@ -363,4 +365,59 @@ describe("H2 maintained Hunting manual transport", () => {
 			]);
 		},
 	);
+});
+
+it("keeps a background Hunting status read independent of one explicit refresh and retry", async () => {
+	const { client } = show(<HuntingClient />);
+	const target = "/api/hunting/status";
+	const statusReads = () => requests.filter(({ url }) => url === target);
+	const refresh = await screen.findByRole("button", { name: /^Refresh$/ });
+	await waitFor(() => expect(client.isFetching()).toBe(0));
+
+	const background = hold();
+	const send = respond;
+	respond = async (request) => {
+		if (request.url === target) await background.promise;
+		return send(request);
+	};
+	act(() => {
+		void client.refetchQueries({ queryKey: huntingKeys.status, exact: true });
+	});
+	await waitFor(() => expect(statusReads()).toHaveLength(2));
+	expect(refresh).toHaveAccessibleName("Refresh");
+	expect(refresh).not.toHaveAttribute("aria-busy", "true");
+
+	// A deliberate click can join the in-flight background read without starting another.
+	fireEvent.click(refresh);
+	expect(refresh).toHaveAccessibleName("Refreshing…");
+	expect(refresh).toHaveAttribute("aria-busy", "true");
+	fireEvent.click(refresh);
+	expect(statusReads()).toHaveLength(2);
+	await act(async () => background.release());
+	await waitFor(() => expect(refresh).toHaveAccessibleName("Refresh"));
+	expect(statusReads()).toHaveLength(2);
+
+	const held = hold();
+	respond = async (request) => {
+		if (request.url !== target) return send(request);
+		await held.promise;
+		return json({ error: "Synthetic status refusal" }, 503);
+	};
+	act(() => {
+		fireEvent.click(refresh);
+		fireEvent.click(refresh);
+	});
+	expect(statusReads().slice(2)).toEqual([{ url: target, method: "GET", body: null }]);
+	expect(refresh).toHaveAccessibleName("Refreshing…");
+	expect(refresh).toHaveAttribute("aria-busy", "true");
+	expect(refresh).toHaveAttribute("aria-disabled", "true");
+	expect(refresh.querySelector(".animate-spin")).not.toBeNull();
+
+	await act(async () => held.release());
+	expect(await screen.findByText("Unable to verify hunting status.")).toBeInTheDocument();
+	respond = send;
+	fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+	expect(await screen.findByRole("button", { name: /^Refresh$/ })).toBeInTheDocument();
+	expect(statusReads()).toHaveLength(4);
+	expect(writes()).toEqual([]);
 });
