@@ -1,18 +1,26 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { MessageChannel, Worker } from "node:worker_threads";
+import Database from "better-sqlite3";
 import Fastify from "fastify";
 import fp from "fastify-plugin";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestPrismaClient } from "../../lib/__tests__/test-prisma.js";
 import { openRestoreRuntime } from "../../lib/backup/restore-runtime-admission.js";
+import {
+	createRuntimePrismaClient,
+	isUnenteredQueueCleanerResultError,
+	persistQueueCleanerRunResult,
+} from "../../lib/backup/restore-runtime-client.js";
 import { withCleanupMaintenanceGuard } from "../../lib/library-cleanup/cleanup-maintenance-gate.js";
-import * as retentionTransport from "../../lib/provider-observation/native-inventory-retention-worker-transport.js";
 import { readNativeInventoryDisplayPage } from "../../lib/provider-observation/native-inventory.js";
+import * as retentionTransport from "../../lib/provider-observation/native-inventory-retention-worker-transport.js";
+import { getQueueCleanerScheduler } from "../../lib/queue-cleaner/scheduler.js";
+import { queueCleanerSqliteDiagnosticsFrom } from "../../lib/queue-cleaner/sqlite-contention-diagnostics.js";
 import { JOB_ID } from "../../lib/scheduler-registry/job-definitions.js";
 import scheduler from "../native-inventory-scheduler.js";
 import registry from "../scheduler-registry.js";
@@ -34,6 +42,19 @@ let templateDirectory: string;
 let template: string;
 const releases: Array<() => void> = [];
 const cleanup: Array<() => Promise<void>> = [];
+async function runCleanup(...steps: Array<() => void | Promise<void>>) {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1)
+		throw new AggregateError(errors, "Native retention fixture cleanup failed");
+}
 function deferred() {
 	let resolve!: () => void;
 	const promise = new Promise<void>((done) => {
@@ -266,15 +287,28 @@ async function fixture(
 	journal: "delete" | "wal",
 	children = 6_001,
 	transactionGate?: ReturnType<typeof deferred>,
+	prepare?: (prisma: Client) => Promise<void>,
+	onClose?: () => Promise<void>,
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "native-retention-clock-"));
+	let disconnect: (() => Promise<void>) | undefined;
+	let closeApp: (() => Promise<void>) | undefined;
+	cleanup.push(() =>
+		runCleanup(
+			() => closeApp?.(),
+			() => disconnect?.(),
+			() => rmSync(directory, { recursive: true, force: true }),
+		),
+	);
 	chmodSync(directory, 0o700);
 	const path = join(directory, "fixture.db");
 	copyFileSync(template, path);
 	chmodSync(path, 0o600);
 	const prisma = createTestPrismaClient(path);
+	disconnect = () => prisma.$disconnect();
 	await prisma.$queryRawUnsafe(`PRAGMA journal_mode=${journal}`);
 	await seed(prisma, children);
+	await prepare?.(prisma);
 	const conserved = await protectedRows(prisma);
 	const input = {
 		userId: "owner",
@@ -295,6 +329,8 @@ async function fixture(
 			}),
 		},
 	});
+	if (onClose) app.addHook("onClose", onClose);
+	closeApp = () => app.close();
 	const state = { workers: 0, liveWorkers: 0, teardown: false };
 	const entered = deferred();
 	if (transactionGate) {
@@ -335,20 +371,15 @@ async function fixture(
 				}),
 		);
 	}
-	cleanup.push(async () => {
-		await app.close();
-		await prisma.$disconnect();
-		rmSync(directory, { recursive: true, force: true });
-	});
 	// The worker's runtime proof and application rows must name this same file.
 	const runtime = await openRestoreRuntime({ databaseUrl: `file:${path}` });
+	app.addHook("onClose", async () => {
+		await runtime.close();
+	});
 	await runtime.bindDestination("synthetic-retention-destination");
 	await runtime.activate();
 	app.decorate("restoreRuntime", runtime);
 	app.decorate("config", { DATABASE_URL: `file:${path}` } as never);
-	app.addHook("onClose", async () => {
-		await runtime.close();
-	});
 	await app.register(
 		fp(
 			async (server) => {
@@ -376,13 +407,36 @@ async function fixture(
 	await app.register(scheduler);
 	await app.ready();
 	const startupIndex = timeouts.mock.calls.findIndex(([, ms]) => ms === 30_000);
-	const start = () => {
-		clearTimeout(timeouts.mock.results[startupIndex]?.value);
-		const fn = timeouts.mock.calls[startupIndex]?.[0];
-		if (typeof fn !== "function") throw new Error("Startup callback missing");
-		fn();
+	const startup = timeouts.mock.calls[startupIndex]?.[0];
+	let manualRetentionTick: (() => void) | undefined;
+	const useRealDeadlines = () => {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	};
+	const start = (keepRealDeadlines = false) => {
+		if (typeof startup !== "function") throw new Error("Startup callback missing");
+		if (!keepRealDeadlines) {
+			clearTimeout(timeouts.mock.results[startupIndex]?.value);
+			startup();
+			return;
+		}
+		// Capture the production intervals synchronously, then drive them by hand while
+		// keeping the SQLite admission and result deadlines on the real clock.
+		const registrations = vi.spyOn(globalThis, "setInterval");
+		try {
+			startup();
+			const tick = registrations.mock.calls.find(([, ms]) => ms === 5_000)?.[0];
+			if (typeof tick !== "function") throw new Error("Retention interval missing");
+			manualRetentionTick = () => tick();
+		} finally {
+			for (const registration of registrations.mock.results) {
+				if (registration.type === "return") clearInterval(registration.value);
+			}
+			registrations.mockRestore();
+		}
 	};
 	const interval = () => {
+		if (manualRetentionTick) return manualRetentionTick();
 		const fn = intervals.mock.calls.find(([, ms]) => ms === 5_000)?.[0];
 		if (typeof fn !== "function") throw new Error("Retention interval missing");
 		fn();
@@ -405,15 +459,29 @@ async function fixture(
 		}
 		throw new Error("Synthetic retention did not drain within bounded ticks");
 	}
-	async function checkProtected() {
-		expect(await protectedRows(prisma)).toEqual(conserved);
-		expect(await readNativeInventoryDisplayPage(prisma, input)).toEqual(display);
-		expect(await prisma.$queryRawUnsafe("PRAGMA foreign_key_check")).toEqual([]);
-		expect(await prisma.$queryRawUnsafe("PRAGMA integrity_check")).toEqual([
+	async function checkProtected(client = prisma) {
+		expect(await protectedRows(client)).toEqual(conserved);
+		expect(await readNativeInventoryDisplayPage(client, input)).toEqual(display);
+		expect(await client.$queryRawUnsafe("PRAGMA foreign_key_check")).toEqual([]);
+		expect(await client.$queryRawUnsafe("PRAGMA integrity_check")).toEqual([
 			{ integrity_check: "ok" },
 		]);
 	}
-	return { app, prisma, start, interval, idle, drain, checkProtected, messages, state, entered };
+	return {
+		app,
+		prisma,
+		path,
+		runtime,
+		useRealDeadlines,
+		start,
+		interval,
+		idle,
+		drain,
+		checkProtected,
+		messages,
+		state,
+		entered,
+	};
 }
 beforeAll(() => {
 	templateDirectory = mkdtempSync(join(tmpdir(), "native-retention-template-"));
@@ -428,15 +496,43 @@ beforeEach(() => {
 	provider.schedule.mockReset().mockResolvedValue(undefined);
 	provider.work.mockReset().mockResolvedValue({ completed: 0 });
 });
-afterEach(async () => {
-	for (const release of releases.splice(0)) release();
-	for (const close of cleanup.splice(0)) await close();
-	vi.restoreAllMocks();
-	vi.useRealTimers();
-});
+async function settleFixtures() {
+	await runCleanup(
+		...releases.splice(0),
+		...cleanup.splice(0),
+		() => {
+			vi.restoreAllMocks();
+		},
+		() => {
+			vi.useRealTimers();
+		},
+	);
+}
+afterEach(settleFixtures);
 afterAll(() => rmSync(templateDirectory, { recursive: true, force: true }));
 
 describe("independent native retention with real SQLite and registry", () => {
+	it("cleans up the fixture and restores test globals when app close rejects", async () => {
+		const failure = new Error("Synthetic app close failure");
+		const f = await fixture("wal", 3, undefined, undefined, async () => {
+			throw failure;
+		});
+		const disconnect = f.prisma.$disconnect.bind(f.prisma);
+		let disconnected = false;
+		vi.spyOn(f.prisma, "$disconnect").mockImplementationOnce(async () => {
+			await disconnect();
+			disconnected = true;
+		});
+		const directory = dirname(f.path);
+		expect(existsSync(directory)).toBe(true);
+		expect(vi.isFakeTimers()).toBe(true);
+
+		await expect(settleFixtures()).rejects.toBe(failure);
+		expect(disconnected).toBe(true);
+		expect(existsSync(directory)).toBe(false);
+		expect(vi.isMockFunction(f.prisma.$disconnect)).toBe(false);
+		expect(vi.isFakeTimers()).toBe(false);
+	});
 	for (const journal of ["delete", "wal"] as const) {
 		it(`${journal}: drains while an accepted provider tick remains held`, async () => {
 			const providerGate = deferred(),
@@ -497,6 +593,234 @@ describe("independent native retention with real SQLite and registry", () => {
 			await f.checkProtected();
 		}, 60_000);
 	}
+	it.each([false, true])(
+		"preserves Queue Cleaner Activity through retention and restart (held writer: %s)",
+		async (held) => {
+			const instanceId = "activity-sonarr";
+			const logId = "original-activity";
+			const completedAt = new Date("2026-10-12T06:00:00.123Z");
+			const storedCompletedAt = "2026-10-12T06:00:00.123+00:00";
+			const f = await fixture("wal", 3, undefined, async (prisma) => {
+				await prisma.serviceInstance.create({
+					data: {
+						id: instanceId,
+						userId: "owner",
+						service: "SONARR",
+						label: "Synthetic Activity",
+						baseUrl: "http://fixture.invalid",
+						encryptedApiKey: "synthetic",
+						encryptionIv: "synthetic",
+					},
+				});
+				await prisma.queueCleanerConfig.create({ data: { instanceId } });
+				await prisma.queueCleanerLog.create({ data: { id: logId, instanceId, status: "running" } });
+			});
+			// The fixture captures the scheduled callbacks. The SQLite writer's own deadline is real.
+			f.useRealDeadlines();
+			const readActivity = () => {
+				const db = new Database(f.path, { readonly: true, fileMustExist: true });
+				try {
+					return {
+						logs: db
+							.prepare(
+								"SELECT id, instanceId, status, itemsCleaned, completedAt, message FROM queue_cleaner_logs",
+							)
+							.all(),
+						config: db
+							.prepare(
+								"SELECT lastRunAt, lastRunItemsCleaned, lastRunItemsSkipped FROM queue_cleaner_configs WHERE instanceId = ?",
+							)
+							.get(instanceId),
+					};
+				} finally {
+					db.close();
+				}
+			};
+			const original = readActivity();
+			const before = await counts(f.prisma);
+			const databaseUrl = `file:${f.path}`;
+			const peer = new Database(f.path, { fileMustExist: true, timeout: 0 });
+			let writer: ReturnType<typeof createRuntimePrismaClient> | undefined;
+			try {
+				const client = createRuntimePrismaClient(f.runtime);
+				writer = client;
+				if (held) peer.exec("BEGIN IMMEDIATE");
+				let reservationWasBusy = false;
+				const prepare = Database.prototype.prepare;
+				const reservation = vi.spyOn(Database.prototype, "prepare").mockImplementation(function (
+					this: Database.Database,
+					sql,
+				) {
+					const statement = prepare.call(this, sql);
+					if (
+						this !== peer &&
+						this.name === f.path &&
+						this.inTransaction &&
+						sql === 'UPDATE "RestoreRuntimeControl" SET "id"="id" WHERE 0'
+					) {
+						const run = statement.run;
+						statement.run = function (this: typeof statement, ...args: unknown[]) {
+							try {
+								return Reflect.apply(run, this, args);
+							} catch (error) {
+								if (error instanceof Database.SqliteError && error.code === "SQLITE_BUSY") {
+									reservationWasBusy = true;
+								}
+								throw error;
+							}
+						} as typeof statement.run;
+					}
+					return statement;
+				});
+				const result = await f.runtime
+					.runOperation(() =>
+						persistQueueCleanerRunResult(client.prisma, databaseUrl, {
+							logId,
+							instanceId,
+							itemsCleaned: 1,
+							itemsSkipped: 0,
+							itemsWarned: 0,
+							isDryRun: false,
+							cleanedItems: null,
+							skippedItems: null,
+							warnedItems: null,
+							status: "completed",
+							message: "Synthetic result",
+							durationMs: 20,
+							completedAt,
+						}),
+					)
+					.then(
+						() => ({ status: "completed" as const }),
+						(error: unknown) => ({ status: "refused" as const, error }),
+					)
+					.finally(() => reservation.mockRestore());
+				if (held) {
+					if (result.status !== "refused") throw new Error("Held writer allowed the result");
+					expect(isUnenteredQueueCleanerResultError(result.error)).toBe(true);
+					const diagnostic = queueCleanerSqliteDiagnosticsFrom(result.error);
+					expect(
+						reservationWasBusy ||
+							(diagnostic?.operation === "run-result-commit" &&
+								diagnostic.nativeCode === "SQLITE_BUSY"),
+					).toBe(true);
+					for (const [offset, tick] of [() => f.start(true), f.interval].entries()) {
+						tick();
+						await until(
+							() => f.app.schedulerRegistry.getStatus(RETENTION_JOB)?.totalFailures === offset + 1,
+							10_000,
+						);
+						await f.idle();
+						expect(f.app.schedulerRegistry.getStatus(RETENTION_JOB)).toMatchObject({
+							totalFailures: offset + 1,
+						});
+						const failures = f.messages.filter(
+							(row) => row.category === "native-inventory-retention-failed",
+						);
+						expect(failures).toHaveLength(offset + 1);
+						expect(failures.at(-1)).toMatchObject({
+							retentionBoundary: {
+								operation: "transaction-start",
+								transactionEntered: false,
+								nativeCode: "SQLITE_BUSY",
+							},
+						});
+						expect(readActivity()).toEqual(original);
+						expect(await counts(f.prisma)).toEqual(before);
+					}
+					peer.exec("COMMIT");
+					f.interval();
+				} else {
+					if (result.status === "refused") throw result.error;
+					f.start(true);
+				}
+				await f.drain();
+				expect(f.app.schedulerRegistry.getStatus(RETENTION_JOB)).toMatchObject({
+					lastSuccessAt: expect.any(String),
+					lastError: null,
+					totalFailures: held ? 2 : 0,
+				});
+				await f.checkProtected();
+			} finally {
+				if (peer.inTransaction) peer.exec("ROLLBACK");
+				peer.close();
+				await writer?.close();
+			}
+
+			await f.app.close();
+			await f.prisma.$disconnect();
+			const cold = readActivity();
+			if (held) {
+				expect(cold).toEqual(original);
+			} else {
+				expect(cold.logs).toEqual([
+					{
+						id: logId,
+						instanceId,
+						status: "completed",
+						itemsCleaned: 1,
+						completedAt: storedCompletedAt,
+						message: "Synthetic result",
+					},
+				]);
+				expect(cold.config).toEqual({
+					lastRunAt: storedCompletedAt,
+					lastRunItemsCleaned: 1,
+					lastRunItemsSkipped: 0,
+				});
+			}
+
+			const reopened = await openRestoreRuntime({ databaseUrl });
+			const scheduler = getQueueCleanerScheduler();
+			const unexpectedEffect = vi.fn(() => {
+				throw new Error("Unexpected effect during restart");
+			});
+			try {
+				await reopened.bindDestination("synthetic-retention-destination");
+				await reopened.activate();
+				const client = createRuntimePrismaClient(reopened);
+				try {
+					await reopened.runOperation(() =>
+						scheduler.initialize({
+							config: { DATABASE_URL: databaseUrl },
+							prisma: client.prisma,
+							arrClientFactory: { create: unexpectedEffect },
+							notificationService: { notify: unexpectedEffect },
+						} as unknown as Parameters<typeof scheduler.initialize>[0]),
+					);
+				} finally {
+					await scheduler.shutdown();
+					await client.close();
+				}
+			} finally {
+				await reopened.close();
+			}
+			expect(unexpectedEffect).not.toHaveBeenCalled();
+			const coldInventory = createTestPrismaClient(f.path);
+			try {
+				await f.checkProtected(coldInventory);
+			} finally {
+				await coldInventory.$disconnect();
+			}
+			const settled = readActivity();
+			if (held) {
+				expect(settled.config).toEqual(original.config);
+				expect(settled.logs).toEqual([
+					{
+						id: logId,
+						instanceId,
+						status: "error",
+						itemsCleaned: 0,
+						completedAt: expect.anything(),
+						message: expect.stringContaining("Clean was interrupted"),
+					},
+				]);
+			} else {
+				expect(settled).toEqual(cold);
+			}
+		},
+		60_000,
+	);
 	it("records real SQLite rollback as a sanitized retention failure and retries honestly", async () => {
 		const f = await fixture("delete", 3),
 			before = await counts(f.prisma);
