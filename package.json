@@ -65,7 +65,7 @@
 			"smol-toml@>=1.0.0 <1.9.0": "1.9.0",
 			"baseline-browser-mapping@>=2.0.0 <2.11.0": "2.11.19",
 			"defu@<=6.1.4": "6.1.5",
-			"vite": "7.3.7",
+			"vite": "7.3.8",
 			"tsup@8.5.1>chokidar": "5.0.0",
 			"@babel/core@7.29.6>semver": "7.8.6",
 			"@babel/helper-compilation-targets@7.28.6>semver": "7.8.6",
