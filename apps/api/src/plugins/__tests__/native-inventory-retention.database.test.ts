@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { setTimeout as pause } from "node:timers/promises";
 import { MessageChannel, Worker } from "node:worker_threads";
@@ -42,6 +42,19 @@ let templateDirectory: string;
 let template: string;
 const releases: Array<() => void> = [];
 const cleanup: Array<() => Promise<void>> = [];
+async function runCleanup(...steps: Array<() => void | Promise<void>>) {
+	const errors: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1)
+		throw new AggregateError(errors, "Native retention fixture cleanup failed");
+}
 function deferred() {
 	let resolve!: () => void;
 	const promise = new Promise<void>((done) => {
@@ -275,15 +288,18 @@ async function fixture(
 	children = 6_001,
 	transactionGate?: ReturnType<typeof deferred>,
 	prepare?: (prisma: Client) => Promise<void>,
+	onClose?: () => Promise<void>,
 ) {
 	const directory = mkdtempSync(join(tmpdir(), "native-retention-clock-"));
 	let disconnect: (() => Promise<void>) | undefined;
 	let closeApp: (() => Promise<void>) | undefined;
-	cleanup.push(async () => {
-		await closeApp?.();
-		await disconnect?.();
-		rmSync(directory, { recursive: true, force: true });
-	});
+	cleanup.push(() =>
+		runCleanup(
+			() => closeApp?.(),
+			() => disconnect?.(),
+			() => rmSync(directory, { recursive: true, force: true }),
+		),
+	);
 	chmodSync(directory, 0o700);
 	const path = join(directory, "fixture.db");
 	copyFileSync(template, path);
@@ -313,6 +329,7 @@ async function fixture(
 			}),
 		},
 	});
+	if (onClose) app.addHook("onClose", onClose);
 	closeApp = () => app.close();
 	const state = { workers: 0, liveWorkers: 0, teardown: false };
 	const entered = deferred();
@@ -479,15 +496,43 @@ beforeEach(() => {
 	provider.schedule.mockReset().mockResolvedValue(undefined);
 	provider.work.mockReset().mockResolvedValue({ completed: 0 });
 });
-afterEach(async () => {
-	for (const release of releases.splice(0)) release();
-	for (const close of cleanup.splice(0)) await close();
-	vi.restoreAllMocks();
-	vi.useRealTimers();
-});
+async function settleFixtures() {
+	await runCleanup(
+		...releases.splice(0),
+		...cleanup.splice(0),
+		() => {
+			vi.restoreAllMocks();
+		},
+		() => {
+			vi.useRealTimers();
+		},
+	);
+}
+afterEach(settleFixtures);
 afterAll(() => rmSync(templateDirectory, { recursive: true, force: true }));
 
 describe("independent native retention with real SQLite and registry", () => {
+	it("cleans up the fixture and restores test globals when app close rejects", async () => {
+		const failure = new Error("Synthetic app close failure");
+		const f = await fixture("wal", 3, undefined, undefined, async () => {
+			throw failure;
+		});
+		const disconnect = f.prisma.$disconnect.bind(f.prisma);
+		let disconnected = false;
+		vi.spyOn(f.prisma, "$disconnect").mockImplementationOnce(async () => {
+			await disconnect();
+			disconnected = true;
+		});
+		const directory = dirname(f.path);
+		expect(existsSync(directory)).toBe(true);
+		expect(vi.isFakeTimers()).toBe(true);
+
+		await expect(settleFixtures()).rejects.toBe(failure);
+		expect(disconnected).toBe(true);
+		expect(existsSync(directory)).toBe(false);
+		expect(vi.isMockFunction(f.prisma.$disconnect)).toBe(false);
+		expect(vi.isFakeTimers()).toBe(false);
+	});
 	for (const journal of ["delete", "wal"] as const) {
 		it(`${journal}: drains while an accepted provider tick remains held`, async () => {
 			const providerGate = deferred(),
@@ -553,6 +598,8 @@ describe("independent native retention with real SQLite and registry", () => {
 		async (held) => {
 			const instanceId = "activity-sonarr";
 			const logId = "original-activity";
+			const completedAt = new Date("2026-10-12T06:00:00.123Z");
+			const storedCompletedAt = "2026-10-12T06:00:00.123+00:00";
 			const f = await fixture("wal", 3, undefined, async (prisma) => {
 				await prisma.serviceInstance.create({
 					data: {
@@ -640,7 +687,7 @@ describe("independent native retention with real SQLite and registry", () => {
 							status: "completed",
 							message: "Synthetic result",
 							durationMs: 20,
-							completedAt: new Date(),
+							completedAt,
 						}),
 					)
 					.then(
@@ -688,6 +735,11 @@ describe("independent native retention with real SQLite and registry", () => {
 					f.start(true);
 				}
 				await f.drain();
+				expect(f.app.schedulerRegistry.getStatus(RETENTION_JOB)).toMatchObject({
+					lastSuccessAt: expect.any(String),
+					lastError: null,
+					totalFailures: held ? 2 : 0,
+				});
 				await f.checkProtected();
 			} finally {
 				if (peer.inTransaction) peer.exec("ROLLBACK");
@@ -707,12 +759,12 @@ describe("independent native retention with real SQLite and registry", () => {
 						instanceId,
 						status: "completed",
 						itemsCleaned: 1,
-						completedAt: expect.anything(),
+						completedAt: storedCompletedAt,
 						message: "Synthetic result",
 					},
 				]);
 				expect(cold.config).toEqual({
-					lastRunAt: expect.anything(),
+					lastRunAt: storedCompletedAt,
 					lastRunItemsCleaned: 1,
 					lastRunItemsSkipped: 0,
 				});
