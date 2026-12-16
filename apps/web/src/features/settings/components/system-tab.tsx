@@ -19,7 +19,7 @@ import {
 	Server,
 	Shield,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DataFreshness, PremiumSection, PremiumSkeleton } from "../../../components/layout";
 import { Button } from "../../../components/ui/button";
@@ -124,6 +124,22 @@ export function SystemTab() {
 	const { data: settings, isLoading } = useSystemSettings();
 	const { data: systemInfo } = useSystemInfo();
 	const { data: logFiles, refetch: refetchLogs, isError: logFilesError } = useLogFiles();
+	const [isRefreshingLogs, setIsRefreshingLogs] = useState(false);
+	const logRefreshInFlight = useRef(false);
+
+	const refreshLogs = async () => {
+		if (logRefreshInFlight.current) return;
+
+		logRefreshInFlight.current = true;
+		setIsRefreshingLogs(true);
+		try {
+			await refetchLogs({ cancelRefetch: false });
+		} finally {
+			logRefreshInFlight.current = false;
+			setIsRefreshingLogs(false);
+		}
+	};
+
 	const {
 		data: validationHealth,
 		isFetching: isValidationHealthFetching,
@@ -469,11 +485,13 @@ export function SystemTab() {
 								<Button
 									variant="ghost"
 									size="sm"
-									onClick={() => refetchLogs()}
-									className="gap-1.5 text-xs"
+									onClick={() => void refreshLogs()}
+									aria-busy={isRefreshingLogs}
+									aria-disabled={isRefreshingLogs}
+									className="gap-1.5 text-xs aria-disabled:opacity-50"
 								>
-									<RefreshCw className="h-3 w-3" />
-									Refresh
+									<RefreshCw className={cn("h-3 w-3", isRefreshingLogs && "animate-spin")} />
+									{isRefreshingLogs ? "Refreshing…" : "Refresh"}
 								</Button>
 							</div>
 
