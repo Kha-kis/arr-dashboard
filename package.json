@@ -75,8 +75,8 @@
 		}
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.6.9",
-		"@playwright/test": "^1.61.1",
+		"@biomejs/biome": "^2.6.10",
+		"@playwright/test": "^1.65.2",
 		"dotenv": "^17.4.2",
 		"eslint-plugin-unused-imports": "^4.4.1",
 		"knip": "^6.27.0",
