@@ -50,10 +50,15 @@ overrides:
   node-exports-info@1.6.0>semver: 7.8.6
   sucrase@3.35.1>tinyglobby: 0.2.15
 
+packageExtensionsChecksum: sha256-NWl4Ro+XT5WC+RV7FCkewEPYPvb5sF3h7xeFA+IC5rw=
+
 patchedDependencies:
   braces@3.0.3:
     hash: 277ba7048f96fdd6817ffd9621766a8433c8d93f6f6955cfcbf14982609d508e
     path: patches/braces@3.0.3.patch
+  next@16.4.5:
+    hash: 2054644accaaeaa389f23507e32b4738540f0d1fdbf32fb692a2f12ada61831d
+    path: patches/next@16.4.5.patch
 
 importers:
 
@@ -284,7 +289,7 @@ importers:
         version: 1.25.0(react@19.2.7)
       next:
         specifier: 16.4.5
-        version: 16.4.5(@babel/core@7.29.6)(@playwright/test@1.61.1)(@types/node@25.9.5)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+        version: 16.4.5(patch_hash=2054644accaaeaa389f23507e32b4738540f0d1fdbf32fb692a2f12ada61831d)(@babel/core@7.29.6)(@playwright/test@1.61.1)(@types/node@25.9.5)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       next-themes:
         specifier: ^0.4.6
         version: 0.4.6(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
@@ -8709,7 +8714,7 @@ snapshots:
       react: 19.2.7
       react-dom: 19.2.7(react@19.2.7)
 
-  next@16.4.5(@babel/core@7.29.6)(@playwright/test@1.61.1)(@types/node@25.9.5)(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
+  next@16.4.5(patch_hash=2054644accaaeaa389f23507e32b4738540f0d1fdbf32fb692a2f12ada61831d)(@babel/core@7.29.6)(@playwright/test@1.61.1)(@types/node@25.9.5)(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
     dependencies:
       '@next/env': 16.4.5
       '@swc/helpers': 0.5.23
@@ -8718,6 +8723,7 @@ snapshots:
       postcss: 8.5.23
       react: 19.2.7
       react-dom: 19.2.7(react@19.2.7)
+      semver: 7.8.6
       styled-jsx: 5.1.6(@babel/core@7.29.6)(react@19.2.7)
     optionalDependencies:
       '@next/swc-darwin-arm64': 16.4.5
