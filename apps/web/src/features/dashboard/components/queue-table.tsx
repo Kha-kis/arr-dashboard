@@ -11,8 +11,10 @@ import {
 	useQueueExpansion,
 	useQueueSelection,
 } from "../hooks";
+import { useQueueFieldPreferences } from "../lib/queue-field-preferences";
 import type { InstanceUrlMap } from "../types";
 import type { QueueAction } from "./queue-action-buttons";
+import { QueueFieldSelector } from "./queue-field-selector";
 import { QueueGroupCard } from "./queue-group-card";
 import { QueueItemCard } from "./queue-item-card";
 import { QueueSelectionToolbar } from "./queue-selection-toolbar";
@@ -74,6 +76,7 @@ export const QueueTable = ({
 
 	// Custom hooks for state management
 	const selection = useQueueSelection(items);
+	const { visibleFields, toggleField, resetFields } = useQueueFieldPreferences();
 	const expansion = useQueueExpansion();
 
 	// Filter selected items by action capability
@@ -193,6 +196,14 @@ export const QueueTable = ({
 
 	return (
 		<div className="space-y-4">
+			<div className="flex justify-end">
+				<QueueFieldSelector
+					visibleFields={visibleFields}
+					onToggle={toggleField}
+					onReset={resetFields}
+				/>
+			</div>
+
 			{/* Selection toolbar for bulk actions */}
 			<QueueSelectionToolbar
 				selectedItems={selection.selectedItems}
@@ -233,6 +244,7 @@ export const QueueTable = ({
 								}}
 							>
 								<QueueGroupCard
+									visibleFields={visibleFields}
 									groupKey={row.key}
 									title={row.title}
 									service={row.service}
@@ -277,6 +289,7 @@ export const QueueTable = ({
 							}}
 						>
 							<QueueItemCard
+								visibleFields={visibleFields}
 								item={item}
 								instanceUrl={instanceUrl}
 								issueLines={row.issueLines}

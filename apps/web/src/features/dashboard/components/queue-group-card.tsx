@@ -11,6 +11,7 @@ import type { QueueActionOptions } from "../../../hooks/api/useQueueActions";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getLinuxIsoName, useIncognitoMode } from "../../../lib/incognito";
 import { cn } from "../../../lib/utils";
+import type { QueueField } from "../lib/queue-field-preferences";
 import { buildKey, collectStatusLines } from "../lib/queue-utils";
 import type { InstanceUrlMap } from "../types";
 import type { QueueAction } from "./queue-action-buttons";
@@ -22,6 +23,7 @@ import { QueueItemMetadata } from "./queue-item-metadata";
 import { QueueProgress } from "./queue-progress";
 
 interface QueueGroupCardProps {
+	visibleFields: readonly QueueField[];
 	groupKey: string;
 	title: string;
 	service: QueueItem["service"];
@@ -73,6 +75,7 @@ export const QueueGroupCard = ({
 	onToggleSelect,
 	onAction,
 	onItemAction,
+	visibleFields,
 	onPrefetchManualImport,
 	isItemSelected,
 	onToggleItemSelect,
@@ -80,17 +83,7 @@ export const QueueGroupCard = ({
 	const [incognitoMode] = useIncognitoMode();
 	const { gradient: themeGradient } = useThemeGradient();
 
-	// Create a minimal item for metadata display
-	const firstItem = items[0];
-	const metadataItem: QueueItem = firstItem
-		? {
-				...firstItem,
-				downloadClient: undefined,
-				indexer: undefined,
-				size: undefined,
-				customFormatScore: undefined,
-			}
-		: ({} as QueueItem);
+	const metadataItem = items[0] ?? ({} as QueueItem);
 
 	return (
 		<div
@@ -187,6 +180,7 @@ export const QueueGroupCard = ({
 						</button>
 						<QueueItemMetadata
 							item={metadataItem}
+							visibleFields={[]}
 							instanceUrl={instanceUrl}
 							showGroupCount
 							groupCount={groupCount}
@@ -231,6 +225,7 @@ export const QueueGroupCard = ({
 								}}
 							>
 								<QueueItemCard
+									visibleFields={visibleFields}
 									item={item}
 									instanceUrl={itemUrl}
 									issueLines={collectStatusLines(item)}
