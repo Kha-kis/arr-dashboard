@@ -6,6 +6,7 @@
 
 import type { QueueItem } from "@arr/shared";
 import { BookOpen, Database, ExternalLink, Film, Globe, HardDrive, Music, Tv } from "lucide-react";
+import { formatBytes } from "../../../lib/format-utils";
 import {
 	getLinuxDownloadClient,
 	getLinuxIndexer,
@@ -13,9 +14,11 @@ import {
 	useIncognitoMode,
 } from "../../../lib/incognito";
 import { cn } from "../../../lib/utils";
+import type { QueueField } from "../lib/queue-field-preferences";
 import { formatSizeGB } from "../lib/queue-utils";
 
 interface QueueItemMetadataProps {
+	visibleFields: readonly QueueField[];
 	item: QueueItem;
 	instanceUrl?: string;
 	showGroupCount?: boolean;
@@ -60,9 +63,11 @@ export const QueueItemMetadata = ({
 	instanceUrl,
 	showGroupCount,
 	groupCount,
+	visibleFields,
 }: QueueItemMetadataProps) => {
 	const [incognitoMode] = useIncognitoMode();
-	const sizeText = formatSizeGB(item.size);
+	const sizeText = visibleFields.includes("size") ? formatSizeGB(item.size) : null;
+	const remainingSize = formatBytes(item.sizeleft);
 	const displayName = incognitoMode
 		? getLinuxInstanceName(item.instanceName ?? "")
 		: item.instanceName;
@@ -111,7 +116,7 @@ export const QueueItemMetadata = ({
 				))}
 
 			{/* Download client */}
-			{item.downloadClient && (
+			{visibleFields.includes("client") && item.downloadClient && (
 				<span className="inline-flex items-center gap-1.5 text-muted-foreground">
 					<HardDrive className="h-3 w-3" />
 					{incognitoMode ? getLinuxDownloadClient(item.downloadClient) : item.downloadClient}
@@ -119,14 +124,14 @@ export const QueueItemMetadata = ({
 			)}
 
 			{/* Indexer */}
-			{item.indexer && (
+			{visibleFields.includes("indexer") && item.indexer && (
 				<span className="inline-flex items-center gap-1.5 text-muted-foreground">
 					<Globe className="h-3 w-3" />
 					{incognitoMode ? getLinuxIndexer(item.indexer) : item.indexer}
 				</span>
 			)}
 
-			{item.customFormatScore != null && (
+			{visibleFields.includes("score") && item.customFormatScore != null && (
 				<span className="inline-flex items-center rounded-full border border-border/30 bg-muted/20 px-2 py-0.5 font-medium text-muted-foreground">
 					Provider-reported Custom Format Score: {item.customFormatScore}
 				</span>
@@ -134,6 +139,13 @@ export const QueueItemMetadata = ({
 
 			{/* Size */}
 			{sizeText && <span className="text-muted-foreground font-mono">{sizeText}</span>}
+
+			{visibleFields.includes("protocol") && item.protocol && (
+				<span className="text-muted-foreground">Protocol: {item.protocol}</span>
+			)}
+			{visibleFields.includes("remainingSize") && remainingSize !== "-" && (
+				<span className="text-muted-foreground">Remaining: {remainingSize}</span>
+			)}
 
 			{/* Group count */}
 			{showGroupCount && groupCount && (
