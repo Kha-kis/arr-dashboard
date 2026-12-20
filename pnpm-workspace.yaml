@@ -26,3 +26,9 @@ allowUnusedPatches: false
 ignorePatchFailures: false
 patchedDependencies:
   braces@3.0.3: patches/braces@3.0.3.patch
+  'next@16.4.5': patches/next@16.4.5.patch
+
+packageExtensions:
+  'next@16.4.5':
+    dependencies:
+      semver: '7.8.6'
