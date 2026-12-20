@@ -13,6 +13,7 @@ import type { QueueActionOptions } from "../../../hooks/api/useQueueActions";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getLinuxIsoName, useIncognitoMode } from "../../../lib/incognito";
 import { cn } from "../../../lib/utils";
+import type { QueueField } from "../lib/queue-field-preferences";
 import type { StatusLine } from "../lib/queue-utils";
 import { computeProgressValue, summarizeIssueCounts } from "../lib/queue-utils";
 import type { QueueAction } from "./queue-action-buttons";
@@ -23,6 +24,7 @@ import { QueueProgress } from "./queue-progress";
 import { QueueStatusMessages } from "./queue-status-messages";
 
 export interface QueueItemCardProps {
+	visibleFields: readonly QueueField[];
 	item: QueueItem;
 	instanceUrl?: string;
 	issueLines: StatusLine[];
@@ -52,6 +54,7 @@ export const QueueItemCard = memo(function QueueItemCard({
 	showChangeCategory,
 	onToggleSelect,
 	onAction,
+	visibleFields,
 	onPrefetchManualImport,
 	primaryAction,
 }: QueueItemCardProps) {
@@ -141,7 +144,11 @@ export const QueueItemCard = memo(function QueueItemCard({
 									? getLinuxIsoName(item.title ?? "Unnamed item")
 									: (item.title ?? "Unnamed item")}
 							</p>
-							<QueueItemMetadata item={item} instanceUrl={instanceUrl} />
+							<QueueItemMetadata
+								item={item}
+								instanceUrl={instanceUrl}
+								visibleFields={visibleFields}
+							/>
 						</div>
 						{issueLines.length > 0 && <QueueStatusMessages lines={issueLines} />}
 					</div>

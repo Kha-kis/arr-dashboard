@@ -295,3 +295,117 @@ describe("maintained ordinary queue UI controls", () => {
 		},
 	);
 });
+
+describe("Activity Queue field choices", () => {
+	it("keeps field choices on individual release cards with no requests", async () => {
+		const fetch = vi.fn(async () => new Response(null, { status: 500 }));
+		vi.stubGlobal("fetch", fetch);
+		mount([
+			row("radarr", 1, { customFormatScore: 0, protocol: "torrent", sizeleft: 0 }),
+			row("sonarr", 2, {
+				service: "sonarr",
+				seriesId: 42,
+				series: { id: 42, title: "Field choices series" },
+				protocol: "usenet",
+				sizeleft: 1024,
+				customFormatScore: -4,
+			}),
+			row("sonarr", 3, {
+				service: "sonarr",
+				seriesId: 42,
+				protocol: "usenet",
+				sizeleft: 2048,
+				customFormatScore: 25,
+			}),
+		]);
+		expect(screen.getByText("Provider-reported Custom Format Score: 0")).toBeInTheDocument();
+		expect(screen.queryByText("Protocol: usenet")).not.toBeInTheDocument();
+		const group = screen.getByRole("button", { name: /Field choices series/ });
+		const [selection] = screen.getAllByRole("checkbox");
+		if (!selection) throw new Error("Queue selection checkbox is missing");
+		fireEvent.click(selection);
+		expect(screen.getByText("1 item selected")).toBeInTheDocument();
+		const fields = screen.getByRole("button", { name: "Queue fields" });
+		fireEvent.keyDown(fields, { key: "ArrowDown", code: "ArrowDown" });
+		fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Protocol" }));
+		fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Remaining size" }));
+		expect(screen.queryByText("Protocol: usenet")).not.toBeInTheDocument();
+		expect(screen.getAllByText("Protocol: torrent")).toHaveLength(1);
+		expect(screen.getByText("Remaining: 0 B")).toBeInTheDocument();
+		fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape", code: "Escape" });
+		await waitFor(() => expect(fields).toHaveFocus());
+		expect(screen.getByText("1 item selected")).toBeInTheDocument();
+		fireEvent.click(group);
+		expect(screen.getAllByText("Protocol: torrent")).toHaveLength(1);
+		expect(screen.getAllByText("Protocol: usenet")).toHaveLength(2);
+		expect(screen.getByText("Remaining: 1.0 KB")).toBeInTheDocument();
+		expect(screen.getByText("Remaining: 2.0 KB")).toBeInTheDocument();
+		expect(screen.getByText("Provider-reported Custom Format Score: -4")).toBeInTheDocument();
+		expect(screen.getByText("Provider-reported Custom Format Score: 25")).toBeInTheDocument();
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("remembers hidden score after a remount and resets the original defaults", () => {
+		const rows = [row("radarr", 1, { customFormatScore: 0 })];
+		mount(rows);
+		const opener = screen.getByRole("button", { name: "Queue fields" });
+		fireEvent.keyDown(opener, { key: "ArrowDown", code: "ArrowDown" });
+		fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Custom Format Score" }));
+		expect(screen.queryByText("Provider-reported Custom Format Score: 0")).not.toBeInTheDocument();
+		cleanup();
+		mount(rows);
+		expect(screen.queryByText("Provider-reported Custom Format Score: 0")).not.toBeInTheDocument();
+		fireEvent.keyDown(screen.getByRole("button", { name: "Queue fields" }), {
+			key: "ArrowDown",
+			code: "ArrowDown",
+		});
+		fireEvent.click(screen.getByRole("menuitem", { name: "Reset defaults" }));
+		expect(screen.getByText("Provider-reported Custom Format Score: 0")).toBeInTheDocument();
+	});
+
+	it("keeps an intentionally empty choice and recovers from malformed or unavailable storage", () => {
+		const key = "arr-activity-queue-fields";
+		const scoreLabel = "Provider-reported Custom Format Score: 0";
+		const rows = [row("radarr", 1, { customFormatScore: 0 })];
+		localStorage.setItem(key, "[]");
+		mount(rows);
+		expect(screen.queryByText(scoreLabel)).not.toBeInTheDocument();
+		cleanup();
+
+		localStorage.setItem(key, JSON.stringify(["unexpected field"]));
+		mount(rows);
+		expect(screen.getByText(scoreLabel)).toBeInTheDocument();
+		cleanup();
+
+		const getter = Storage.prototype.getItem;
+		const setter = Storage.prototype.setItem;
+		const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+			this: Storage,
+			name,
+		) {
+			if (name === key) throw new DOMException("Unavailable", "SecurityError");
+			return getter.call(this, name);
+		});
+		const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+			this: Storage,
+			name,
+			value,
+		) {
+			if (name === key) throw new DOMException("Unavailable", "SecurityError");
+			setter.call(this, name, value);
+		});
+		try {
+			mount(rows);
+			expect(screen.getByText(scoreLabel)).toBeInTheDocument();
+			fireEvent.keyDown(screen.getByRole("button", { name: "Queue fields" }), {
+				key: "ArrowDown",
+				code: "ArrowDown",
+			});
+			fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Custom Format Score" }));
+			expect(screen.queryByText(scoreLabel)).not.toBeInTheDocument();
+		} finally {
+			read.mockRestore();
+			write.mockRestore();
+		}
+	});
+});
