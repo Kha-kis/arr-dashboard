@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statfsSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -26,6 +27,7 @@ import {
 	SqliteRestoreRuntimeEnrollmentError,
 } from "../restore-runtime-sqlite-enrollment.js";
 import { resolveSqliteRestoreStorage } from "../restore-runtime-sqlite-storage.js";
+import { inspectSqliteNativeWitness } from "../restore-runtime-sqlite-witness.js";
 import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
 
 describe("SQLite Restore destination-owned cold storage enrollment", () => {
@@ -106,23 +108,27 @@ describe("SQLite Restore destination-owned cold storage enrollment", () => {
 			join(coordinator, "owner.sqlite3"),
 			join(coordinator, "operations.sqlite3"),
 		];
-		const [database, parent, coordination, owner, operations] = paths.map((path) =>
-			lstatSync(path, { bigint: true }),
-		);
+		const stats = paths.map((path) => lstatSync(path, { bigint: true }));
+		const [, , coordination, owner, operations] = stats;
+		const type = statfsSync(directory, { bigint: true }).type;
+		const version = type === 0x9123683en ? 3 : type === 0x2fc12fc1n ? 2 : 1;
+		const witnesses = version === 1 ? [] : paths.map(inspectSqliteNativeWitness);
+		const domain = version === 3 ? witnesses[1]!.btrfsIdentity : witnesses[0]?.lineage;
+		if (version === 3) {
+			expect(domain).toMatch(/^[a-f0-9]{32}:[a-f0-9]{16}$/);
+			expect(witnesses[2]!.btrfsIdentity).toBe(domain);
+			expect(new Set(witnesses.map((witness) => witness.handle)).size).toBe(5);
+		}
 		expect(binding()).toEqual([
 			{
 				id: 1,
-				protocolVersion: 1,
-				databaseDevice: String(database!.dev),
-				databaseInode: String(database!.ino),
-				directoryDevice: String(parent!.dev),
-				directoryInode: String(parent!.ino),
-				coordinationDevice: String(coordination!.dev),
-				coordinationInode: String(coordination!.ino),
-				ownerDevice: String(owner!.dev),
-				ownerInode: String(owner!.ino),
-				operationsDevice: String(operations!.dev),
-				operationsInode: String(operations!.ino),
+				protocolVersion: version,
+				...Object.fromEntries(
+					["database", "directory", "coordination", "owner", "operations"].flatMap((role, i) => [
+						[`${role}Device`, domain ?? String(stats[i]!.dev)],
+						[`${role}Inode`, witnesses[i]?.handle ?? String(stats[i]!.ino)],
+					]),
+				),
 			},
 		]);
 		expect(Number(coordination!.mode & 0o777n)).toBe(0o700);
@@ -243,7 +249,7 @@ describe("SQLite Restore destination-owned cold storage enrollment", () => {
 		async (kind) => {
 			const first = await enroll();
 			await first.ownership.close();
-			if (kind === "version") main.exec("UPDATE SqliteRestoreStorageBinding SET protocolVersion=2");
+			if (kind === "version") main.exec("UPDATE SqliteRestoreStorageBinding SET protocolVersion=4");
 			if (kind === "identity") main.exec("UPDATE SqliteRestoreStorageBinding SET ownerInode='0'");
 			if (kind === "extra-row")
 				main.exec(

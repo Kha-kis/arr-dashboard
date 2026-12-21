@@ -11,6 +11,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statfsSync,
 } from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,6 +26,7 @@ import {
 	classifySqliteBindingObject,
 	classifySqliteUnavailableStorageObject,
 } from "../restore-runtime-sqlite-enrollment.js";
+import { inspectSqliteNativeWitness } from "../restore-runtime-sqlite-witness.js";
 import * as postgres from "../runtime-schema-postgres.js";
 import {
 	loadRuntimeSchemaRegistry,
@@ -236,6 +238,32 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 		}
 	};
 	const synchronize = () => sqlite.synchronizeSqliteRuntimeSchema(url);
+	// Exercise the legacy diagnostic even on filesystems that enroll natively.
+	const installLegacyBinding = () => {
+		const coordination = `${path}.arr-restore-runtime`;
+		const values = [
+			path,
+			directory,
+			coordination,
+			join(coordination, "owner.sqlite3"),
+			join(coordination, "operations.sqlite3"),
+		].flatMap((file) => {
+			const stat = lstatSync(file, { bigint: true });
+			return [String(stat.dev), String(stat.ino)];
+		});
+		database((db) =>
+			db
+				.prepare(`UPDATE SqliteRestoreStorageBinding SET protocolVersion=1,
+			databaseDevice=?, databaseInode=?, directoryDevice=?, directoryInode=?,
+			coordinationDevice=?, coordinationInode=?, ownerDevice=?, ownerInode=?,
+			operationsDevice=?, operationsInode=?`)
+				.run(...values),
+		);
+	};
+	const nativeVersion = () => {
+		const type = statfsSync(directory, { bigint: true }).type;
+		return type === 0x9123683en ? 3 : type === 0x2fc12fc1n ? 2 : 1;
+	};
 	const isApplicationDdl = (sql: string) =>
 		sql.startsWith("CREATE TABLE ") &&
 		!/^CREATE TABLE "(?:RestoreRuntimeControl|ArrSqliteEnrollmentIntent)"/.test(sql);
@@ -455,7 +483,10 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 							storageBinding: {
 								header: "valid",
 								objects: [
-									{ object: "database", classification: "inode-mismatch" },
+									{
+										object: "database",
+										classification: nativeVersion() === 1 ? "inode-mismatch" : "handle-mismatch",
+									},
 									{ object: "directory", classification: "match" },
 									{ object: "coordination", classification: "match" },
 									{ object: "owner", classification: "match" },
@@ -474,6 +505,7 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 		"classifies all five stored device mismatches while preserving inode values and refusing startup",
 		async () => {
 			await synchronize();
+			installLegacyBinding();
 			database((db) =>
 				db.exec(`UPDATE SqliteRestoreStorageBinding SET
 				databaseDevice=CASE WHEN databaseDevice='0' THEN '1' ELSE '0' END,
@@ -556,9 +588,10 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 		"marks malformed binding identity and header fields invalid without exposing values",
 		async () => {
 			await synchronize();
+			installLegacyBinding();
 			database((db) =>
 				db.exec(
-					"UPDATE SqliteRestoreStorageBinding SET protocolVersion=3, databaseInode='private-binding-value'",
+					"UPDATE SqliteRestoreStorageBinding SET protocolVersion=4, databaseInode='private-binding-value'",
 				),
 			);
 			const before = readFileSync(path);
@@ -681,12 +714,17 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 				destinationInstallationId: null,
 			}),
 		]);
+		const version = nativeVersion();
+		const native = version === 1 ? undefined : inspectSqliteNativeWitness(path);
 		expect(rows("SqliteRestoreStorageBinding")).toEqual([
 			expect.objectContaining({
 				id: 1,
-				protocolVersion: 1,
-				databaseDevice: String(lstatSync(path, { bigint: true }).dev),
-				databaseInode: String(lstatSync(path, { bigint: true }).ino),
+				protocolVersion: version,
+				databaseDevice:
+					version === 3
+						? inspectSqliteNativeWitness(directory).btrfsIdentity
+						: (native?.lineage ?? String(lstatSync(path, { bigint: true }).dev)),
+				databaseInode: native?.handle ?? String(lstatSync(path, { bigint: true }).ino),
 			}),
 		]);
 		expect(rows("ArrSchemaMigrationReceipt")).toEqual([
