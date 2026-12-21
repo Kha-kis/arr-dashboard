@@ -62,7 +62,7 @@ import {
 	type PlexSettlementLibrary,
 	plexExternalIds,
 } from "./plex-client.js";
-import { collectWithinPlexBudget } from "./plex-collection-budget.js";
+import { collectWithinPlexBudget, PlexCollectionDeadlineError } from "./plex-collection-budget.js";
 import {
 	classifyPlexCatalogChanges,
 	classifyPlexHistoryFailure,
@@ -528,6 +528,14 @@ function unpublishedResult(error: unknown, attemptStartedAt?: Date): PlexCacheRe
 			attemptStartedAt,
 		});
 	}
+	if (error instanceof PlexCollectionDeadlineError) {
+		return unpublishedCollection({
+			errors: 1,
+			errorMessages: [error.message],
+			reasons: ["collection-deadline-exceeded"],
+			attemptStartedAt,
+		});
+	}
 	return unpublishedCollection({
 		errors: 1,
 		errorMessages: [
@@ -633,7 +641,9 @@ export async function refreshPlexCacheWithAttempt(
 			}
 		}
 		const result = unpublishedResult(publicationError, attempt.attemptedAt);
-		log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
+		if (!(error instanceof PlexCollectionDeadlineError)) {
+			log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
+		}
 		return result;
 	}
 }
