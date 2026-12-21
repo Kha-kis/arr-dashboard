@@ -8,6 +8,8 @@ type NativeWitness = Readonly<{
 	device: bigint;
 	inode: bigint;
 	lineage: string;
+	/** Btrfs directories only, full filesystem UUID and subvolume ID. */
+	btrfsIdentity?: string;
 	handle: string;
 	mountId: number;
 }>;

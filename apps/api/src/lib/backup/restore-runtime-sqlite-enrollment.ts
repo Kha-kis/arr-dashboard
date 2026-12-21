@@ -77,25 +77,56 @@ const COLUMNS = [
 	"operationsInode",
 ] as const;
 type Binding = Record<(typeof COLUMNS)[number], string | number>;
-type BindingVersion = 1 | 2;
+type BindingVersion = 1 | 2 | 3;
+type NativeWitness = ReturnType<typeof inspectSqliteNativeWitness>;
+type BindingTarget = {
+	version: BindingVersion;
+	directoryProbe?: NativeWitness;
+};
 
-// Other qualified local filesystems keep their existing protocol. A protocol 2
-// row on any other filesystem is refused, regardless of its device or inode.
+// Native protocols are filesystem-specific. Never reinterpret a persisted row
+// based on the current mount, or downgrade when a witness is unavailable.
 const ZFS_MAGIC = 0x2fc12fc1n;
+const BTRFS_MAGIC = 0x9123683en;
 
-function bindingVersionForEnrollment(storage: SqliteRestoreStorage): BindingVersion {
-	if (statfsSync(storage.directoryPath, { bigint: true }).type !== ZFS_MAGIC) return 1;
+function selectEnrollmentTarget(storage: SqliteRestoreStorage): BindingTarget {
+	const { type } = statfsSync(storage.directoryPath, { bigint: true });
+	if (type !== ZFS_MAGIC && type !== BTRFS_MAGIC) return { version: 1 };
 	// Check the filesystem can supply native evidence before creating a cold
 	// enrollment intent. The full five-object proof is still required later.
 	const witness = inspectSqliteNativeWitness(storage.directoryPath);
 	if (
-		witness.filesystemType !== ZFS_MAGIC ||
+		witness.filesystemType !== type ||
+		(type === BTRFS_MAGIC && !validBtrfsIdentity(witness.btrfsIdentity)) ||
 		!validLineage(witness.lineage) ||
 		!validHandle(witness.handle)
 	)
 		throw new SqliteRestoreRuntimeEnrollmentError();
-	return 2;
+	if (type === ZFS_MAGIC) return { version: 2 };
+	const stat = lstatSync(storage.directoryPath, { bigint: true });
+	if (
+		!stat.isDirectory() ||
+		stat.dev !== witness.device ||
+		stat.ino !== witness.inode ||
+		!Number.isSafeInteger(witness.mountId) ||
+		witness.mountId <= 0
+	)
+		throw new SqliteRestoreRuntimeEnrollmentError();
+	return { version: 3, directoryProbe: witness };
 }
+
+function assertSameBtrfsDirectory(probe: NativeWitness, current: NativeWitness): void {
+	if (
+		probe.device !== current.device ||
+		probe.inode !== current.inode ||
+		probe.mountId !== current.mountId ||
+		probe.lineage !== current.lineage ||
+		probe.handle !== current.handle ||
+		probe.btrfsIdentity !== current.btrfsIdentity
+	)
+		throw new SqliteRestoreRuntimeEnrollmentError();
+}
+
 type SqliteStorageObject = "database" | "directory" | "coordination" | "owner" | "operations";
 type SqliteStorageClassification =
 	| "match"
@@ -211,7 +242,12 @@ export function parseSqliteRestoreRuntimeRecord(
 }
 
 function bindingHeaderIsValid(binding: Binding): boolean {
-	return binding.id === 1 && (binding.protocolVersion === 1 || binding.protocolVersion === 2);
+	return (
+		binding.id === 1 &&
+		(binding.protocolVersion === 1 ||
+			binding.protocolVersion === 2 ||
+			binding.protocolVersion === 3)
+	);
 }
 
 export function classifySqliteBindingObject(
@@ -236,6 +272,10 @@ function validLineage(value: unknown): value is string {
 	return typeof value === "string" && /^[0-9a-f]{16}$/.test(value) && value !== "0000000000000000";
 }
 
+function validBtrfsIdentity(value: unknown): value is string {
+	return typeof value === "string" && /^(?!0{32}:)[0-9a-f]{32}:(?!0{16}$)[0-9a-f]{16}$/.test(value);
+}
+
 function validHandle(value: unknown): value is string {
 	return typeof value === "string" && /^[1-9][0-9]{0,9}:(?:[0-9a-f]{2}){1,128}$/.test(value);
 }
@@ -245,9 +285,10 @@ function classifyNativeBinding(
 	storedHandle: unknown,
 	currentLineage: unknown,
 	currentHandle: unknown,
+	validIdentity: (value: unknown) => boolean,
 ): SqliteStorageClassification {
-	if (!validLineage(storedLineage) || !validHandle(storedHandle)) return "invalid";
-	if (!validLineage(currentLineage) || !validHandle(currentHandle)) return "unknown";
+	if (!validIdentity(storedLineage) || !validHandle(storedHandle)) return "invalid";
+	if (!validIdentity(currentLineage) || !validHandle(currentHandle)) return "unknown";
 	if (storedLineage !== currentLineage)
 		return storedHandle === currentHandle ? "lineage-mismatch" : "lineage-and-handle-mismatch";
 	return storedHandle === currentHandle ? "match" : "handle-mismatch";
@@ -258,14 +299,21 @@ function compareBinding(binding: Binding, current: Binding): SqliteStorageBindin
 		header: bindingHeaderIsValid(binding) ? "valid" : "invalid",
 		objects: STORAGE_OBJECTS.map(({ object, device, inode }) => ({
 			object,
-			classification: (binding.protocolVersion === 2
-				? classifyNativeBinding
-				: classifySqliteBindingObject)(
-				binding[device],
-				binding[inode],
-				current[device],
-				current[inode],
-			),
+			classification:
+				binding.protocolVersion === 2 || binding.protocolVersion === 3
+					? classifyNativeBinding(
+							binding[device],
+							binding[inode],
+							current[device],
+							current[inode],
+							binding.protocolVersion === 3 ? validBtrfsIdentity : validLineage,
+						)
+					: classifySqliteBindingObject(
+							binding[device],
+							binding[inode],
+							current[device],
+							current[inode],
+						),
 		})),
 	};
 }
@@ -281,7 +329,7 @@ export function classifySqliteUnavailableStorageObject(
 
 function captureBinding(
 	storage: SqliteRestoreStorage,
-	version: BindingVersion,
+	{ version, directoryProbe }: BindingTarget,
 	diagnosticBinding?: Binding,
 ): Binding {
 	storage.assertUnchanged();
@@ -303,16 +351,13 @@ function captureBinding(
 				result[`${prefix}Inode`] = String(stat.ino);
 				continue;
 			}
-			if (
-				prefix === "directory" || prefix === "coordination"
-					? !stat.isDirectory()
-					: !stat.isFile() || stat.nlink !== 1n
-			) {
+			const directory = prefix === "directory" || prefix === "coordination";
+			if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n) {
 				throw new SqliteRestoreRuntimeEnrollmentError();
 			}
 			const native = inspectSqliteNativeWitness(path);
 			if (
-				native.filesystemType !== ZFS_MAGIC ||
+				native.filesystemType !== (version === 3 ? BTRFS_MAGIC : ZFS_MAGIC) ||
 				stat.dev !== native.device ||
 				stat.ino !== native.inode ||
 				!validLineage(native.lineage) ||
@@ -329,9 +374,26 @@ function captureBinding(
 			}
 			filesystem ??= native;
 			handles.add(native.handle);
-			// The legacy TEXT columns are fixed-width slots of the versioned
-			// record. V2 assigns each pair a lineage and opaque handle.
-			result[`${prefix}Device`] = native.lineage;
+			if (version === 3) {
+				// Handles can repeat on an independent Btrfs filesystem. Both
+				// directories must attest to one domain, and all five pins must
+				// share the current mount, device and f_fsid checked above.
+				if (prefix === "directory") {
+					if (directoryProbe) assertSameBtrfsDirectory(directoryProbe, native);
+					if (!validBtrfsIdentity(native.btrfsIdentity))
+						throw new SqliteRestoreRuntimeEnrollmentError();
+					// The database was observed first. Its domain becomes known
+					// only once we have also pinned the containing directory.
+					result.databaseDevice = native.btrfsIdentity;
+					result.directoryDevice = native.btrfsIdentity;
+				} else if (prefix !== "database") {
+					if (prefix === "coordination" && native.btrfsIdentity !== result.directoryDevice)
+						throw new SqliteRestoreRuntimeEnrollmentError();
+					result[`${prefix}Device`] = result.directoryDevice;
+				}
+			} else {
+				result[`${prefix}Device`] = native.lineage;
+			}
 			result[`${prefix}Inode`] = native.handle;
 		} catch (error) {
 			if (diagnosticBinding && typeof error === "object" && error !== null) {
@@ -366,7 +428,12 @@ function assertBinding(
 ): void {
 	const current = captureBinding(
 		storage,
-		binding.protocolVersion === 2 ? 2 : 1,
+		{
+			version:
+				binding.protocolVersion === 2 || binding.protocolVersion === 3
+					? binding.protocolVersion
+					: 1,
+		},
 		includeDiagnostic ? binding : undefined,
 	);
 	if (
@@ -450,11 +517,11 @@ export async function enrollSqliteRestoreRuntimeStorage(
 			// Only new durable enrollment can require one newly observed handle.
 			if (requireCompleted || descriptor === undefined)
 				throw new SqliteRestoreRuntimeEnrollmentError();
-			const version = bindingVersionForEnrollment(storage);
+			const target = selectEnrollmentTarget(storage);
 			writer.exec("ROLLBACK");
 			writer.exec("BEGIN EXCLUSIVE");
 			enrollment = prepareSqliteEnrollment(writer, storage, fence, false);
-			binding = captureBinding(storage, version);
+			binding = captureBinding(storage, target);
 		} else {
 			if (rows.length !== 1) throw new SqliteRestoreRuntimeEnrollmentError();
 			binding = rows[0]!;
@@ -656,11 +723,11 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 		let binding: Binding;
 		let enrollment: ReturnType<typeof prepareSqliteEnrollment> | undefined;
 		if (cold) {
-			const version = bindingVersionForEnrollment(storage);
+			const target = selectEnrollmentTarget(storage);
 			enrollment = timeSqliteStartupPhase("cold-enrollment-check", () =>
 				prepareSqliteEnrollment(writer, storage, fence, true),
 			);
-			binding = captureBinding(storage, version);
+			binding = captureBinding(storage, target);
 		} else {
 			if (hasSqliteEnrollmentIntent(writer)) throw new RuntimeSchemaStartupError();
 			binding = timeSqliteStartupPhase("storage-binding-validation", () => {
@@ -699,10 +766,10 @@ export async function provisionSqliteRestoreRuntimeSchema<Plan>(
 			retireSqliteEnrollment(writer, enrollment);
 			plan = operation.preflight(writer);
 		}
+		const upgrade =
+			!cold && binding.protocolVersion === 1 ? selectEnrollmentTarget(storage) : undefined;
 		const successor =
-			!cold && binding.protocolVersion === 1 && bindingVersionForEnrollment(storage) === 2
-				? captureBinding(storage, 2)
-				: undefined;
+			upgrade && upgrade.version !== 1 ? captureBinding(storage, upgrade) : undefined;
 		await operation.apply(writer, plan, assertOwned);
 		await assertOwned();
 		if (enrollment) {

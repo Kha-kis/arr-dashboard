@@ -6,6 +6,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statfsSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -17,20 +18,123 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 
-if (process.platform !== "linux") {
-	test("Linux storage witness is not built on other platforms", { skip: true }, () => {});
-} else {
+test("only pinned directories can be reopened for Btrfs identity queries", () => {
 	const source = readFileSync(
 		new URL("../native/sqlite-storage-witness.c", import.meta.url),
 		"utf8",
 	);
-	test("native implementation is metadata-only and pins the target without opening contents", () => {
-		assert.match(source, /O_PATH\s*\|\s*O_NOFOLLOW\s*\|\s*O_CLOEXEC/);
-		assert.match(source, /fstat\s*\(/);
-		assert.match(source, /fstatfs\s*\(/);
-		assert.match(source, /name_to_handle_at\s*\(fd,\s*"",[\s\S]*AT_EMPTY_PATH/);
-		assert.doesNotMatch(source, /open_by_handle_at|\bO_RDONLY\b|\bO_RDWR\b|\bread\s*\(/);
-	});
+	assert.deepEqual(source.match(/\bopen(?:at)?\s*\([^;]+\);/g)?.sort(), [
+		"open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);",
+		'openat(pin, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);',
+	]);
+	assert.match(source, /if \(!S_ISDIR\(st->st_mode\)\) return 0;\s*int directory = openat/);
+	assert.match(source, /fstat\s*\(/);
+	assert.match(source, /fstatfs\s*\(/);
+	assert.match(source, /name_to_handle_at\s*\(fd,\s*"",[\s\S]*AT_EMPTY_PATH/);
+	assert.doesNotMatch(
+		source,
+		/open_by_handle_at|\bO_RDWR\b|\bO_WRONLY\b|\b(?:fopen|read|pread)\s*\(/,
+	);
+});
+
+// Compile the actual directory helper with synthetic descriptor and ioctl results.
+// This exercises both kernel behaviors even when the test volume isn't Btrfs.
+test("Btrfs subvolume identity requires a successful ioctl and a populated tree", (t) => {
+	const msvc = process.platform === "win32" && process.env.VCToolsInstallDir;
+	if (process.platform !== "linux" && !msvc) return t.skip("Requires a C11 compiler");
+
+	const source = readFileSync(
+		new URL("../native/sqlite-storage-witness.c", import.meta.url),
+		"utf8",
+	);
+	const start = source.indexOf("struct arr_fs_info {");
+	const end = source.indexOf("static void reject(");
+	assert.ok(start >= 0 && end > start);
+
+	const root = mkdtempSync(join(tmpdir(), "arr-subvol-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const exe = join(root, msvc ? "subvol.exe" : "subvol");
+	const fixture = join(root, "subvol.c");
+	writeFileSync(
+		fixture,
+		`#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#define HANDLE_MAX 128
+#define _IOR(type, nr, size) (nr)
+struct file_handle { unsigned handle_bytes; int handle_type; };
+struct stat { int st_mode, st_dev, st_ino; };
+#define S_ISDIR(mode) ((mode) == 1)
+#define openat(pin, path, flags) (pin)
+#define fstat(fd, result) (*(result) = *st, 0)
+#define name_to_handle_at(fd, path, header, id, flags) (check = *expected, *(id) = mount_id, 0)
+#define close(fd) ((fd) != 7)
+static int fs_result, subvol_result, copy_tree;
+static uint64_t tree;
+static int mock_ioctl(int, int, void *);
+#define ioctl mock_ioctl
+
+${source.slice(start, end)}
+
+static int mock_ioctl(int fd, int request, void *out) {
+	if (fd != 7) return -1;
+	if (request == ARR_FS_INFO) {
+		((struct arr_fs_info *)out)->fsid[0] = 0xab;
+		return fs_result;
+	}
+	if (request != ARR_SUBVOL_INFO) return -1;
+	if (copy_tree) ((struct arr_subvol_info *)out)->treeid = tree;
+	return subvol_result;
+}
+
+int main(void) {
+	const struct stat st = {1, 52, 257};
+	const struct witness_handle handle = {{1, 77}, {42}};
+	const struct { int fs, result, copy; uint64_t id; } cases[] = {
+		{0, 0, 1, 5}, {0, 1, 1, 256}, {0, 1, 0, 0}, {0, -1, 1, 256},
+		{0, 0, 1, 0}, {1, 0, 1, 5}
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		char identity[50] = {0};
+		fs_result = cases[i].fs;
+		subvol_result = cases[i].result;
+		copy_tree = cases[i].copy;
+		tree = cases[i].id;
+		puts(btrfs_directory_identity(7, &st, 432, &handle, identity) ? identity : "refused");
+	}
+	return 0;
+}
+`,
+	);
+	const compile = msvc
+		? spawnSync("cl.exe", ["/nologo", "/std:c11", "/W4", "/WX", fixture, `/Fe:${exe}`], {
+				cwd: root,
+				encoding: "utf8",
+			})
+		: spawnSync(
+				process.env.CC || "cc",
+				["-std=c11", "-Wall", "-Wextra", "-Werror", fixture, "-o", exe],
+				{ cwd: root, encoding: "utf8" },
+			);
+	assert.ifError(compile.error);
+	assert.equal(compile.status, 0, compile.stdout + compile.stderr);
+	const run = spawnSync(exe, [], { encoding: "utf8", timeout: 5_000 });
+	assert.ifError(run.error);
+	assert.equal(run.status, 0, run.stderr);
+	assert.deepEqual(run.stdout.trim().split(/\r?\n/), [
+		"ab000000000000000000000000000000:0000000000000005",
+		"ab000000000000000000000000000000:0000000000000100",
+		"refused", // Positive result without copyout.
+		"refused", // Error even if the buffer contains a tree.
+		"refused", // Zero tree.
+		"refused", // FS_INFO still requires exactly zero.
+	]);
+});
+
+if (process.platform !== "linux") {
+	test("Linux storage witness is not built on other platforms", { skip: true }, () => {});
+} else {
 	let inspect;
 	try {
 		({ inspect } = createRequire(import.meta.url)(
@@ -88,6 +192,12 @@ if (process.platform !== "linux") {
 			t.diagnostic("Kernel supports a fixture " + kind + " handle");
 			const result = inspect(path);
 			assert.equal(typeof result.filesystemType, "bigint");
+			if (kind === "directory" && statfsSync(path, { bigint: true }).type === 0x9123683en) {
+				assert.match(result.btrfsIdentity, /^(?!0{32}:)[0-9a-f]{32}:(?!0{16}$)[0-9a-f]{16}$/);
+				assert.equal(result.btrfsIdentity, inspect(realpathSync(root)).btrfsIdentity);
+			} else {
+				assert.equal(result.btrfsIdentity, undefined);
+			}
 			assert.equal(typeof result.device, "bigint");
 			assert.equal(typeof result.inode, "bigint");
 			assert.match(result.lineage, /^[0-9a-f]{16}$/);
@@ -178,6 +288,7 @@ if (process.platform !== "linux") {
 			assert.equal(readFromPeer(), "SQLITE_BUSY");
 			if (supportsHandle) inspect(path);
 			else assertUnavailable(path);
+			if (hasNativeHandle(realpathSync(root))) inspect(realpathSync(root));
 			assert.equal(readFromPeer(), "SQLITE_BUSY");
 			owner.exec("ROLLBACK");
 			assert.deepEqual(readFromPeer(), [{ value: 1 }]);

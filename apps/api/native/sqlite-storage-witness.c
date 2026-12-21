@@ -7,12 +7,66 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 
 #define WITNESS_ERROR "Storage identity evidence is unavailable."
 #define HANDLE_MAX 128
+#define BTRFS_MAGIC 0x9123683eU
+
+// Linux UAPI linux/btrfs.h. The musl build does not require kernel headers.
+// Keep the full ioctl payload sizes, including unused fields, and zero all inputs.
+struct arr_fs_info {
+	uint64_t max_id, num_devices;
+	unsigned char fsid[16];
+	unsigned char unused[992];
+};
+struct arr_subvol_info {
+	uint64_t treeid;
+	unsigned char unused[496];
+};
+#define ARR_FS_INFO _IOR(0x94, 31, struct arr_fs_info)
+#define ARR_SUBVOL_INFO _IOR(0x94, 60, struct arr_subvol_info)
+
+struct witness_handle {
+	struct file_handle header;
+	unsigned char storage[HANDLE_MAX];
+};
+
+// An O_PATH pin cannot issue ioctls. Only open "." on an already pinned
+// directory. Opening and closing a SQLite file here could drop POSIX locks.
+static int btrfs_directory_identity(int pin, const struct stat *st, int mount_id,
+		const struct witness_handle *expected, char identity[50]) {
+	if (!S_ISDIR(st->st_mode)) return 0;
+	int directory = openat(pin, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (directory < 0) return 0;
+	struct stat current;
+	int mount = 0;
+	struct witness_handle check = {0};
+	check.header.handle_bytes = HANDLE_MAX;
+	struct arr_fs_info fs = {0};
+	struct arr_subvol_info subvol = {0};
+	int valid =
+		fstat(directory, &current) == 0 && S_ISDIR(current.st_mode) &&
+		current.st_dev == st->st_dev && current.st_ino == st->st_ino &&
+		name_to_handle_at(directory, "", &check.header, &mount, AT_EMPTY_PATH) == 0 &&
+		mount == mount_id && check.header.handle_type == expected->header.handle_type &&
+		check.header.handle_bytes == expected->header.handle_bytes &&
+		memcmp(check.storage, expected->storage, expected->header.handle_bytes) == 0 &&
+		ioctl(directory, ARR_FS_INFO, &fs) == 0 &&
+		// Some kernels return 1 after copying a valid subvolume result.
+		// If no copy occurred, the zero-initialized tree ID still fails below.
+		ioctl(directory, ARR_SUBVOL_INFO, &subvol) >= 0;
+	if (close(directory) != 0 || !valid || subvol.treeid == 0 ||
+		memcmp(fs.fsid, (unsigned char[16]){0}, sizeof(fs.fsid)) == 0)
+		return 0;
+	for (size_t i = 0; i < sizeof(fs.fsid); i++) {
+		if (snprintf(identity + 2 * i, 3, "%02x", (unsigned)fs.fsid[i]) != 2) return 0;
+	}
+	return snprintf(identity + 32, 18, ":%016" PRIx64, subvol.treeid) == 17;
+}
 
 static void reject(napi_env env) {
 	napi_throw_error(env, NULL, WITNESS_ERROR);
@@ -89,11 +143,7 @@ static napi_value inspect(napi_env env, napi_callback_info info) {
 	if ((size_t)resolved_length != path_length || memcmp(resolved, path, path_length) != 0)
 		goto unavailable;
 
-	struct {
-		struct file_handle header;
-		unsigned char storage[HANDLE_MAX];
-	} handle_buffer;
-	memset(&handle_buffer, 0, sizeof(handle_buffer));
+	struct witness_handle handle_buffer = {0};
 	handle_buffer.header.handle_bytes = HANDLE_MAX;
 	if (
 		name_to_handle_at(fd, "", &handle_buffer.header, &mount_id, AT_EMPTY_PATH) != 0 ||
@@ -143,6 +193,13 @@ static napi_value inspect(napi_env env, napi_callback_info info) {
 		goto unavailable;
 	}
 	free(encoded);
+	if (fs.f_type == BTRFS_MAGIC && S_ISDIR(st.st_mode)) {
+		char identity[50];
+		if (!btrfs_directory_identity(fd, &st, mount_id, &handle_buffer, identity) ||
+			napi_create_string_utf8(env, identity, NAPI_AUTO_LENGTH, &value) != napi_ok ||
+			napi_set_named_property(env, result, "btrfsIdentity", value) != napi_ok)
+			goto unavailable;
+	}
 	if (close(fd) != 0) {
 		fd = -1;
 		goto unavailable;

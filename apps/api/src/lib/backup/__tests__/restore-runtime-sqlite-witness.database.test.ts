@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,8 +10,9 @@ import { resolveSqliteRestoreStorage } from "../restore-runtime-sqlite-storage.j
 import { synchronizeSqliteRuntimeSchema } from "../runtime-schema-sqlite.js";
 
 const witness = vi.hoisted(() => ({
-	zfs: false,
-	missing: false,
+	type: 0xef53n,
+	domain: "1234567890abcdef1234567890abcdef:0000000000000100",
+	failure: undefined as "loader" | "native" | undefined,
 	lineage: "9876543201234567",
 	mountId: 41,
 	foreignMount: "",
@@ -22,7 +24,7 @@ vi.mock("node:fs", async (original) => {
 		...fs,
 		statfsSync(path: string, options: { bigint: true }) {
 			const value = fs.statfsSync(path, options);
-			return witness.zfs ? { ...value, type: 0x2fc12fc1n } : value;
+			return { ...value, type: witness.type };
 		},
 	};
 });
@@ -32,10 +34,14 @@ vi.mock("../restore-runtime-sqlite-witness.js", async (original) => {
 	return {
 		...actual,
 		inspectSqliteNativeWitness(path: string) {
-			if (witness.missing) throw new actual.SqliteStorageWitnessUnavailableError();
+			if (witness.failure === "loader") throw new actual.SqliteStorageWitnessUnavailableError();
+			if (witness.failure === "native")
+				throw new Error("Storage identity evidence is unavailable.");
 			const stat = lstatSync(path, { bigint: true });
 			return {
-				filesystemType: 0x2fc12fc1n,
+				filesystemType: witness.type,
+				btrfsIdentity:
+					stat.isDirectory() && witness.type === 0x9123683en ? witness.domain : undefined,
 				device: stat.dev,
 				inode: stat.ino,
 				lineage: witness.lineage,
@@ -46,18 +52,20 @@ vi.mock("../restore-runtime-sqlite-witness.js", async (original) => {
 	};
 });
 
-describe("versioned SQLite storage binding under real startup and rollback", () => {
+describe.each([2, 3])("SQLite startup and rollback for v%i", (version) => {
+	const type = version === 3 ? 0x9123683en : 0x2fc12fc1n;
 	let root: string;
 	let path: string;
 	let url: string;
 
 	beforeEach(() => {
-		root = mkdtempSync(join(tmpdir(), "arr-zfs-binding-"));
+		root = mkdtempSync(join(tmpdir(), "arr-native-binding-"));
 		path = join(root, "prod.db");
 		url = `file:${path}`;
 		Object.assign(witness, {
-			zfs: false,
-			missing: false,
+			type: 0xef53n,
+			domain: "1234567890abcdef1234567890abcdef:0000000000000100",
+			failure: undefined,
 			lineage: "9876543201234567",
 			mountId: 41,
 			foreignMount: "",
@@ -85,16 +93,17 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 	it("atomically migrates a healthy v1 database and keeps the successor across mount-ID changes", async () => {
 		await synchronizeSqliteRuntimeSchema(url);
 		expect(binding()).toMatchObject({ protocolVersion: 1 });
-		witness.zfs = true;
+		witness.type = type;
 		await synchronizeSqliteRuntimeSchema(url);
 		const retained = binding();
+		const identity = version === 3 ? witness.domain : witness.lineage;
 		expect(retained).toMatchObject({
-			protocolVersion: 2,
-			databaseDevice: witness.lineage,
-			directoryDevice: witness.lineage,
-			coordinationDevice: witness.lineage,
-			ownerDevice: witness.lineage,
-			operationsDevice: witness.lineage,
+			protocolVersion: version,
+			databaseDevice: identity,
+			directoryDevice: identity,
+			coordinationDevice: identity,
+			ownerDevice: identity,
+			operationsDevice: identity,
 		});
 		witness.mountId++;
 		await synchronizeSqliteRuntimeSchema(url);
@@ -105,13 +114,14 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 		});
 	});
 
-	it("writes protocol 2 at new ZFS enrollment and refuses lineage loss", async () => {
-		witness.zfs = true;
+	it("uses the native protocol at cold enrollment and refuses loss of filesystem identity", async () => {
+		witness.type = type;
 		await synchronizeSqliteRuntimeSchema(url);
 		const retained = binding();
-		expect(retained).toMatchObject({ protocolVersion: 2 });
+		expect(retained).toMatchObject({ protocolVersion: version });
 		const journal = row("RestoreRuntimeControl");
-		witness.lineage = "1234567898765432";
+		if (version === 3) witness.domain = "abcdef9876543210abcdef9876543210:0000000000000100";
+		else witness.lineage = "1234567898765432";
 		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toMatchObject({
 			category: "startup-unavailable",
 		});
@@ -124,37 +134,46 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 		read((db) => db.exec("UPDATE SqliteRestoreStorageBinding SET databaseDevice = '99999999'"));
 		const retained = binding();
 		const journal = row("RestoreRuntimeControl");
-		witness.zfs = true;
+		witness.type = type;
 		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
 		expect(binding()).toEqual(retained);
 		expect(row("RestoreRuntimeControl")).toEqual(journal);
 	});
 
-	it("withholds migration when a required witness is unavailable", async () => {
+	it.each([
+		["loader", "sqlite-storage-witness-unavailable"],
+		["native", "startup-unavailable"],
+	] as const)("withholds migration after a %s witness failure", async (failure, category) => {
 		await synchronizeSqliteRuntimeSchema(url);
 		const retained = binding();
 		const journal = row("RestoreRuntimeControl");
-		witness.zfs = true;
-		witness.missing = true;
+		witness.type = type;
+		witness.failure = failure;
 		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toMatchObject({
-			category: "sqlite-storage-witness-unavailable",
+			category,
+			message: "Database schema startup is unavailable.",
 		});
 		expect(binding()).toEqual(retained);
 		expect(row("RestoreRuntimeControl")).toEqual(journal);
 	});
 
-	it("refuses protected-object substitution independently of journal state", async () => {
-		witness.zfs = true;
-		await synchronizeSqliteRuntimeSchema(url);
-		const retained = binding();
-		const operations = join(`${path}.arr-restore-runtime`, "operations.sqlite3");
-		const original = `${operations}.original`;
-		renameSync(operations, original);
-		const { copyFileSync } = await import("node:fs");
-		copyFileSync(original, operations);
-		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
-		expect(binding()).toEqual(retained);
-	});
+	it.each(["owner", "operations"])(
+		"refuses %s substitution independently of journal state",
+		async (role) => {
+			witness.type = type;
+			await synchronizeSqliteRuntimeSchema(url);
+			const retained = binding();
+			const journal = row("RestoreRuntimeControl");
+			const file = join(`${path}.arr-restore-runtime`, `${role}.sqlite3`);
+			const original = `${file}.original`;
+			renameSync(file, original);
+			const { copyFileSync } = await import("node:fs");
+			copyFileSync(original, file);
+			await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
+			expect(binding()).toEqual(retained);
+			expect(row("RestoreRuntimeControl")).toEqual(journal);
+		},
+	);
 
 	it("cannot publish the successor while a native participant holds the operations lock", async () => {
 		await synchronizeSqliteRuntimeSchema(url);
@@ -162,7 +181,7 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 		const journal = row("RestoreRuntimeControl");
 		const participation = await acquireSqliteRestoreOperationLock(url);
 		try {
-			witness.zfs = true;
+			witness.type = type;
 			await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
 			expect(binding()).toEqual(retained);
 			expect(row("RestoreRuntimeControl")).toEqual(journal);
@@ -171,11 +190,11 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 			await participation.close();
 		}
 		await synchronizeSqliteRuntimeSchema(url);
-		expect(binding()).toMatchObject({ protocolVersion: 2 });
+		expect(binding()).toMatchObject({ protocolVersion: version });
 	});
 
 	it("refuses a different mount within the protected set and keeps the original binding", async () => {
-		witness.zfs = true;
+		witness.type = type;
 		await synchronizeSqliteRuntimeSchema(url);
 		const retained = binding();
 		const journal = row("RestoreRuntimeControl");
@@ -194,21 +213,39 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 		);
 		const retained = binding();
 		const journal = row("RestoreRuntimeControl");
-		witness.zfs = true;
+		witness.type = type;
 		await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toThrow();
 		expect(binding()).toEqual(retained);
 		expect(row("RestoreRuntimeControl")).toEqual(journal);
 	});
 
-	it.each(["rollback", "acknowledgment lost"] as const)(
-		"holds a coherent binding and journal after migration commit fault %s",
-		async (failure) => {
+	it.each([
+		["delete", "rollback"],
+		["delete", "acknowledgment lost"],
+		["wal", "rollback"],
+		["wal", "acknowledgment lost"],
+	] as const)(
+		"holds a coherent binding and journal in %s after migration commit fault %s",
+		async (mode, failure) => {
 			await synchronizeSqliteRuntimeSchema(url);
+			const marker = randomUUID();
+			read((db) => {
+				expect(db.pragma(`journal_mode = ${mode}`, { simple: true })).toBe(mode);
+				db.prepare(`UPDATE RestoreRuntimeControl SET phase='restart-required',
+					activeRestoreId=?,lastCommittedRestoreId=?,lastCommittedAt=?,
+					destinationInstallationId='synthetic-original'`).run(
+					marker,
+					marker,
+					"2026-10-08T12:34:56.789+00:00",
+				);
+			});
 			const retained = binding();
-			const journal = row("RestoreRuntimeControl");
-			witness.zfs = true;
+			const journal = row("RestoreRuntimeControl") as Record<string, unknown>;
+			witness.type = type;
 			const exec = Database.prototype.exec;
-			let sawSuccessor = false;
+			let attempts = 0;
+			let proposedBinding: unknown;
+			let proposedJournal: Record<string, unknown> | undefined;
 			vi.spyOn(Database.prototype, "exec").mockImplementation(function (
 				this: Database.Database,
 				sql: string,
@@ -217,9 +254,14 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 					sql === "COMMIT" &&
 					this.name === path &&
 					this.prepare("SELECT protocolVersion FROM SqliteRestoreStorageBinding").pluck().get() ===
-						2
+						version
 				) {
-					sawSuccessor = true;
+					attempts++;
+					proposedBinding = this.prepare("SELECT * FROM SqliteRestoreStorageBinding").get();
+					proposedJournal = this.prepare("SELECT * FROM RestoreRuntimeControl").get() as Record<
+						string,
+						unknown
+					>;
 					if (failure === "acknowledgment lost") exec.call(this, sql);
 					throw new Error("synthetic commit fault");
 				}
@@ -228,17 +270,35 @@ describe("versioned SQLite storage binding under real startup and rollback", () 
 			await expect(synchronizeSqliteRuntimeSchema(url)).rejects.toMatchObject({
 				category: "commit-unknown",
 			});
-			expect(sawSuccessor).toBe(true);
+			expect(attempts).toBe(1);
 			vi.restoreAllMocks();
+			expect(proposedBinding).toMatchObject({ protocolVersion: version });
+			expect(proposedJournal).toEqual({
+				...journal,
+				phase: "starting",
+				runtimeEpoch: expect.any(String),
+				activeRestoreId: null,
+			});
+			expect(proposedJournal?.runtimeEpoch).not.toBe(journal.runtimeEpoch);
 			if (failure === "rollback") {
 				expect(binding()).toEqual(retained);
 				expect(row("RestoreRuntimeControl")).toEqual(journal);
 			} else {
-				expect(binding()).toMatchObject({ protocolVersion: 2 });
-				expect(row("RestoreRuntimeControl")).not.toEqual(journal);
+				expect(binding()).toEqual(proposedBinding);
+				expect(row("RestoreRuntimeControl")).toEqual(proposedJournal);
 			}
 			await synchronizeSqliteRuntimeSchema(url);
-			expect(binding()).toMatchObject({ protocolVersion: 2 });
+			expect(binding()).toEqual(proposedBinding);
+			const restarted = row("RestoreRuntimeControl") as Record<string, unknown>;
+			expect(restarted).toEqual({
+				...journal,
+				phase: "starting",
+				runtimeEpoch: expect.any(String),
+				activeRestoreId: null,
+			});
+			expect(restarted.runtimeEpoch).not.toBe(journal.runtimeEpoch);
+			expect(restarted.runtimeEpoch).not.toBe(proposedJournal?.runtimeEpoch);
+			expect(read((db) => db.pragma("journal_mode", { simple: true }))).toBe(mode);
 		},
 	);
 });

@@ -42,9 +42,17 @@ A copied protocol-v1 database and its sidecars carry the original physical bindi
 
 Use one authoritative Arr Dashboard installation and one persistent storage domain. The operator controls that storage, and the runtime verifies exclusive SQLite ownership and Restore operation locks before granting authority. Keep backup and recovery destinations isolated from production providers until the source is stopped and the restored destination is verified.
 
-The proposed successor ZFS binding records filesystem lineage and the kernel file handle for each of the five protected objects. It checks the database, its parent directory, the coordination directory, and both coordination databases. Runtime checks still validate current mount and descriptor identity, and SQLite retains its own journals and locks. A ZFS device number can change across a remount, export/import, or reboot. Continuity requires matching native witnesses and the normal ownership checks. Missing or ambiguous evidence causes startup refusal. Other eligible filesystems continue to use their existing binding.
+The proposed ZFS binding (v2) records filesystem lineage and a kernel file handle for each of five protected objects. It checks the database, its parent directory, the coordination directory, and both coordination databases. A ZFS device number can change across a remount, export/import, or reboot. Continuity requires matching native witnesses and the normal ownership checks. Other eligible filesystems except Btrfs keep their device and inode binding (v1).
 
 A complete storage-domain copy or in-place snapshot rollback can carry the same local identity. Treat known copies, migrations, and rollbacks as explicit recovery and keep independent clones away from the same production providers. Local witnesses establish the identity accepted by the running installation. They cannot certify historical provenance or fence another storage domain. Ordinary local installations do not require an external service.
+
+### Btrfs continuity
+
+The proposed Btrfs binding (v3) uses the full filesystem UUID, subvolume ID and five distinct, typed kernel file handles. During startup and runtime checks, the current paths, descriptors, device and mount must agree. The device number and mount ID may change between starts if all durable identities still match. Missing or ambiguous evidence, a different subvolume or a replaced coordination file causes refusal. A separate filesystem can reuse every handle and still have a different UUID.
+
+New Btrfs installations require these native checks. If the installation already has a v1 binding, startup can upgrade it only when the existing device and inode pairs still match and the Restore journal is valid. Startup holds both SQLite coordination locks and commits the new binding and startup journal together. Versions that cannot read v3 will refuse it. Keep a verified encrypted backup before upgrading. Packaged startup and remount checks passed on disposable Linux AMD64 Btrfs storage. Qualification on Unraid, Synology DSM and TrueNAS remains pending.
+
+If startup already refused the v1 binding, leave the original stopped. Preserve the entire installation, including journals, coordination files, configuration, secrets and backups. Do not edit the binding or replace coordination files. The procedure above can restore a suitable verified backup to a separately enrolled destination. It cannot recover later changes absent from that backup.
 
 ### ZFS qualification
 
