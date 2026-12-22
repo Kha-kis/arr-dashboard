@@ -114,6 +114,8 @@ describe("Docker schema synchronization contract", () => {
 		expect(startupScript).toContain(
 			"Keep services stopped and review the preceding startup diagnostics",
 		);
+		expect(startupScript).toContain("A failed startup does not confirm rollback.");
+		expect(startupScript).toContain("check the release notes for a supported upgrade path.");
 		expect(startupScript).not.toContain("Destructive schema changes");
 		expect(startupScript).not.toContain("An unacknowledged commit");
 		expect(startupScript).not.toContain("Existing constraints were preserved");

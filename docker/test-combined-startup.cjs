@@ -181,6 +181,11 @@ test("native failure never starts health/web or a diagnostic replacement", () =>
 	assert(!r.errors.includes("TEST_HEALTH_PORT:"));
 	assert(!r.out.includes("TEST_WEB_STARTED"));
 	assert(r.errors.includes("Keep services stopped and review the preceding startup diagnostics."));
+	assert(
+		r.errors.includes(
+			"If an upgrade may have left an incompatible schema, check the release notes for a supported upgrade path.",
+		),
+	);
 	assert(!r.errors.includes("Destructive schema changes"));
 	assert(!r.errors.includes("An unacknowledged commit"));
 	assert(!r.errors.includes("Existing constraints were preserved"));
@@ -195,6 +200,11 @@ test("provider validation failure starts no API, health publisher or web", () =>
 test("consumer refusal stops and joins the API without starting web", () => {
 	const r = run({ TEST_CONSUMER_REFUSAL: "true" });
 	assert.equal(r.code, 1);
+	assert(
+		r.errors.includes(
+			"If the database outcome is unclear, verify its state before retrying. A failed startup does not confirm rollback.",
+		),
+	);
 	assert.equal(r.native, 1);
 	assert(r.out.includes("TEST_API_CLOSED"));
 	assert(!r.errors.includes("TEST_HEALTH_PORT:"));
