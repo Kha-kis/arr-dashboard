@@ -166,6 +166,30 @@ process.send("ready");`,
 		).toMatchObject({ errorCategory: "schema", code: "P2021" });
 	});
 
+	it("distinguishes an unknown schema commit and an explicit format migration", () => {
+		expect(
+			getApiStartupDiagnostic("schema", {
+				name: "RuntimeSchemaStartupError",
+				category: "commit-unknown",
+			}),
+		).toMatchObject({ errorCategory: "schema-commit-unknown" });
+		expect(
+			getApiStartupDiagnostic("schema", {
+				name: "RuntimeSchemaStartupError",
+				category: "format-migration-required",
+			}),
+		).toMatchObject({ errorCategory: "schema-format-migration-required" });
+		expect(
+			getApiStartupDiagnostic("schema", {
+				name: "RuntimeSchemaStartupError",
+				category: "commit-unknown /private",
+			}),
+		).toMatchObject({ errorCategory: "schema" });
+		expect(
+			getApiStartupDiagnostic("schema", { name: "TypeError", category: "commit-unknown" }),
+		).toMatchObject({ errorCategory: "type" });
+	});
+
 	it("reads data descriptors only on the error and its immediate prototype", () => {
 		const prototype = { name: "RangeError", code: "EADDRINUSE" };
 		expect(getApiStartupDiagnostic("listen", Object.create(prototype))).toMatchObject({

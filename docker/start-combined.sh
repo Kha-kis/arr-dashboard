@@ -296,9 +296,9 @@ cleanup_startup_channel() {
 
 startup_failure() {
     echo "ERROR: API startup handoff did not complete; web was not started" >&2
-    echo "  - Destructive schema changes are intentionally rejected at startup" >&2
-    echo "  - An unacknowledged commit is unknown; do not assume rollback" >&2
-    echo "  - Keep services stopped and consult the release notes for an explicit upgrade path" >&2
+    echo "  - Keep services stopped and review the preceding startup diagnostics." >&2
+    echo "  - If the database outcome is unclear, verify its state before retrying. A failed startup does not confirm rollback." >&2
+    echo "  - If an upgrade may have left an incompatible schema, check the release notes for a supported upgrade path." >&2
     stop_services
     cleanup_startup_channel || true
     exit 1
