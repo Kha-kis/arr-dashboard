@@ -79,6 +79,7 @@ type SafeFailure = Readonly<{
 		| "unknown";
 	code: string | null;
 	refusal?: string;
+	operatorHint?: string;
 	storageBinding?: Readonly<{
 		header: "valid" | "invalid";
 		objects: readonly Readonly<{
@@ -189,13 +190,36 @@ function safeFailure(error: unknown, phase: SqliteStartupPhase): SafeFailure {
 				typeof refusal.value === "string" &&
 				COLD_REFUSALS.has(refusal.value)
 			)
-				return withBinding({ errorCategory: "schema", code: null, refusal: refusal.value });
+				return withBinding({
+					errorCategory: "schema",
+					code: null,
+					refusal: refusal.value,
+					operatorHint:
+						"SQLite could not verify initial enrollment. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
+				});
 			if (ownName && "value" in ownName) name = ownName.value;
 			else {
 				const prototype = Object.getPrototypeOf(error);
 				const inheritedName =
 					prototype === null ? undefined : Object.getOwnPropertyDescriptor(prototype, "name");
 				if (inheritedName && "value" in inheritedName) name = inheritedName.value;
+			}
+			if (phase === "schema-plan" && name === "RuntimeSchemaPlanError") {
+				const category = Object.getOwnPropertyDescriptor(error, "category");
+				if (
+					category &&
+					"value" in category &&
+					(category.value === "incompatible-schema" ||
+						category.value === "required-owner-migration" ||
+						category.value === "constraint-migration-required")
+				) {
+					return withBinding({
+						errorCategory: "schema",
+						code: null,
+						operatorHint:
+							"The SQLite schema plan refused an incompatible change. Keep services stopped and check the release notes for a supported upgrade path.",
+					});
+				}
 			}
 		}
 	} catch {
@@ -216,7 +240,12 @@ function safeFailure(error: unknown, phase: SqliteStartupPhase): SafeFailure {
 		typeof name === "string" &&
 		["SqliteRestoreStorageUnavailableError", "SqliteRestoreRuntimeEnrollmentError"].includes(name)
 	)
-		return withBinding({ errorCategory: "storage-identity", code: null });
+		return withBinding({
+			errorCategory: "storage-identity",
+			code: null,
+			operatorHint:
+				"SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
+		});
 	if (name === "SqliteRestoreRuntimeOwnershipError")
 		return withBinding({ errorCategory: "storage-ownership", code: null });
 	return withBinding({ errorCategory: "unknown", code: null });

@@ -180,13 +180,9 @@ test("native failure never starts health/web or a diagnostic replacement", () =>
 	assert.equal(r.native, 1);
 	assert(!r.errors.includes("TEST_HEALTH_PORT:"));
 	assert(!r.out.includes("TEST_WEB_STARTED"));
-	assert(r.errors.includes("Destructive schema changes are intentionally rejected at startup"));
-	assert(r.errors.includes("An unacknowledged commit is unknown; do not assume rollback"));
-	assert(
-		r.errors.includes(
-			"Keep services stopped and consult the release notes for an explicit upgrade path",
-		),
-	);
+	assert(r.errors.includes("Keep services stopped and review the preceding startup diagnostics."));
+	assert(!r.errors.includes("Destructive schema changes"));
+	assert(!r.errors.includes("An unacknowledged commit"));
 	assert(!r.errors.includes("Existing constraints were preserved"));
 });
 test("provider validation failure starts no API, health publisher or web", () => {

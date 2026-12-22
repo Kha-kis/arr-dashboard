@@ -79,10 +79,16 @@ const NAME_CATEGORIES = {
 	RangeError: "range",
 } as const;
 
+const SCHEMA_OUTCOME_CATEGORIES = {
+	"commit-unknown": "schema-commit-unknown",
+	"format-migration-required": "schema-format-migration-required",
+} as const;
+
 type StartupErrorCode = keyof typeof CODE_CATEGORIES;
 type StartupErrorCategory =
 	| (typeof CODE_CATEGORIES)[StartupErrorCode]
 	| (typeof NAME_CATEGORIES)[keyof typeof NAME_CATEGORIES]
+	| (typeof SCHEMA_OUTCOME_CATEGORIES)[keyof typeof SCHEMA_OUTCOME_CATEGORIES]
 	| "unknown";
 type ApiStartupDiagnostic = Readonly<{
 	category: "api-startup-failure";
@@ -91,7 +97,7 @@ type ApiStartupDiagnostic = Readonly<{
 	code: StartupErrorCode | null;
 }>;
 
-function readDataString(error: object, key: "code" | "name"): string | undefined {
+function readDataString(error: object, key: "code" | "name" | "category"): string | undefined {
 	let descriptor = Object.getOwnPropertyDescriptor(error, key);
 	if (!descriptor) {
 		const prototype = Object.getPrototypeOf(error);
@@ -118,6 +124,13 @@ export function getApiStartupDiagnostic(stage: unknown, error: unknown): ApiStar
 				const nameCategory = NAME_CATEGORIES[name as keyof typeof NAME_CATEGORIES];
 				// Preserve runtime boundaries, but let a specific code refine generic database names.
 				if (code === null || nameCategory !== "database") errorCategory = nameCategory;
+				if (stage === "schema" && name === "RuntimeSchemaStartupError") {
+					const outcome = readDataString(error, "category");
+					if (outcome !== undefined && Object.hasOwn(SCHEMA_OUTCOME_CATEGORIES, outcome)) {
+						errorCategory =
+							SCHEMA_OUTCOME_CATEGORIES[outcome as keyof typeof SCHEMA_OUTCOME_CATEGORIES];
+					}
+				}
 			}
 		}
 	} catch {
@@ -133,22 +146,25 @@ export function getApiStartupDiagnostic(stage: unknown, error: unknown): ApiStar
 	});
 }
 
+const STARTUP_HINTS: Readonly<Partial<Record<StartupErrorCategory, string>>> = {
+	"sqlite-mount-required":
+		"Docker SQLite requires a separate writable local directory mount. Retain this mount across replacements. Preserve any existing container and appdata before changing mounts. See docs/SQLITE-STORAGE.md.",
+	"sqlite-storage-witness-unavailable":
+		"SQLite requires the native storage witness on this filesystem. For source development, build the addon as described in docs/DEVELOPMENT.md. For Docker, verify the complete image. Preserve the existing database and coordination files.",
+	"storage-identity":
+		"SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
+	"schema-commit-unknown":
+		"The schema commit was not acknowledged. Keep services stopped and verify the database state before retrying.",
+	"schema-format-migration-required":
+		"The database requires a separate data-format migration. Keep services stopped and check the release notes for a supported upgrade path.",
+};
+
 /** Diagnostic delivery must never prevent the caller's failure drain. */
 export function writeApiStartupDiagnostic(diagnostic: ApiStartupDiagnostic): void {
 	try {
 		writeSync(2, `Failed to start API server\n${JSON.stringify({ level: 50, ...diagnostic })}\n`);
-		if (diagnostic.errorCategory === "sqlite-mount-required") {
-			writeSync(
-				2,
-				"Docker SQLite requires a separate writable local directory mount. Retain this mount across replacements. Preserve any existing container and appdata before changing mounts. See docs/SQLITE-STORAGE.md.\n",
-			);
-		}
-		if (diagnostic.errorCategory === "sqlite-storage-witness-unavailable") {
-			writeSync(
-				2,
-				"SQLite requires the native storage witness on this filesystem. For source development, build the addon as described in docs/DEVELOPMENT.md. For Docker, verify the complete image. Preserve the existing database and coordination files.\n",
-			);
-		}
+		const hint = STARTUP_HINTS[diagnostic.errorCategory];
+		if (hint) writeSync(2, `${hint}\n`);
 	} catch {
 		/* Diagnostic delivery cannot replace the failure shutdown. */
 	}
