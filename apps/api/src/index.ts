@@ -147,6 +147,7 @@ const start = async () => {
 		startupStage = "runtime-open";
 		runtime = await openRestoreRuntime({
 			databaseUrl: validatedEnv.DATABASE_URL!,
+			requireCompletedSqliteEnrollment: true,
 			onUnavailable: (diagnostic) => {
 				logRestoreRuntimeLoss(app?.log ?? logger, diagnostic);
 				queueMicrotask(() => void closeAndExit(true));
