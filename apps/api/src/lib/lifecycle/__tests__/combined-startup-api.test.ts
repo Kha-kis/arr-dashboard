@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
 	environment: {} as Record<string, unknown>,
 	listenerOverrides: undefined as unknown,
 	mountChecks: [] as boolean[],
+	completedEnrollment: true,
 	listenGate: Promise.resolve(),
 	initFails: false,
 	schemaFailure: undefined as Error | undefined,
@@ -59,8 +60,13 @@ vi.mock("../../backup/runtime-schema-startup.js", () => ({
 	},
 }));
 vi.mock("../../backup/restore-runtime-admission.js", () => ({
-	openRestoreRuntime: async () => {
+	openRestoreRuntime: async (options: { requireCompletedSqliteEnrollment?: boolean }) => {
 		state.events.push("owner");
+		if (options.requireCompletedSqliteEnrollment && !state.completedEnrollment) {
+			throw Object.assign(new Error("synthetic missing enrollment"), {
+				name: "RestoreRuntimeAdmissionError",
+			});
+		}
 		return {
 			closeAdmission() {},
 			close: async () => {
@@ -126,6 +132,7 @@ beforeEach(() => {
 	vi.resetModules();
 	state.events.length = 0;
 	state.mountChecks.length = 0;
+	state.completedEnrollment = true;
 	vi.stubEnv("ARR_DOCKER_SQLITE_MOUNT_CHECK", undefined);
 	state.messages.length = 0;
 	state.exits.length = 0;
@@ -359,6 +366,29 @@ it("does not send or listen after failed native validation", async () => {
 	expect(state.messages).toEqual([]);
 	expect(state.exits).toEqual([1]);
 });
+it.each(["standalone", "initial", "restart"])(
+	"requests completed enrollment before admitting %s with an incomplete handoff",
+	async (phase) => {
+		state.completedEnrollment = false;
+		if (phase === "standalone") {
+			vi.stubEnv("ARR_COMBINED_STARTUP_NONCE", undefined);
+			vi.stubEnv("ARR_COMBINED_STARTUP_PHASE", undefined);
+		} else if (phase === "restart") {
+			vi.stubEnv("ARR_COMBINED_STARTUP_PHASE", "restart");
+			vi.stubEnv("ARR_COMBINED_LISTENER_OVERRIDES", "000");
+			vi.stubEnv("API_PORT", "3011");
+			vi.stubEnv("PORT", "3010");
+			vi.stubEnv("HOST", "127.0.0.1");
+		}
+		await boot();
+		expect(state.events).toEqual(["native-validation", "owner"]);
+		expect(state.diagnostics).toEqual([
+			expect.objectContaining({ stage: "runtime-open", errorCategory: "runtime-admission" }),
+		]);
+		expect(state.messages).toEqual([]);
+		expect(state.exits).toEqual([1]);
+	},
+);
 it("does not send after listen failure and joins the existing shutdown", async () => {
 	state.listenFails = true;
 	await boot();
