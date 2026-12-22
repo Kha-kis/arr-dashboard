@@ -477,6 +477,10 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 				phase,
 				outcome: "failed",
 				errorCategory,
+				operatorHint:
+					scenario === "unanchored coordination"
+						? "SQLite could not verify initial enrollment. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md."
+						: "SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
 				...(scenario === "unanchored coordination"
 					? { refusal: "coordination-path" }
 					: {
@@ -532,6 +536,8 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 				outcome: "failed",
 				errorCategory: "storage-identity",
 				code: null,
+				operatorHint:
+					"SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
 				storageBinding: {
 					header: "valid",
 					objects: [
@@ -608,6 +614,8 @@ describe.skipIf(process.platform !== "linux")("native SQLite schema startup writ
 				phase: "storage-binding-validation",
 				errorCategory: "storage-identity",
 				code: null,
+				operatorHint:
+					"SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
 				storageBinding: {
 					header: "invalid",
 					objects: [

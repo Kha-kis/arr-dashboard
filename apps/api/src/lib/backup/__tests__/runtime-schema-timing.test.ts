@@ -50,7 +50,13 @@ describe("SQLite startup timing isolation", () => {
 				throw error;
 			}),
 		).toThrow();
-		expect(boundary.events.at(-1)).toMatchObject({ errorCategory: "schema", code: null, refusal });
+		expect(boundary.events.at(-1)).toMatchObject({
+			errorCategory: "schema",
+			code: null,
+			refusal,
+			operatorHint:
+				"SQLite could not verify initial enrollment. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
+		});
 		expect(JSON.stringify(boundary.events)).not.toContain("/synthetic/private");
 		error.refusal = "foreign/synthetic/private";
 		expect(() =>
@@ -59,6 +65,7 @@ describe("SQLite startup timing isolation", () => {
 			}),
 		).toThrow();
 		expect(boundary.events.at(-1)).not.toHaveProperty("refusal");
+		expect(boundary.events.at(-1)).not.toHaveProperty("operatorHint");
 		expect(JSON.stringify(boundary.events)).not.toContain("foreign/synthetic/private");
 	});
 
@@ -84,6 +91,34 @@ describe("SQLite startup timing isolation", () => {
 			]);
 		},
 	);
+
+	it.each([
+		[
+			"storage-binding-validation",
+			"SqliteRestoreStorageUnavailableError",
+			undefined,
+			"SQLite could not verify storage identity. Preserve the database and coordination files together. See docs/SQLITE-STORAGE.md.",
+		],
+		[
+			"schema-plan",
+			"RuntimeSchemaPlanError",
+			"incompatible-schema",
+			"The SQLite schema plan refused an incompatible change. Keep services stopped and check the release notes for a supported upgrade path.",
+		],
+		["schema-plan", "RuntimeSchemaPlanError", "unknown-schema-state", undefined],
+	] as const)("gives bounded guidance for %s (%s, %s)", async (phase, name, category, hint) => {
+		const { timeSqliteStartupPhase } = await import("../runtime-schema-timing.js");
+		const error = Object.assign(new Error("private detail"), { name, category });
+		expect(() =>
+			timeSqliteStartupPhase(phase, () => {
+				throw error;
+			}),
+		).toThrow();
+		const event = boundary.events.at(-1);
+		if (hint) expect(event).toHaveProperty("operatorHint", hint);
+		else expect(event).not.toHaveProperty("operatorHint");
+		expect(JSON.stringify(event)).not.toContain("private detail");
+	});
 
 	it("returns the original synchronous result and emits only the bounded measurement", async () => {
 		const { timeSqliteStartupPhase } = await import("../runtime-schema-timing.js");

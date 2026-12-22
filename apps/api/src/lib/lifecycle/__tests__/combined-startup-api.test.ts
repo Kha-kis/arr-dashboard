@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
 	completedEnrollment: true,
 	listenGate: Promise.resolve(),
 	initFails: false,
+	schemaFailure: undefined as Error | undefined,
 	listenFails: false,
 	listenCode: undefined as string | undefined,
 	diagnosticLogFails: false,
@@ -53,6 +54,7 @@ vi.mock("../../backup/runtime-schema-startup.js", () => ({
 	synchronizeRuntimeSchema: async (_url: string, requireMount: boolean) => {
 		state.mountChecks.push(requireMount);
 		state.events.push("native-validation");
+		if (state.schemaFailure) throw state.schemaFailure;
 		if (state.initFails) throw Error("synthetic validation failure");
 		return state.settings;
 	},
@@ -139,6 +141,7 @@ beforeEach(() => {
 	state.environment = {};
 	state.listenerOverrides = undefined;
 	state.initFails = false;
+	state.schemaFailure = undefined;
 	state.listenFails = false;
 	state.listenCode = undefined;
 	state.diagnosticLogFails = false;
@@ -406,6 +409,33 @@ it("reports closed startup diagnostics before server construction", async () => 
 	]);
 	expect(state.stderr.join("")).toContain('"stage":"schema"');
 	expect(state.stderr.join("")).not.toContain("synthetic validation failure");
+	expect(state.exits).toEqual([1]);
+});
+it.each([
+	[
+		"SqliteDockerMountRequiredError",
+		undefined,
+		"Docker SQLite requires a separate writable local directory mount.",
+	],
+	[
+		"SqliteStorageWitnessUnavailableError",
+		undefined,
+		"SQLite requires the native storage witness on this filesystem.",
+	],
+	["RuntimeSchemaStartupError", "commit-unknown", "The schema commit was not acknowledged."],
+	[
+		"RuntimeSchemaStartupError",
+		"format-migration-required",
+		"The database requires a separate data-format migration.",
+	],
+] as const)("writes the specific startup hint for %s (%s)", async (name, category, hint) => {
+	state.schemaFailure = Object.assign(new Error("private validation detail"), { name, category });
+	await boot();
+	const output = state.stderr.join("");
+	expect(output).toContain(hint);
+	expect(output).not.toContain("private validation detail");
+	expect(state.events).toEqual(["native-validation"]);
+	expect(state.messages).toEqual([]);
 	expect(state.exits).toEqual([1]);
 });
 it("reports a whitelisted listen diagnostic without exception details", async () => {

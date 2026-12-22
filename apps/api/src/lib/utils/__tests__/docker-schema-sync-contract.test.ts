@@ -110,15 +110,14 @@ describe("Docker schema synchronization contract", () => {
 		);
 	});
 
-	it("keeps an actionable fail-closed message for unsupported destructive transitions", () => {
+	it("points to the actual startup failure without assuming a schema change or rollback", () => {
 		expect(startupScript).toContain(
-			"Destructive schema changes are intentionally rejected at startup",
+			"Keep services stopped and review the preceding startup diagnostics",
 		);
-		expect(startupScript).toContain("consult the release notes for an explicit upgrade path");
-	});
-
-	it("does not blindly retry an unknown migration outcome or claim rollback", () => {
-		expect(startupScript).toContain("An unacknowledged commit is unknown; do not assume rollback");
+		expect(startupScript).toContain("A failed startup does not confirm rollback.");
+		expect(startupScript).toContain("check the release notes for a supported upgrade path.");
+		expect(startupScript).not.toContain("Destructive schema changes");
+		expect(startupScript).not.toContain("An unacknowledged commit");
 		expect(startupScript).not.toContain("Existing constraints were preserved");
 		expect(startupScript).not.toContain("maxSchemaPushAttempts");
 	});
