@@ -366,8 +366,8 @@ describe("Library provider observation", () => {
 
 	it.each([
 		["last-known", status("last-known"), /Showing last-known media-server data/i],
-		["partial", status("partial"), /Media-server data is unavailable/i],
-		["unavailable", status("unavailable"), /Media-server data is unavailable/i],
+		["partial", status("partial"), /Current watch and progress data is unavailable/i],
+		["unavailable", status("unavailable"), /Current watch and progress data is unavailable/i],
 	] as const)(
 		"renders a fixed %s notice while preserving library data",
 		(_name, providerStatus, notice) => {
@@ -405,23 +405,18 @@ describe("Library provider observation", () => {
 		},
 	);
 
-	it.each(["absent", "current"] as const)(
-		"does not render a generic notice for %s status",
-		(state) => {
-			if (state === "current") {
-				setQueries({
-					jellyfinWatch: watchResponse({}, status("current")),
-					jellyfinProgress: progressResponse({}, status("current")),
-				});
-			}
+	it.each(["absent", "current"] as const)("does not render a notice for %s status", (state) => {
+		if (state === "current") {
+			setQueries({
+				jellyfinWatch: watchResponse({}, status("current")),
+				jellyfinProgress: progressResponse({}, status("current")),
+			});
+		}
 
-			render(<LibraryClient />);
+		render(<LibraryClient />);
 
-			expect(
-				screen.queryByText(/Media-server data is (incomplete|unavailable)/i),
-			).not.toBeInTheDocument();
-		},
-	);
+		expect(screen.queryByRole("status")).not.toBeInTheDocument();
+	});
 
 	it("keeps an unavailable source visible when another response is current", () => {
 		const unavailableFromAnotherSource = {
@@ -440,10 +435,40 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
 	});
 
-	it("does not let current inventory and mapping mask unavailable Jellyfin watch count", () => {
+	it("explains the Movies coverage gap when the current mapping has accepted skips", () => {
+		const providerStatus = currentLibraryStatusWithUnavailableWatchCount();
+		const source = providerStatus.sources[0]!;
+		providerStatus.availability = "partial";
+		source.status = {
+			...source.status,
+			availability: "partial",
+			evidence: "partial",
+			reasonCodes: ["accepted-skips", "coverage-incomplete"],
+			domains: source.status.domains?.map((domain) => ({
+				...domain,
+				availability: "current",
+				evidence: domain.domain === "mapping" ? "positive-only" : "complete",
+				valueSemantics: domain.domain === "mapping" ? "lower-bound" : "exact",
+				observedAt: source.status.observedAt,
+				reasonCodes: domain.domain === "mapping" ? ["accepted-skips"] : [],
+			})),
+		};
+		setQueries({ jellyfinWatch: watchResponse({}, providerStatus) });
+
+		render(<LibraryClient />);
+
+		const notice = screen.getByRole("status");
+		expect(notice).toHaveTextContent("Some watch details are missing");
+		expect(notice).toHaveTextContent("The verified values shown here are current");
+		expect(notice).toHaveTextContent("A connection check can’t verify every title");
+		expect(notice).toHaveTextContent("check that it matches the one on your media server");
+	});
+
+	it("explains unavailable Series watch data even with current inventory and mapping", () => {
+		queryState.libraryItem = seriesLibraryItem;
 		const providerStatus = currentLibraryStatusWithUnavailableWatchCount();
 		setQueries({
 			jellyfinWatch: watchResponse({}, providerStatus),
@@ -452,7 +477,14 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		const notice = screen.getByRole("status");
+		expect(notice).toHaveTextContent("Current watch and progress data is unavailable");
+		expect(notice).toHaveTextContent(
+			"Some values may be missing or out of date even when the server connection is healthy",
+		);
+		expect(notice).toHaveTextContent(
+			"Check whether your media server shows watch history or episode progress",
+		);
 	});
 
 	it("treats a current positive-only episode inventory as usable partial watch evidence", () => {
@@ -491,8 +523,10 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Showing current mapped data/i)).toBeInTheDocument();
-		expect(screen.queryByText(/Media-server data is unavailable/i)).not.toBeInTheDocument();
+		expect(screen.getByText(/Some watch details are missing/i)).toBeInTheDocument();
+		expect(
+			screen.queryByText(/Current watch and progress data is unavailable/i),
+		).not.toBeInTheDocument();
 	});
 
 	it("does not let usable episode evidence hide an unavailable parent watch domain", () => {
@@ -531,7 +565,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
 	});
 
 	it("renders one notice when both watch routes report partial Tautulli evidence", () => {
@@ -551,7 +585,7 @@ describe("Library provider observation", () => {
 		render(<LibraryClient />);
 
 		expect(screen.getAllByRole("status")).toHaveLength(1);
-		expect(screen.getByText(/Showing current mapped data/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch details are missing/i)).toBeInTheDocument();
 	});
 
 	it("uses progress bundled with watch enrichment without enabling a separate progress request", () => {
@@ -606,7 +640,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
 		expect(screen.queryByText("private progress transport failure")).not.toBeInTheDocument();
 		expect(queryState.progressHook).toHaveBeenCalledWith([202], true);
 	});
@@ -622,7 +656,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
 		expect(screen.queryByText("private transport failure")).not.toBeInTheDocument();
 	});
 
@@ -800,7 +834,7 @@ describe("Library provider observation", () => {
 		render(<LibraryClient />);
 
 		expect(screen.getByRole("alert")).toHaveTextContent("Plex evidence notice");
-		expect(screen.getByText(/Media-server data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
 		expect(queryState.watchHook).toHaveBeenLastCalledWith(expect.any(Array), [], true);
 		expect(queryState.progressHook).toHaveBeenLastCalledWith([], true);
 	});
