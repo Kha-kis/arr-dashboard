@@ -1,12 +1,14 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import type { HistoryService } from "@arr/shared";
+import { join } from "node:path";
+import { type HistoryService, historyResponseV2Schema } from "@arr/shared";
 import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { LidarrClient, ProwlarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import Fastify from "fastify";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "../../../generated/prisma/client.js";
+import { historyRoutes } from "../../../routes/dashboard/history-routes.js";
 import type { ArrClient } from "../../arr/client-factory.js";
 import { Encryptor } from "../../auth/encryption.js";
 import { normalizeHistoryObservation } from "../../dashboard/history-utils.js";
@@ -132,16 +134,25 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 	let directory = "";
 	let prisma: InstanceType<typeof PrismaClient> | null = null;
 
-	beforeAll(() => {
+	beforeEach(() => {
 		directory = mkdtempSync(join(tmpdir(), "history-five-provider-"));
 		const databasePath = join(directory, "history.db");
-		const schemaPath = resolve(process.cwd(), "prisma/schema.prisma");
 		try {
-			execFileSync("pnpm", ["exec", "prisma", "db", "push", "--schema", schemaPath], {
-				cwd: process.cwd(),
-				env: { ...process.env, DATABASE_URL: `file:${databasePath}` },
-				stdio: "pipe",
-			});
+			const schema = readFileSync(
+				new URL("../../../../prisma/runtime-schema/sqlite-v1.sql", import.meta.url),
+				"utf8",
+			);
+			const fixtureDatabase = new Database(databasePath);
+			try {
+				// Fresh fixtures use current table/index atoms and skip historical ALTERs.
+				fixtureDatabase.transaction(() => {
+					for (const atom of schema.split(/^-- arr-schema-atom [^\n]+\n/m)) {
+						if (/^\s*CREATE (?:UNIQUE )?(?:TABLE|INDEX)\b/.test(atom)) fixtureDatabase.exec(atom);
+					}
+				})();
+			} finally {
+				fixtureDatabase.close();
+			}
 			prisma = new PrismaClient({
 				adapter: new PrismaBetterSqlite3({ url: databasePath, timeout: 10_000 }),
 			});
@@ -152,9 +163,182 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 		}
 	}, 120_000);
 
-	afterAll(async () => {
-		if (prisma) await prisma.$disconnect();
-		if (directory) rmSync(directory, { recursive: true, force: true });
+	afterEach(async () => {
+		try {
+			if (prisma) await prisma.$disconnect();
+		} finally {
+			prisma = null;
+			if (directory) rmSync(directory, { recursive: true, force: true });
+			directory = "";
+		}
+	});
+
+	it("serves bounded 25-row History pages across four providers with large upstream totals", async () => {
+		if (!prisma) throw new Error("database was not initialized");
+		const ownerId = "history-pagination-owner";
+		const upstreamTotals = { lidarr: 5_032, prowlarr: 203_057, radarr: 7_973, sonarr: 94_484 };
+		const retainedPerProvider = 2_500;
+		const clients = new Map<string, ArrClient>();
+		const previousDatabaseUrl = process.env.DATABASE_URL;
+		const app = Fastify();
+		try {
+			process.env.DATABASE_URL = `file:${join(directory, "history.db")}`;
+			await prisma.user.create({
+				data: { id: ownerId, username: ownerId, hashedPassword: "synthetic-password" },
+			});
+			const eventAt = new Date(Date.now() - 3_600_000);
+			const database = prisma;
+			for (const fixture of SERVICES) {
+				if (fixture.service === "readarr") continue;
+				const instanceId = `pagination-${fixture.service}`;
+				await database.serviceInstance.create({
+					data: {
+						id: instanceId,
+						userId: ownerId,
+						service: fixture.type,
+						label: fixture.service,
+						baseUrl: SYNTHETIC_URL,
+						encryptedApiKey: SYNTHETIC_CREDENTIAL,
+						encryptionIv: "synthetic-api-key-iv",
+						connectionGeneration: 1,
+					},
+				});
+				const client = makeClient(fixture);
+				vi.spyOn(client.history, "get").mockResolvedValue({
+					records: [rawRecord(fixture, retainedPerProvider, eventAt.toISOString())],
+					totalRecords: upstreamTotals[fixture.service],
+				} as never);
+				clients.set(instanceId, client);
+
+				// Seed previously retained pages directly. The collector below publishes
+				// the newest observation through the real provider and publication paths.
+				const priorRows = Array.from({ length: retainedPerProvider - 1 }, (_, index) => {
+					const providerEventId = index + 1;
+					const priorEventAt = new Date(eventAt.getTime() - (index + 1) * 1_000);
+					const normalized = normalizeHistoryObservation(
+						rawRecord(fixture, providerEventId, priorEventAt.toISOString()),
+						fixture.service,
+					);
+					if (!normalized.ok) throw new Error("synthetic history row did not normalize");
+					return {
+						id: `${instanceId}-${providerEventId}`,
+						instanceId,
+						connectionGeneration: 1,
+						providerEventId,
+						eventAt: priorEventAt,
+						eventTypeKey: normalized.observation.payload.eventType,
+						searchText: normalized.observation.searchText,
+						normalizedPayload: normalized.observation.normalizedPayload,
+						firstObservedAt: eventAt,
+						lastObservedAt: eventAt,
+					};
+				});
+				for (let offset = 0; offset < priorRows.length; offset += 125) {
+					await database.historyObservation.createMany({
+						data: priorRows.slice(offset, offset + 125),
+					});
+				}
+			}
+
+			const clientFactory = {
+				createAnyClient: vi.fn((instance: { id: string }) => {
+					const client = clients.get(instance.id);
+					if (!client) throw new Error("missing synthetic client");
+					return client;
+				}),
+			};
+			const collected = await collectHistoryObservationsForOwner(
+				{ prisma: database, clientFactory, dialect: "sqlite" },
+				ownerId,
+			);
+			expect(collected).toMatchObject({
+				status: "completed",
+				candidateSourceCount: 4,
+				providerRequestCount: 4,
+				publishedTurnCount: 4,
+			});
+			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(1);
+
+			const orderedRows = await database.historyObservation.findMany({
+				where: { instance: { userId: ownerId } },
+				orderBy: [{ eventAt: "desc" }, { id: "desc" }],
+				select: { id: true },
+				take: 50,
+			});
+			const expectedIds = orderedRows.map((row) => row.id);
+			const observationReads: { take: number | undefined; rows: number }[] = [];
+			const measuredDatabase = database.$extends({
+				query: {
+					historyObservation: {
+						async findMany({ args, query }) {
+							const rows = await query(args);
+							observationReads.push({ take: args.take, rows: rows.length });
+							return rows;
+						},
+					},
+				},
+			});
+			// The route uses the extended client's transaction and read methods.
+			// Keep lifecycle methods such as disconnect on the original client.
+			app.decorate("prisma", measuredDatabase as unknown as typeof database);
+			app.decorate("encryptor", new Encryptor(DATABASE_KEY));
+			app.decorate("dbProvider", "sqlite");
+			app.addHook("preHandler", async (request) => {
+				// Scope the real route to our fixture user. Session behavior has separate tests.
+				Object.assign(request, { currentUser: { id: ownerId } });
+			});
+			app.register(historyRoutes, { prefix: "/api" });
+
+			async function page(cursor?: string) {
+				observationReads.length = 0;
+				const reply = await app.inject({
+					method: "GET",
+					url: "/api/dashboard/history",
+					query: { limit: "25", ...(cursor ? { cursor } : {}) },
+				});
+				expect(reply.statusCode).toBe(200);
+				expect(reply.rawPayload.length).toBeLessThan(16 * 1024);
+				const body = reply.json();
+				expect(Object.keys(body).sort()).toEqual(["items", "pageInfo", "sources", "version"]);
+				const result = historyResponseV2Schema.parse(body);
+				expect(result.items).toHaveLength(25);
+				expect(result.pageInfo).toMatchObject({
+					matchingObservedCount: 10_000,
+					hasNextPage: true,
+				});
+				expect(
+					result.sources.map(({ service, retainedObservationCount }) => ({
+						service,
+						retainedObservationCount,
+					})),
+				).toEqual(
+					Object.keys(upstreamTotals).map((service) => ({
+						service,
+						retainedObservationCount: retainedPerProvider,
+					})),
+				);
+				expect(observationReads).toEqual([{ take: 26, rows: 26 }]);
+				return result;
+			}
+
+			const first = await page();
+			expect(first.items.map((item) => item.id)).toEqual(expectedIds.slice(0, 25));
+			const cursor = first.pageInfo.nextCursor;
+			if (!cursor) throw new Error("first History page did not include a cursor");
+			const second = await page(cursor);
+			expect(second.items.map((item) => item.id)).toEqual(expectedIds.slice(25));
+			expect(new Set([...first.items, ...second.items].map((item) => item.id)).size).toBe(50);
+			const repeatedFirst = await page();
+			expect(repeatedFirst.items).toEqual(first.items);
+			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(1);
+		} finally {
+			try {
+				await app.close();
+			} finally {
+				if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+				else process.env.DATABASE_URL = previousDatabaseUrl;
+			}
+		}
 	});
 
 	it("collects all five concrete SDK shapes and reads the sanitized result locally across pages", async () => {
