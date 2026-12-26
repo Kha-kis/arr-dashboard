@@ -63,12 +63,12 @@ const JELLYFIN_EPISODE_REQUIRED_DOMAINS = [
 
 const libraryObservationCopy = {
 	"informational-gap": {
-		heading: "Some watch details are missing",
+		heading: "Some watch details couldn't be verified",
 		detail:
-			"The verified values shown here are current. A connection check can’t verify every title. If a title has no watch details, check that it matches the one on your media server.",
+			"A healthy connection doesn't confirm watch data for each title. If details are missing, check that the title matches the one on your media server.",
 	},
 	unavailable: {
-		heading: "Current watch and progress data is unavailable",
+		heading: "Some watch or progress data is unavailable",
 		detail:
 			"Some values may be missing or out of date even when the server connection is healthy. Check whether your media server shows watch history or episode progress for the affected title.",
 	},

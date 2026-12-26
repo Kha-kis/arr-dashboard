@@ -1,5 +1,6 @@
 import type {
 	LibraryItem,
+	PlexEvidenceSummary,
 	ProviderObservationAvailability,
 	ProviderObservationStatus,
 	ProviderObservationStatusEnvelope,
@@ -29,10 +30,6 @@ const queryState = vi.hoisted(() => ({
 
 vi.mock("next/navigation", () => ({
 	useSearchParams: () => new URLSearchParams(navigationState.search),
-}));
-vi.mock("../../../../components/presentational/plex-evidence-notice", () => ({
-	PlexQueryEvidenceNotice: ({ error }: { error?: unknown }) =>
-		error ? <div role="alert">Plex evidence notice</div> : null,
 }));
 vi.mock("../../../../components/layout", () => ({
 	ServiceBadge: () => null,
@@ -186,6 +183,15 @@ const seriesLibraryItem: LibraryItem = {
 	...libraryItem,
 	type: "series",
 	remoteIds: { tmdbId: 202 },
+};
+
+const partialTautulliStatus: ProviderObservationStatus = {
+	availability: "partial",
+	evidence: "positive-only",
+	observedAt: "2026-09-03T00:00:00.000Z",
+	ageSeconds: 10,
+	latestAttempt: "successful",
+	reasonCodes: ["positive-only", "coverage-incomplete"],
 };
 
 function status(availability: ProviderObservationAvailability): ProviderObservationStatusEnvelope {
@@ -366,8 +372,8 @@ describe("Library provider observation", () => {
 
 	it.each([
 		["last-known", status("last-known"), /Showing last-known media-server data/i],
-		["partial", status("partial"), /Current watch and progress data is unavailable/i],
-		["unavailable", status("unavailable"), /Current watch and progress data is unavailable/i],
+		["partial", status("partial"), /Some watch or progress data is unavailable/i],
+		["unavailable", status("unavailable"), /Some watch or progress data is unavailable/i],
 	] as const)(
 		"renders a fixed %s notice while preserving library data",
 		(_name, providerStatus, notice) => {
@@ -435,7 +441,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch or progress data is unavailable/i)).toBeInTheDocument();
 	});
 
 	it("explains the Movies coverage gap when the current mapping has accepted skips", () => {
@@ -461,10 +467,11 @@ describe("Library provider observation", () => {
 		render(<LibraryClient />);
 
 		const notice = screen.getByRole("status");
-		expect(notice).toHaveTextContent("Some watch details are missing");
-		expect(notice).toHaveTextContent("The verified values shown here are current");
-		expect(notice).toHaveTextContent("A connection check can’t verify every title");
-		expect(notice).toHaveTextContent("check that it matches the one on your media server");
+		expect(notice).toHaveTextContent("Some watch details couldn't be verified");
+		expect(notice).toHaveTextContent(
+			"A healthy connection doesn't confirm watch data for each title",
+		);
+		expect(notice).toHaveTextContent("check that the title matches the one on your media server");
 	});
 
 	it("explains unavailable Series watch data even with current inventory and mapping", () => {
@@ -478,7 +485,7 @@ describe("Library provider observation", () => {
 		render(<LibraryClient />);
 
 		const notice = screen.getByRole("status");
-		expect(notice).toHaveTextContent("Current watch and progress data is unavailable");
+		expect(notice).toHaveTextContent("Some watch or progress data is unavailable");
 		expect(notice).toHaveTextContent(
 			"Some values may be missing or out of date even when the server connection is healthy",
 		);
@@ -523,9 +530,9 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Some watch details are missing/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch details couldn't be verified/i)).toBeInTheDocument();
 		expect(
-			screen.queryByText(/Current watch and progress data is unavailable/i),
+			screen.queryByText(/Some watch or progress data is unavailable/i),
 		).not.toBeInTheDocument();
 	});
 
@@ -565,27 +572,52 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch or progress data is unavailable/i)).toBeInTheDocument();
 	});
 
 	it("renders one notice when both watch routes report partial Tautulli evidence", () => {
-		const tautulliStatus: ProviderObservationStatus = {
-			availability: "partial",
-			evidence: "positive-only",
-			observedAt: "2026-09-03T00:00:00.000Z",
-			ageSeconds: 10,
-			latestAttempt: "successful",
-			reasonCodes: ["positive-only", "coverage-incomplete"],
-		};
 		setQueries({
-			plexWatch: watchResponse({}, undefined, tautulliStatus),
-			jellyfinWatch: watchResponse({}, undefined, tautulliStatus),
+			plexWatch: watchResponse({}, undefined, partialTautulliStatus),
+			jellyfinWatch: watchResponse({}, undefined, partialTautulliStatus),
 		});
 
 		render(<LibraryClient />);
 
 		expect(screen.getAllByRole("status")).toHaveLength(1);
-		expect(screen.getByText(/Some watch details are missing/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch details couldn't be verified/i)).toBeInTheDocument();
+	});
+
+	it("keeps the coverage notice from claiming last-known Plex progress is current", () => {
+		queryState.libraryItem = seriesLibraryItem;
+		const evidence: PlexEvidenceSummary = {
+			availability: "last-known",
+			authority: "authoritative",
+			attemptState: "success",
+			publicationLevel: "authoritative",
+			completeness: "complete",
+			reasonCodes: ["published_generation_stale"],
+		};
+		const progress: SeriesProgressResponse = {
+			configured: true,
+			evidence,
+			progress: {
+				202: { status: "exact", watched: 1, total: 2, percent: 50, watchedSemantics: "exact" },
+			},
+		};
+		setQueries({
+			plexWatch: watchResponse({}, undefined, partialTautulliStatus),
+			plexProgress: { data: progress, error: null, isError: false },
+		});
+
+		render(<LibraryClient />);
+
+		expect(screen.getAllByRole("status")).toHaveLength(2);
+		expect(screen.getByText("Showing last-known Plex values")).toBeInTheDocument();
+		expect(queryState.contentProps?.seriesProgressMap).toMatchObject({
+			202: { plex: { status: "exact", watched: 1, percent: 50 } },
+		});
+		expect(screen.queryByText(/verified values shown here are current/i)).not.toBeInTheDocument();
+		expect(screen.getByText("Some watch details couldn't be verified")).toBeInTheDocument();
 	});
 
 	it("uses progress bundled with watch enrichment without enabling a separate progress request", () => {
@@ -640,7 +672,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch or progress data is unavailable/i)).toBeInTheDocument();
 		expect(screen.queryByText("private progress transport failure")).not.toBeInTheDocument();
 		expect(queryState.progressHook).toHaveBeenCalledWith([202], true);
 	});
@@ -656,7 +688,7 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText(/Some watch or progress data is unavailable/i)).toBeInTheDocument();
 		expect(screen.queryByText("private transport failure")).not.toBeInTheDocument();
 	});
 
@@ -833,8 +865,8 @@ describe("Library provider observation", () => {
 
 		render(<LibraryClient />);
 
-		expect(screen.getByRole("alert")).toHaveTextContent("Plex evidence notice");
-		expect(screen.getByText(/Current watch and progress data is unavailable/i)).toBeInTheDocument();
+		expect(screen.getByText("Plex values are unavailable")).toBeInTheDocument();
+		expect(screen.getByText(/Some watch or progress data is unavailable/i)).toBeInTheDocument();
 		expect(queryState.watchHook).toHaveBeenLastCalledWith(expect.any(Array), [], true);
 		expect(queryState.progressHook).toHaveBeenLastCalledWith([], true);
 	});
