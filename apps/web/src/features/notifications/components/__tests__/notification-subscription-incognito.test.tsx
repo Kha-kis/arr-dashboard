@@ -104,33 +104,39 @@ afterEach(() => {
 });
 
 describe("subscription grid privacy through actual provider, client, hook and cache", () => {
-	it("distinguishes provider device labels while saving the existing Jellyfin event ID", async () => {
+	const mediaEvents = [
+		["Concurrent Peak", "PLEX_CONCURRENT_PEAK", "JELLYFIN_CONCURRENT_PEAK"],
+		["Heavy Transcoding", "PLEX_TRANSCODE_HEAVY", "JELLYFIN_TRANSCODE_HEAVY"],
+		["New Device", "PLEX_NEW_DEVICE", "JELLYFIN_NEW_DEVICE"],
+	] as const;
+
+	it.each(mediaEvents)("saves %s for the selected provider", async (label, plex, jellyfin) => {
 		const providerInitial: Grid = {
 			channels: [initial.channels[0]!],
-			events: ["PLEX_NEW_DEVICE", "JELLYFIN_NEW_DEVICE"],
-			subscriptions: [{ channelId: "first", eventType: "PLEX_NEW_DEVICE" }],
+			events: mediaEvents.flatMap(([, plexId, jellyfinId]) => [plexId, jellyfinId]),
+			subscriptions: [{ channelId: "first", eventType: plex }],
 		};
 		const providerCommitted: Grid = {
 			...providerInitial,
 			subscriptions: [
 				...providerInitial.subscriptions,
-				{ channelId: "first", eventType: "JELLYFIN_NEW_DEVICE" },
+				{ channelId: "first", eventType: jellyfin },
 			],
 		};
 		const value = fixture(false, false, {
 			initial: providerInitial,
 			committed: providerCommitted,
 		});
-		expect(screen.getByText("New Device (Plex)")).toBeVisible();
-		expect(screen.getByText("New Device (Jellyfin/Emby)")).toBeVisible();
+		expect(screen.getByText(`${label} (Plex)`)).toBeVisible();
+		expect(screen.getByText(`${label} (Jellyfin/Emby)`)).toBeVisible();
 		expect(
 			screen.getByRole("button", {
-				name: "Unsubscribe Private synthetic alpha from New Device (Plex)",
+				name: `Unsubscribe Private synthetic alpha from ${label} (Plex)`,
 			}),
 		).toBeEnabled();
 		fireEvent.click(
 			screen.getByRole("button", {
-				name: "Subscribe Private synthetic alpha from New Device (Jellyfin/Emby)",
+				name: `Subscribe Private synthetic alpha from ${label} (Jellyfin/Emby)`,
 			}),
 		);
 		fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
@@ -138,12 +144,12 @@ describe("subscription grid privacy through actual provider, client, hook and ca
 			expect(value.client.getMutationCache().getAll()[0]?.state.status).toBe("success"),
 		);
 		expect(value.writes).toEqual([
-			{ subscriptions: [{ channelId: "first", eventType: "JELLYFIN_NEW_DEVICE", enabled: true }] },
+			{ subscriptions: [{ channelId: "first", eventType: jellyfin, enabled: true }] },
 		]);
 		expect(value.client.getQueryData(notificationKeys.subscriptions)).toEqual(providerCommitted);
 		expect(
 			screen.getByRole("button", {
-				name: "Unsubscribe Private synthetic alpha from New Device (Jellyfin/Emby)",
+				name: `Unsubscribe Private synthetic alpha from ${label} (Jellyfin/Emby)`,
 			}),
 		).toBeEnabled();
 	});
