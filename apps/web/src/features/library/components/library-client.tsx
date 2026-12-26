@@ -61,6 +61,19 @@ const JELLYFIN_EPISODE_REQUIRED_DOMAINS = [
 	"episode-inventory",
 ] as const satisfies readonly ProviderObservationDomain[];
 
+const libraryObservationCopy = {
+	"informational-gap": {
+		heading: "Some watch details couldn't be verified",
+		detail:
+			"A healthy connection doesn't confirm watch data for each title. If details are missing, check that the title matches the one on your media server.",
+	},
+	unavailable: {
+		heading: "Some watch or progress data is unavailable",
+		detail:
+			"Some values may be missing or out of date even when the server connection is healthy. Check whether your media server shows watch history or episode progress for the affected title.",
+	},
+};
+
 type LibraryWatchItem = WatchEnrichmentItem & { episodeProvider: "plex" | "jellyfin" };
 
 function groupSeriesProgress(
@@ -533,6 +546,7 @@ export const LibraryClient: React.FC = () => {
 					jellyfinWatchQuery.isError || (!bundledJellyfinProgress && jellyfinProgressQuery.isError)
 				}
 				label="Library watch and progress values"
+				copyOverrides={libraryObservationCopy}
 			/>
 			<SeerrEnrichmentNotice
 				configured={Boolean(seerrInstanceId)}

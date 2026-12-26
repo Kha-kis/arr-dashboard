@@ -1,9 +1,9 @@
 import type {
 	ProviderObservationAvailability,
 	ProviderObservationDomain,
+	ProviderObservationSourceCacheType,
 	ProviderObservationStatus,
 	ProviderObservationStatusEnvelope,
-	ProviderObservationSourceCacheType,
 	ProviderUiCondition,
 } from "@arr/shared";
 import { aggregateProviderObservationUi } from "@arr/shared";
@@ -21,6 +21,7 @@ export type ProviderObservationNoticeProps = {
 	>;
 	isError?: boolean;
 	label?: string;
+	copyOverrides?: Partial<Record<keyof typeof noticeCopy, { heading: string; detail: string }>>;
 };
 
 export function resolveProviderObservationAvailability(
@@ -135,6 +136,7 @@ export function ProviderObservationNotice({
 	requiredDomainsByCacheType,
 	isError = false,
 	label,
+	copyOverrides,
 }: ProviderObservationNoticeProps) {
 	const availability = resolveProviderObservationAvailability(providerStatus, isError);
 	const condition = resolveProviderObservationUiCondition(
@@ -146,20 +148,13 @@ export function ProviderObservationNotice({
 	const sources = sourcesForUi(providerStatus, requiredDomains, requiredDomainsByCacheType);
 	if (!condition || condition === "current") return null;
 
-	const copy =
+	const copyKey =
 		condition === "unavailable" && availability === "last-known"
-			? noticeCopy["last-known"]
+			? "last-known"
 			: condition === "unavailable" && availability === "partial" && sources.length === 0
-				? noticeCopy.partial
-				: condition === "unavailable"
-					? noticeCopy.unavailable
-					: condition === "informational-gap" ||
-							condition === "collecting" ||
-							condition === "retryable-failure" ||
-							condition === "identity-action-required"
-						? noticeCopy[condition]
-						: noticeCopy[availability === "last-known" ? "last-known" : "partial"];
-	if (!copy) return null;
+				? "partial"
+				: condition;
+	const copy = copyOverrides?.[copyKey] ?? noticeCopy[copyKey];
 	const Icon = condition === "collecting" || availability === "last-known" ? Clock3 : AlertTriangle;
 	const colors =
 		condition === "retryable-failure" ||
