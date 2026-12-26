@@ -591,17 +591,23 @@ describe("Library provider observation", () => {
 		queryState.libraryItem = seriesLibraryItem;
 		const evidence: PlexEvidenceSummary = {
 			availability: "last-known",
-			authority: "authoritative",
-			attemptState: "success",
-			publicationLevel: "authoritative",
-			completeness: "complete",
-			reasonCodes: ["published_generation_stale"],
+			authority: "unavailable",
+			attemptState: "partial",
+			publicationLevel: "positive-only",
+			completeness: "partial",
+			reasonCodes: ["latest_attempt_partial"],
 		};
 		const progress: SeriesProgressResponse = {
 			configured: true,
 			evidence,
 			progress: {
-				202: { status: "exact", watched: 1, total: 2, percent: 50, watchedSemantics: "exact" },
+				202: {
+					status: "partial",
+					watched: 1,
+					total: null,
+					percent: null,
+					watchedSemantics: "lower-bound",
+				},
 			},
 		};
 		setQueries({
@@ -614,7 +620,15 @@ describe("Library provider observation", () => {
 		expect(screen.getAllByRole("status")).toHaveLength(2);
 		expect(screen.getByText("Showing last-known Plex values")).toBeInTheDocument();
 		expect(queryState.contentProps?.seriesProgressMap).toMatchObject({
-			202: { plex: { status: "exact", watched: 1, percent: 50 } },
+			202: {
+				plex: {
+					status: "partial",
+					watched: 1,
+					total: null,
+					percent: null,
+					watchedSemantics: "lower-bound",
+				},
+			},
 		});
 		expect(screen.queryByText(/verified values shown here are current/i)).not.toBeInTheDocument();
 		expect(screen.getByText("Some watch details couldn't be verified")).toBeInTheDocument();
