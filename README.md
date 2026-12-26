@@ -627,6 +627,11 @@ Contributions are welcome! Please:
 3. Make your changes
 4. Submit a pull request
 
+Run focused local checks for the behavior you changed. GitHub runs the full CI
+matrix for code changes and a focused documentation check for eligible prose-only
+updates. See the [development verification guide](docs/DEVELOPMENT.md#verify-a-change)
+for native and release checks.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
