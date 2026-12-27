@@ -247,8 +247,21 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					return client;
 				}),
 			};
+			const observationReads: { take: number | undefined; rows: number }[] = [];
+			const measuredDatabase = database.$extends({
+				query: {
+					historyObservation: {
+						async findMany({ args, query }) {
+							const rows = await query(args);
+							observationReads.push({ take: args.take, rows: rows.length });
+							return rows;
+						},
+					},
+				},
+			});
+			const applicationClient = measuredDatabase as unknown as typeof database;
 			const collected = await collectHistoryObservationsForOwner(
-				{ prisma: database, clientFactory, dialect: "sqlite" },
+				{ prisma: applicationClient, clientFactory, dialect: "sqlite" },
 				ownerId,
 			);
 			expect(collected).toMatchObject({
@@ -266,21 +279,9 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 				take: 50,
 			});
 			const expectedIds = orderedRows.map((row) => row.id);
-			const observationReads: { take: number | undefined; rows: number }[] = [];
-			const measuredDatabase = database.$extends({
-				query: {
-					historyObservation: {
-						async findMany({ args, query }) {
-							const rows = await query(args);
-							observationReads.push({ take: args.take, rows: rows.length });
-							return rows;
-						},
-					},
-				},
-			});
 			// The route uses the extended client's transaction and read methods.
 			// Keep lifecycle methods such as disconnect on the original client.
-			app.decorate("prisma", measuredDatabase as unknown as typeof database);
+			app.decorate("prisma", applicationClient);
 			app.decorate("encryptor", new Encryptor(DATABASE_KEY));
 			app.decorate("dbProvider", "sqlite");
 			app.addHook("preHandler", async (request) => {
@@ -289,12 +290,20 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			});
 			app.register(historyRoutes, { prefix: "/api" });
 
-			async function page(cursor?: string) {
+			async function page(
+				options: { cursor?: string; totals?: boolean; sonarrOnly?: boolean } = {},
+				expectedTotals: Record<string, number | null> = upstreamTotals,
+			) {
 				observationReads.length = 0;
 				const reply = await app.inject({
 					method: "GET",
 					url: "/api/dashboard/history",
-					query: { limit: "25", ...(cursor ? { cursor } : {}) },
+					query: {
+						limit: "25",
+						...(options.cursor ? { cursor: options.cursor } : {}),
+						...(options.totals ? { includeProviderTotals: "true" } : {}),
+						...(options.sonarrOnly ? { service: "sonarr" } : {}),
+					},
 				});
 				expect(reply.statusCode).toBe(200);
 				expect(reply.rawPayload.length).toBeLessThan(16 * 1024);
@@ -303,9 +312,20 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 				const result = historyResponseV2Schema.parse(body);
 				expect(result.items).toHaveLength(25);
 				expect(result.pageInfo).toMatchObject({
-					matchingObservedCount: 10_000,
+					matchingObservedCount: options.sonarrOnly ? retainedPerProvider : 10_000,
 					hasNextPage: true,
 				});
+				if (options.totals) {
+					expect(
+						Object.fromEntries(
+							result.sources.map((source) => [source.service, source.providerTotal]),
+						),
+					).toEqual(expectedTotals);
+				} else {
+					for (const source of body.sources) expect(source).not.toHaveProperty("providerTotal");
+				}
+				if (options.sonarrOnly)
+					expect(result.items.every((item) => item.service === "sonarr")).toBe(true);
 				expect(
 					result.sources.map(({ service, retainedObservationCount }) => ({
 						service,
@@ -325,11 +345,44 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			expect(first.items.map((item) => item.id)).toEqual(expectedIds.slice(0, 25));
 			const cursor = first.pageInfo.nextCursor;
 			if (!cursor) throw new Error("first History page did not include a cursor");
-			const second = await page(cursor);
+			const second = await page({ cursor, totals: true });
 			expect(second.items.map((item) => item.id)).toEqual(expectedIds.slice(25));
 			expect(new Set([...first.items, ...second.items].map((item) => item.id)).size).toBe(50);
-			const repeatedFirst = await page();
+			const repeatedFirst = await page({ totals: true });
 			expect(repeatedFirst.items).toEqual(first.items);
+			await page({ totals: true, sonarrOnly: true });
+			const instanceId = "pagination-sonarr";
+			const status = await database.historySourceStatus.findUniqueOrThrow({
+				where: { instanceId },
+			});
+			expect(JSON.parse(status.publicationMetadata ?? "{}").version).toBe(1);
+			expect(status.publicationMetadata).not.toContain("providerTotal");
+			expect(await database.cacheRefreshStatus.count()).toBe(0);
+			// A replacement application client starts without any reported totals.
+			// The same durable publication must still return the same authorized rows.
+			const cold = await readHistoryRepository({
+				prisma: database,
+				dialect: "sqlite",
+				ownerId,
+				encryptor: new Encryptor(DATABASE_KEY),
+				query: parseQuery({ limit: "25", includeProviderTotals: "true" }),
+			});
+			if (cold.kind !== "ok") throw new Error("expected readable history after client replacement");
+			expect(cold.response.items).toEqual(first.items);
+			expect(cold.response.sources.map((source) => source.providerTotal)).toEqual([
+				null,
+				null,
+				null,
+				null,
+			]);
+
+			// A cached number from a different publication has no authority over the rows.
+			await database.historySourceStatus.update({
+				where: { instanceId },
+				data: { publicationRevision: { increment: 1 } },
+			});
+			const changed = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
+			expect(changed.items).toEqual(first.items);
 			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(1);
 		} finally {
 			try {
@@ -338,6 +391,93 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 				if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
 				else process.env.DATABASE_URL = previousDatabaseUrl;
 			}
+		}
+	});
+
+	it("keeps reported totals per instance across reconnects and clears missing or invalid reports", async () => {
+		if (!prisma) throw new Error("database was not initialized");
+		const database = prisma;
+		const ownerId = "history-totals-owner";
+		const previousDatabaseUrl = process.env.DATABASE_URL;
+		try {
+			process.env.DATABASE_URL = `file:${join(directory, "history.db")}`;
+			await database.user.create({
+				data: { id: ownerId, username: ownerId, hashedPassword: "synthetic-password" },
+			});
+			const clients = new Map<string, SonarrClient>();
+			for (const id of ["alpha", "beta"]) {
+				const baseUrl = `https://${id}.invalid`;
+				await database.serviceInstance.create({
+					data: {
+						id,
+						userId: ownerId,
+						service: "SONARR",
+						label: id,
+						baseUrl,
+						encryptedApiKey: SYNTHETIC_CREDENTIAL,
+						encryptionIv: "synthetic-iv",
+						connectionGeneration: 1,
+					},
+				});
+				const client = new SonarrClient({ baseUrl, apiKey: SYNTHETIC_CREDENTIAL });
+				const get = vi.spyOn(client.history, "get");
+				if (id === "alpha") {
+					// The provider can shrink between a full head and its backfill.
+					const date = new Date(Date.now() - 60_000).toISOString();
+					get.mockResolvedValueOnce({
+						records: Array.from({ length: 100 }, (_, i) => rawRecord(SERVICES[4], i + 1, date)),
+						totalRecords: 200,
+					} as never);
+				}
+				get
+					.mockResolvedValueOnce({
+						records: [],
+						totalRecords: id === "alpha" ? 0 : Number.MAX_SAFE_INTEGER,
+					} as never)
+					.mockResolvedValueOnce({ records: [], totalRecords: id === "alpha" ? 12 : -1 } as never)
+					.mockResolvedValueOnce({ records: [] } as never);
+				clients.set(id, client);
+			}
+			const clientFactory = {
+				createAnyClient: vi.fn((instance: { id: string }) => clients.get(instance.id)!),
+			};
+			async function collectAndRead(requests = 2) {
+				expect(
+					await collectHistoryObservationsForOwner(
+						{ prisma: database, clientFactory, dialect: "sqlite" },
+						ownerId,
+					),
+				).toMatchObject({
+					status: "completed",
+					providerRequestCount: requests,
+					publishedTurnCount: requests,
+				});
+				await database.$disconnect();
+				const result = await readHistoryRepository({
+					prisma: database,
+					dialect: "sqlite",
+					ownerId,
+					encryptor: new Encryptor(DATABASE_KEY),
+					query: parseQuery({ includeProviderTotals: "true" }),
+				});
+				if (result.kind !== "ok") throw new Error("expected a readable publication");
+				expect(result.response.pageInfo.matchingObservedCount).toBe(100);
+				return Object.fromEntries(
+					result.response.sources.map((s) => [s.instanceId, s.providerTotal]),
+				);
+			}
+			expect(await collectAndRead(3)).toEqual({ alpha: 0, beta: Number.MAX_SAFE_INTEGER });
+			expect(clients.get("alpha")?.history.get).toHaveBeenNthCalledWith(
+				2,
+				historyRequestOptions("sonarr", 2),
+			);
+			expect(await collectAndRead()).toEqual({ alpha: 12, beta: null });
+			expect(await collectAndRead()).toEqual({ alpha: null, beta: null });
+			expect(clients.get("alpha")?.history.get).toHaveBeenCalledTimes(4);
+			expect(clients.get("beta")?.history.get).toHaveBeenCalledTimes(3);
+		} finally {
+			if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+			else process.env.DATABASE_URL = previousDatabaseUrl;
 		}
 	});
 
@@ -521,7 +661,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			]);
 
 			const readEncryptor = new Encryptor(DATABASE_KEY);
-			const firstQuery = parseQuery({ limit: "100" });
+			const firstQuery = parseQuery({ limit: "100", includeProviderTotals: "true" });
 			const first = await readHistoryRepository({
 				prisma: database,
 				encryptor: readEncryptor,
@@ -545,12 +685,14 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			);
 			expect(firstSource).toMatchObject({
 				retainedObservationCount: 0,
+				providerTotal: null,
 				providerStatus: { availability: "unavailable", evidence: "unknown" },
 			});
 			for (const source of first.response.sources.filter(
 				(item) => item.instanceId !== failedService.id,
 			)) {
 				expect(source.retainedObservationCount).toBe(source.instanceId === SONARR_ID ? 101 : 1);
+				expect(source.providerTotal).toBe(source.instanceId === SONARR_ID ? 102 : 1);
 				expect(source.providerStatus.evidence).toBe("positive-only");
 				expect(source.providerStatus.availability).not.toBe("unavailable");
 			}

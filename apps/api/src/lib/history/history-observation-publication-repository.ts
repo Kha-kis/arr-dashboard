@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClientInstance } from "../prisma.js";
 import { withHistoryCollectionLeaseAuthority } from "./history-collection-lease.js";
+import { type HistoryTotalSnapshot, rememberHistoryTotal } from "./history-provider-total.js";
 import {
 	buildHistoryPublicationPreflight,
 	type CanonicalHistoryObservedIdentity,
@@ -101,6 +102,12 @@ type ExistingObservation = {
 	firstObservedAt: Date;
 };
 
+type TransactionResult =
+	| Exclude<HistoryObservationPublicationResult, { kind: "published" }>
+	| (Extract<HistoryObservationPublicationResult, { kind: "published" }> & {
+			snapshot: HistoryTotalSnapshot;
+	  });
+
 class PublicationRollbackError extends Error {
 	constructor() {
 		super("History observation publication transaction was not recorded");
@@ -115,13 +122,18 @@ export async function publishHistoryObservations(
 	if (!isValidInput(input)) return { kind: "failed" };
 	const dialect = resolveDialect();
 	try {
-		const result = await withHistoryCollectionLeaseAuthority<HistoryObservationPublicationResult>(
+		const result = await withHistoryCollectionLeaseAuthority<TransactionResult>(
 			prisma,
 			input.leaseClaim,
 			async (tx) => await publishInTransaction(tx, input, dialect),
 			{ dialect },
 		);
-		return result.matched ? result.value : { kind: "superseded" };
+		if (!result.matched) return { kind: "superseded" };
+		if (result.value.kind !== "published") return result.value;
+		// The transaction and its final lease check must both succeed first.
+		const { snapshot, ...published } = result.value;
+		rememberHistoryTotal(prisma, snapshot);
+		return published;
 	} catch {
 		return { kind: "failed" };
 	}
@@ -131,7 +143,7 @@ async function publishInTransaction(
 	tx: TransactionClient,
 	input: HistoryObservationPublicationInput,
 	dialect: Dialect,
-): Promise<HistoryObservationPublicationResult> {
+): Promise<TransactionResult> {
 	const databaseNow = await readDatabaseTimestamp(tx, dialect);
 	if (!databaseNow) return { kind: "failed" };
 
@@ -311,6 +323,15 @@ async function publishInTransaction(
 	if (publicationChanged.count !== 1) throw new PublicationRollbackError();
 	return {
 		kind: "published",
+		snapshot: {
+			ownerId: input.leaseClaim.userId,
+			instanceId: instance.id,
+			service: historyServiceTypeToService(instance.service),
+			connectionGeneration: instance.connectionGeneration,
+			publicationRevision: status.publicationRevision + 1,
+			observedAt: databaseNow.toISOString(),
+			total: receipt.totalRecordsHint,
+		},
 		finish: preflight.finish,
 		publishedObservationCount: preflight.publishedObservationCount,
 		retainedObservationCount,

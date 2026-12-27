@@ -33,7 +33,7 @@ describe("fetchMultiInstanceHistory", () => {
 		});
 		const url = vi.mocked(fetch).mock.calls[0]?.[0];
 		expect(String(url)).toBe(
-			"/api/dashboard/history?limit=7&cursor=opaque+cursor%2Ftoken&startDate=2026-09-01T00%3A00%3A00.000Z&endDate=2026-09-01T23%3A59%3A59.999Z&search=private+title&service=sonarr&instanceId=instance-1&eventType=grabbed&hideProwlarrRss=false",
+			"/api/dashboard/history?limit=7&cursor=opaque+cursor%2Ftoken&startDate=2026-09-01T00%3A00%3A00.000Z&endDate=2026-09-01T23%3A59%3A59.999Z&search=private+title&service=sonarr&instanceId=instance-1&eventType=grabbed&hideProwlarrRss=false&includeProviderTotals=true",
 		);
 	});
 
@@ -46,8 +46,62 @@ describe("fetchMultiInstanceHistory", () => {
 		);
 		await fetchMultiInstanceHistory({ limit: 1, cursor: null, hideProwlarrRss: false });
 		expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toBe(
-			"/api/dashboard/history?limit=1&hideProwlarrRss=false",
+			"/api/dashboard/history?limit=1&hideProwlarrRss=false&includeProviderTotals=true",
 		);
+	});
+
+	it.each([null, "opaque cursor/token"])(
+		"keeps retained History readable on a pre-totals API with cursor %s",
+		async (cursor) => {
+			const get = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValueOnce(
+					Response.json({ error: "History query is invalid." }, { status: 400 }),
+				)
+				.mockResolvedValueOnce(Response.json(response));
+
+			await expect(
+				fetchMultiInstanceHistory({ cursor, limit: 25, search: "a & b", hideProwlarrRss: false }),
+			).resolves.toEqual(response);
+
+			const path =
+				"/api/dashboard/history?limit=25" +
+				(cursor ? "&cursor=opaque+cursor%2Ftoken" : "") +
+				"&search=a+%26+b&hideProwlarrRss=false";
+			expect(get.mock.calls.map(([url]) => url)).toEqual([
+				`${path}&includeProviderTotals=true`,
+				path,
+			]);
+		},
+	);
+
+	it.each([
+		[400, "History pagination cursor is invalid."],
+		[400, "Bad Request"],
+		[401, "History query is invalid."],
+		[409, "History pagination cursor is stale."],
+		[503, "History query is invalid."],
+	] as const)("does not fall back for %i %s", async (status, error) => {
+		const get = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValue(Response.json({ error }, { status }));
+		await expect(fetchMultiInstanceHistory()).rejects.toMatchObject({ status });
+		expect(get).toHaveBeenCalledTimes(1);
+	});
+
+	it("stops after one fallback and still validates the response", async () => {
+		const rejectQuery = () =>
+			Response.json({ error: "History query is invalid." }, { status: 400 });
+		const get = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(rejectQuery())
+			.mockResolvedValueOnce(rejectQuery())
+			.mockResolvedValueOnce(rejectQuery())
+			.mockResolvedValueOnce(Response.json({ version: 2 }));
+		await expect(fetchMultiInstanceHistory()).rejects.toMatchObject({ status: 400 });
+		expect(get).toHaveBeenCalledTimes(2);
+		await expect(fetchMultiInstanceHistory()).rejects.toThrow("History response was invalid");
+		expect(get).toHaveBeenCalledTimes(4);
 	});
 
 	it("validates success with the strict v2 schema and sanitizes malformed content", async () => {

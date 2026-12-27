@@ -30,7 +30,13 @@ import {
 	queueSearchOutcomeSchema,
 } from "@arr/shared";
 import { buildQueryUrl } from "../build-query-url";
-import { ApiError, apiRequest, InvalidSuccessResponseError, UnauthorizedError } from "./base";
+import {
+	ApiError,
+	apiRequest,
+	BadRequestError,
+	InvalidSuccessResponseError,
+	UnauthorizedError,
+} from "./base";
 
 export interface HistoryRequest {
 	limit: number;
@@ -60,6 +66,18 @@ export async function fetchMultiInstanceQueue(): Promise<MultiInstanceQueueRespo
 	return await apiRequest<MultiInstanceQueueResponse>("/api/dashboard/queue");
 }
 
+function isHistoryQueryRejection(error: unknown): boolean {
+	if (!(error instanceof BadRequestError)) return false;
+	const { payload } = error;
+	return (
+		typeof payload === "object" &&
+		payload !== null &&
+		"error" in payload &&
+		payload.error === "History query is invalid." &&
+		Object.keys(payload).length === 1
+	);
+}
+
 export async function fetchMultiInstanceHistory(
 	options: Partial<HistoryRequest> = DEFAULT_HISTORY_REQUEST,
 ): Promise<HistoryResponseV2> {
@@ -67,7 +85,7 @@ export async function fetchMultiInstanceHistory(
 	if (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 100) {
 		throw new Error("History request is invalid");
 	}
-	const path = buildQueryUrl("/api/dashboard/history", {
+	const params = {
 		limit: request.limit,
 		cursor: request.cursor,
 		startDate: request.startDate,
@@ -77,10 +95,16 @@ export async function fetchMultiInstanceHistory(
 		instanceId: request.instanceId,
 		eventType: request.eventType,
 		hideProwlarrRss: request.hideProwlarrRss,
-	});
+	};
+	const route = "/api/dashboard/history";
+	const path = buildQueryUrl(route, { ...params, includeProviderTotals: true });
 
 	try {
-		const result = await apiRequest<unknown>(path);
+		const result = await apiRequest<unknown>(path).catch((error: unknown) => {
+			// A tab can outlive an API rollback. Earlier v2 servers reject unknown query keys.
+			if (!isHistoryQueryRejection(error)) throw error;
+			return apiRequest<unknown>(buildQueryUrl(route, params));
+		});
 		const parsed = historyResponseV2Schema.safeParse(result);
 		if (!parsed.success) throw new Error("History response was invalid");
 		return parsed.data;

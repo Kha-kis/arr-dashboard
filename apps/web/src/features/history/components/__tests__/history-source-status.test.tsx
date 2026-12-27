@@ -30,17 +30,41 @@ describe("HistorySourceStatus", () => {
 	beforeEach(() => {
 		incognitoState.enabled = false;
 	});
-	it("shows bounded availability and retained wording only", () => {
+	it("keeps older publications distinct from a reported zero", () => {
 		render(<HistorySourceStatus source={source} />);
 		expect(screen.getByRole("status")).toHaveTextContent("last-known");
 		expect(screen.getByRole("status")).toHaveTextContent("2 retained");
+		expect(screen.getByRole("status")).toHaveTextContent("Provider total unavailable");
 		expect(screen.queryByText(/reason|revision|cursor|epoch/i)).not.toBeInTheDocument();
+	});
+
+	it("distinguishes the last reported total from locally retained rows", () => {
+		render(<HistorySourceStatus source={{ ...source, providerTotal: 94_484 }} />);
+		expect(screen.getByRole("status")).toHaveTextContent("2 retained");
+		expect(screen.getByRole("status")).toHaveTextContent(
+			`${(94_484).toLocaleString()} last reported by provider`,
+		);
+	});
+
+	it("shows a reported zero even if previous rows are retained", () => {
+		render(
+			<HistorySourceStatus
+				source={{
+					...source,
+					providerTotal: 0,
+					providerStatus: { ...source.providerStatus, availability: "partial" },
+				}}
+			/>,
+		);
+		expect(screen.getByRole("status")).toHaveTextContent("0 reported by provider");
+		expect(screen.getByRole("status")).toHaveTextContent("2 retained");
 	});
 
 	it("masks the instance label in incognito mode", () => {
 		incognitoState.enabled = true;
-		render(<HistorySourceStatus source={source} />);
+		render(<HistorySourceStatus source={{ ...source, providerTotal: null }} />);
 		expect(screen.getByRole("status")).toHaveTextContent("Masked instance");
+		expect(screen.getByRole("status")).toHaveTextContent("Provider total unavailable");
 		expect(screen.getByRole("status")).not.toHaveTextContent("Private Host");
 	});
 });

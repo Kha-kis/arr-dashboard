@@ -27,6 +27,7 @@ export type HistoryReadQuery = {
 	limit: number;
 	cursor: string | null;
 	filter: HistoryReadFilter;
+	includeProviderTotals?: boolean;
 };
 
 export type HistorySourceState = {
@@ -50,6 +51,7 @@ const QUERY_KEYS = [
 	"instanceId",
 	"eventType",
 	"hideProwlarrRss",
+	"includeProviderTotals",
 ] as const;
 const SOURCE_KEYS = [
 	"instanceId",
@@ -201,6 +203,8 @@ export function parseHistoryReadQuery(input: unknown): HistoryReadQueryResult {
 	}
 	const hide = optionalString(input, "hideProwlarrRss");
 	if (hide !== undefined && hide !== "true" && hide !== "false") return { ok: false };
+	const totals = optionalString(input, "includeProviderTotals");
+	if (totals !== undefined && totals !== "true" && totals !== "false") return { ok: false };
 
 	const filter: HistoryReadFilter = {
 		startDate: startDate === undefined ? null : (startDate as string),
@@ -211,7 +215,10 @@ export function parseHistoryReadQuery(input: unknown): HistoryReadQueryResult {
 		eventType: canonicalEventType,
 		hideProwlarrRss: hide === "true",
 	};
-	return { ok: true, query: { limit, cursor, filter } };
+	// Source metadata does not change the result set or invalidate a cursor.
+	const query: HistoryReadQuery = { limit, cursor, filter };
+	if (totals === "true") query.includeProviderTotals = true;
+	return { ok: true, query };
 }
 
 export function historyFilterDigest(filter: HistoryReadFilter): string {

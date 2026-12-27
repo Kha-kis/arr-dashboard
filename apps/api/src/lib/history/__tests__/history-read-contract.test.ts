@@ -68,6 +68,21 @@ describe("History read query contract", () => {
 		]);
 	});
 
+	it("opts into provider totals independently of cursor filters", () => {
+		const base = parseHistoryReadQuery({ service: "sonarr" });
+		if (!base.ok) throw new Error("expected a valid query");
+		expect(parseHistoryReadQuery({ service: "sonarr", includeProviderTotals: "true" })).toEqual({
+			ok: true,
+			query: { ...base.query, includeProviderTotals: true },
+		});
+		expect(parseHistoryReadQuery({ service: "sonarr", includeProviderTotals: "false" })).toEqual(
+			base,
+		);
+		for (const invalid of ["1", "yes", "", true, ["true", "false"]]) {
+			expect(parseHistoryReadQuery({ includeProviderTotals: invalid })).toEqual({ ok: false });
+		}
+	});
+
 	it("uses bounded defaults and canonicalizes Unicode whitespace", () => {
 		const result = parseHistoryReadQuery({ search: "\u00a0 Grabbed\u2003Test \u200b" });
 		expect(result).toEqual({

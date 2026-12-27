@@ -319,13 +319,30 @@ contract; bulk manual import remains unsupported by the bulk API route.
 
 `GET /api/dashboard/history` is protected and reads only the durable local
 observation publication. Query keys are `limit` (integer 1–100), `cursor`,
-`startDate`, `endDate`, `search`, `service`, `instanceId`, `eventType`, and
-`hideProwlarrRss`. The response is strict History v2: retained observations,
-positive-only per-source status, and page metadata whose
-`matchingObservedCount` is the exact local retained match count, not a provider
-total. The cursor is opaque and expires after 30 minutes; clients restart
+`startDate`, `endDate`, `search`, `service`, `instanceId`, `eventType`,
+`hideProwlarrRss`, and `includeProviderTotals` (`true` or `false`, default
+`false`). History v2 returns retained observations and per-source status.
+The cursor is opaque and expires after 30 minutes. Clients restart
 pagination when it is stale. Invalid queries/cursors return generic 400,
 stale cursors return generic 409, and unavailable reads return generic 503.
+
+- `pageInfo.matchingObservedCount` counts local observations matching the filters.
+- `sources[].retainedObservationCount` counts locally retained rows for that
+  instance across all filters.
+- `includeProviderTotals=true` adds `sources[].providerTotal` without changing
+  the cursor, filters or page size. This is the unfiltered count the provider
+  reported at `providerStatus.observedAt`. It can be higher or lower than the
+  retained count. It says nothing about whether local history is complete.
+
+The API caches each count in memory after a successful publication. A failed
+refresh can leave a last-known count with its original timestamp. A reported
+zero remains `0`. Unavailable sources and successful reads without a valid
+count return `null` when requested.
+
+The cache holds at most 1,000 source counts per application client. After an
+API restart or eviction, the count is `null` until the provider reports it
+again during normal collection. Retained rows remain available independently.
+Viewing History makes no requests to providers.
 
 ### Media-server cache refresh contract
 

@@ -179,6 +179,30 @@ describe("strict History v2 shared contract", () => {
 			retainedObservationCount: 1,
 		};
 		const pageInfo = { nextCursor: "cursor-1", hasNextPage: true, matchingObservedCount: 1 };
+		for (const providerTotal of [null, 0, 203_057]) {
+			expect(historySourceV2Schema.safeParse({ ...source, providerTotal }).success).toBe(true);
+		}
+		for (const providerTotal of [-1, 1.2, Number.MAX_SAFE_INTEGER + 1, "203057"]) {
+			expect(historySourceV2Schema.safeParse({ ...source, providerTotal }).success).toBe(false);
+		}
+		const unavailable = {
+			...source,
+			retainedObservationCount: 0,
+			providerStatus: {
+				availability: "unavailable",
+				evidence: "unknown",
+				observedAt: null,
+				ageSeconds: null,
+				latestAttempt: "idle",
+				reasonCodes: ["no-publication"],
+			},
+		};
+		expect(historySourceV2Schema.safeParse({ ...unavailable, providerTotal: null }).success).toBe(
+			true,
+		);
+		expect(historySourceV2Schema.safeParse({ ...unavailable, providerTotal: 1 }).success).toBe(
+			false,
+		);
 		expect(historyItemV2Schema.safeParse(item).success).toBe(true);
 		expect(historySourceV2Schema.safeParse(source).success).toBe(true);
 		expect(historyPageInfoV2Schema.safeParse(pageInfo).success).toBe(true);

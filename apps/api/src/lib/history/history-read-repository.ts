@@ -12,6 +12,7 @@ import type { Encryptor } from "../auth/encryption.js";
 import { withIsolatedRuntimePrismaReadTransaction } from "../backup/restore-runtime-client.js";
 import { decodeHistoryNormalizedPayload } from "../dashboard/history-utils.js";
 import type { PrismaClientInstance } from "../prisma.js";
+import { readHistoryTotal } from "./history-provider-total.js";
 import {
 	deriveHistoryRowAuthority,
 	type HistoryReadFilter,
@@ -332,18 +333,34 @@ function anchorWhere(
 	};
 }
 
-function sourceProjection(source: ValidSource) {
+function sourceProjection(source: ValidSource, input: HistoryReadRepositoryInput) {
 	const retained =
 		source.rowAuthority === "positive"
 			? numericStatusField(source.status, "retainedObservationCount")
 			: 0;
 	if (retained === null) return null;
+	const includeTotal = input.query.includeProviderTotals === true;
+	const total =
+		includeTotal &&
+		source.rowAuthority === "positive" &&
+		source.publicationRevision !== null &&
+		source.projection.observedAt
+			? readHistoryTotal(input.prisma, {
+					ownerId: input.ownerId,
+					instanceId: source.id,
+					service: source.service,
+					connectionGeneration: source.connectionGeneration,
+					publicationRevision: source.publicationRevision,
+					observedAt: source.projection.observedAt,
+				})
+			: null;
 	return {
 		instanceId: source.id,
 		instanceName: source.label,
 		service: source.service,
 		providerStatus: source.projection,
 		retainedObservationCount: retained,
+		...(includeTotal ? { providerTotal: total } : {}),
 	};
 }
 
@@ -479,7 +496,7 @@ async function readInTransaction(
 	}
 
 	const authorizedSources = sources.filter((source) => source.rowAuthority === "positive");
-	const catalog = sources.map(sourceProjection);
+	const catalog = sources.map((source) => sourceProjection(source, input));
 	if (catalog.some((source) => source === null)) return { kind: "unavailable" };
 	if (authorizedSources.length === 0) {
 		const response: HistoryResponseV2 = {
