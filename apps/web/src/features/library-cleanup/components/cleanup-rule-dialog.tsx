@@ -47,6 +47,11 @@ import {
 } from "../../rule-criteria/components/condition-params-fields";
 import { MultiSelectField } from "../../rule-criteria/components/multi-select-field";
 import {
+	getValidViewerNames,
+	tautulliWatchedByHint,
+	WatchedByUsersField,
+} from "../../rule-criteria/components/watched-by-users-field";
+import {
 	type BuildParamsState,
 	buildParams as buildParamsPure,
 	splitCsv,
@@ -1098,10 +1103,11 @@ export function CleanupRuleDialog({
 	const [selectedPlexLibraries, setSelectedPlexLibraries] = useState<string[]>([]);
 	const [excludeTags, setExcludeTags] = useState<number[]>([]);
 	const [excludeTitles, setExcludeTitles] = useState("");
+	const compositeConditions = isComposite ? expressionConditions(conditions) : [];
 	const requiresRadarrRatings =
 		targetScope === "series" &&
 		(isComposite
-			? expressionConditions(conditions).some((condition) => condition.ruleType === "imdb_rating")
+			? compositeConditions.some((condition) => condition.ruleType === "imdb_rating")
 			: ruleType === "imdb_rating");
 	const imdbInstanceScopeError = !requiresRadarrRatings
 		? null
@@ -1722,9 +1728,22 @@ export function CleanupRuleDialog({
 		}
 	};
 
+	const missingWatchedByUsers =
+		targetScope === "series" &&
+		(isComposite
+			? compositeConditions.some(
+					(condition) =>
+						(condition.ruleType === "plex_watched_by" ||
+							condition.ruleType === "tautulli_watched_by") &&
+						!getValidViewerNames(condition.params.userNames)?.length,
+				)
+			: (ruleType === "plex_watched_by" && !getValidViewerNames(selectedPlexUsers)?.length) ||
+				(ruleType === "tautulli_watched_by" &&
+					!getValidViewerNames(selectedTautulliUsers)?.length));
+
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
-		if (imdbInstanceScopeError) return;
+		if (imdbInstanceScopeError || missingWatchedByUsers) return;
 		const isEpisodeScope = targetScope === "episode";
 		if (!isEpisodeScope && isComposite && conditions.length === 0) {
 			setCompositeError("Composite rules must have at least one condition");
@@ -1739,12 +1758,10 @@ export function CleanupRuleDialog({
 		}
 		// Validate composite conditions have required fields filled in
 		if (!isEpisodeScope && isComposite) {
-			for (const cond of expressionConditions(conditions)) {
+			for (const cond of compositeConditions) {
 				const p = cond.params;
 				if (
 					(cond.ruleType === "seerr_requested_by" ||
-						cond.ruleType === "plex_watched_by" ||
-						cond.ruleType === "tautulli_watched_by" ||
 						cond.ruleType === "jellyfin_watched_by" ||
 						cond.ruleType === "seerr_modified_by") &&
 					Array.isArray(p.userNames) &&
@@ -2394,6 +2411,11 @@ export function CleanupRuleDialog({
 																</button>
 															);
 														})}
+														{cat.id === "tautulli" && positiveTautulliOnly && (
+															<p className="col-span-2 text-xs text-muted-foreground">
+																{tautulliWatchedByHint(fieldOptions)}
+															</p>
+														)}
 													</div>
 												)}
 											</div>
@@ -2413,6 +2435,7 @@ export function CleanupRuleDialog({
 							</div>
 							<ParamsFields
 								ruleType={ruleType}
+								fixedRuleType={isEdit}
 								targetScope={targetScope}
 								days={days}
 								setDays={setDays}
@@ -2760,7 +2783,7 @@ export function CleanupRuleDialog({
 						</button>
 						<button
 							type="submit"
-							disabled={!name.trim() || isSaving}
+							disabled={!name.trim() || isSaving || missingWatchedByUsers}
 							className="inline-flex items-center rounded-lg px-4 py-2 text-sm font-medium text-white transition-all duration-200 disabled:opacity-50"
 							style={{
 								background: `linear-gradient(135deg, ${gradient.from}, ${gradient.to})`,
@@ -2792,6 +2815,7 @@ export function CleanupRuleDialog({
 
 interface ParamsFieldsProps {
 	ruleType: CleanupRuleType;
+	fixedRuleType: boolean;
 	targetScope: "series" | "episode";
 	days: number;
 	setDays: (v: number) => void;
@@ -3754,18 +3778,16 @@ function ParamsFields(props: ParamsFieldsProps) {
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Tautulli Users"
-						options={fieldOptions?.tautulliUsers ?? []}
+					<WatchedByUsersField
+						provider="Tautulli"
+						fixedRuleType={props.fixedRuleType}
+						fieldOptions={fieldOptions}
 						selected={selectedTautulliUsers}
 						onChange={setSelectedTautulliUsers}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Tautulli users have watched them.
-					</p>
 				</div>
 			);
 
@@ -3905,18 +3927,15 @@ function ParamsFields(props: ParamsFieldsProps) {
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Plex Users"
-						options={fieldOptions?.plexUsers ?? []}
+					<WatchedByUsersField
+						provider="Plex"
+						fieldOptions={fieldOptions}
 						selected={selectedPlexUsers}
 						onChange={setSelectedPlexUsers}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Plex users have watched them.
-					</p>
 				</div>
 			);
 

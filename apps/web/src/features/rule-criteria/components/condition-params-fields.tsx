@@ -5,6 +5,7 @@ import { ToggleSwitch } from "@/components/layout/config-primitives";
 import { useThemeGradient } from "@/hooks/useThemeGradient";
 import { getLinuxUsername, useIncognitoMode } from "@/lib/incognito";
 import { MultiSelectField } from "./multi-select-field";
+import { WatchedByUsersField } from "./watched-by-users-field";
 
 // ============================================================================
 // Types
@@ -884,18 +885,15 @@ export function ConditionParamsFields({
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Tautulli Users"
-						options={fieldOptions?.tautulliUsers ?? []}
+					<WatchedByUsersField
+						provider="Tautulli"
+						fieldOptions={fieldOptions}
 						selected={get("userNames", []) as string[]}
 						onChange={(v) => set("userNames", v)}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Tautulli users have watched them.
-					</p>
 				</div>
 			);
 
@@ -1036,18 +1034,15 @@ export function ConditionParamsFields({
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Plex Users"
-						options={fieldOptions?.plexUsers ?? []}
+					<WatchedByUsersField
+						provider="Plex"
+						fieldOptions={fieldOptions}
 						selected={get("userNames", []) as string[]}
 						onChange={(v) => set("userNames", v)}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Plex users have watched them.
-					</p>
 				</div>
 			);
 

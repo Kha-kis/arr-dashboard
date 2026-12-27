@@ -14,6 +14,8 @@ interface MultiSelectFieldProps {
 	selected: string[];
 	onChange: (values: string[]) => void;
 	loading?: boolean;
+	emptyMessage?: string;
+	displayValue?: (value: string) => string;
 	inputClass: string;
 	labelClass: string;
 }
@@ -28,6 +30,8 @@ export function MultiSelectField({
 	selected,
 	onChange,
 	loading,
+	emptyMessage = "No values found in your library. Sync your library first.",
+	displayValue,
 	inputClass,
 	labelClass,
 }: MultiSelectFieldProps) {
@@ -37,8 +41,10 @@ export function MultiSelectField({
 	const filtered = useMemo(() => {
 		if (!filter) return options;
 		const lower = filter.toLowerCase();
-		return options.filter((o) => o.toLowerCase().includes(lower));
-	}, [options, filter]);
+		return options.filter((o) =>
+			(displayValue ? displayValue(o) : o).toLowerCase().includes(lower),
+		);
+	}, [options, filter, displayValue]);
 
 	const toggle = (value: string) => {
 		onChange(selected.includes(value) ? selected.filter((v) => v !== value) : [...selected, value]);
@@ -79,9 +85,7 @@ export function MultiSelectField({
 					<div className="h-24 rounded-md bg-muted/30 animate-pulse" />
 				</div>
 			) : options.length === 0 ? (
-				<p className="text-xs text-muted-foreground italic py-2">
-					No values found in your library. Sync your library first.
-				</p>
+				<p className="text-xs text-muted-foreground italic py-2">{emptyMessage}</p>
 			) : (
 				<>
 					{/* Search filter */}
@@ -159,7 +163,7 @@ export function MultiSelectField({
 											onChange={() => toggle(value)}
 											className="sr-only"
 										/>
-										<span className="truncate">{value}</span>
+										<span className="truncate">{displayValue ? displayValue(value) : value}</span>
 									</label>
 								);
 							})

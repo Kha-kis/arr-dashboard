@@ -3,7 +3,7 @@
  * (issue #427 follow-up).
  *
  * Pins the v2.18.4 OOM fix: the field-options endpoint must walk
- * `libraryCache`, `tautulliCache`, `plexCache`, and `jellyfinCache` via
+ * `libraryCache`, `plexCache`, and `jellyfinCache` via
  * cursor pagination at FIELD_OPTIONS_BATCH_SIZE = 500. The previous
  * shape ran a single unbounded `findMany` per cache type, which
  * for a 50k+ Sonarr-heavy library trivially OOMs the 768 MB container
@@ -402,10 +402,15 @@ describe("GET /library-cleanup/field-options — cursor pagination (issue #427)"
 		expect(libraryCacheFindMany).toHaveBeenCalledTimes(1);
 	});
 
-	it("aggregates Plex users / libraries / collections / labels in a SINGLE merged cursor walk", async () => {
-		// Sonarr/Radarr empty so libraryCache loop is skipped; tautulli/jellyfin empty too.
-		serviceInstanceFindMany.mockImplementation(({ where }: { where: { service: unknown } }) => {
+	it.each([false, true])("scans Plex options once with Tautulli enabled=%s", async (enabled) => {
+		tautulliCacheFindMany.mockRejectedValue(new Error("No generic Tautulli history"));
+		serviceInstanceFindMany.mockImplementation(({ where }) => {
 			const svc = where.service;
+			if (Array.isArray(svc?.in) && svc.in.includes("TAUTULLI")) {
+				return Promise.resolve(
+					enabled ? [{ service: "TAUTULLI" }, { service: "PLEX" }] : [{ service: "PLEX" }],
+				);
+			}
 			if (svc === "PLEX") {
 				return Promise.resolve([
 					{
@@ -565,7 +570,11 @@ describe("GET /library-cleanup/field-options — cursor pagination (issue #427)"
 		expect(res.statusCode).toBe(200);
 
 		const body = JSON.parse(res.payload);
-		expect(body.plexUsers).toEqual(expect.arrayContaining(["alice", "bob"]));
+		expect(body.plexUsers).toEqual(["alice", "bob"]);
+		expect(body.tautulliUsers).toEqual([]);
+		expect(body.hasTautulli).toBe(false);
+		expect(body.hasTautulliPositiveWatchCount).toBe(enabled);
+		expect(tautulliCacheFindMany).not.toHaveBeenCalled();
 		expect(body.plexLibraries).toEqual(expect.arrayContaining(["Movies", "TV Shows"]));
 		expect(body.plexCollections).toEqual(expect.arrayContaining(["Marvel", "Sci-Fi"]));
 		expect(body.plexLabels).toEqual(expect.arrayContaining(["fav", "new"]));
