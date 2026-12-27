@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
-import { POLLING_FAST } from "../../../../lib/polling-intervals";
+import { POLLING_FAST, POLLING_REALTIME } from "../../../../lib/polling-intervals";
 import { pulseKeys } from "../../../../lib/query-keys";
 import { NeedsAttentionPanel } from "../../../dashboard/components/needs-attention-panel";
 
@@ -107,15 +107,33 @@ it("waits for a slow first read before rechecking a stale warning", async () => 
 			}),
 	);
 	await clickRetry();
+	expect(screen.getByRole("button", { name: "Refresh requested" })).toBeDisabled();
 	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1_000));
 	expect(get).toHaveBeenCalledTimes(1);
-	expect(screen.getByRole("button")).toBeDisabled();
+	expect(screen.getByRole("button", { name: "Refresh requested" })).toBeDisabled();
 
 	get.mockImplementation(() => Response.json(feed([])));
 	await act(() => vi.advanceTimersByTimeAsync(1_010));
 	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1));
 	expect(screen.getByText("No actionable items right now")).toBeVisible();
 	expect(get).toHaveBeenCalledTimes(2);
+	expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("returns control on a stalled status read and ignores its late completion", async () => {
+	const item = renderWarning("jellyfin");
+	get.mockImplementationOnce(
+		() =>
+			new Promise<Response>((resolve) => {
+				setTimeout(() => resolve(Response.json(feed([item]))), POLLING_REALTIME + 2_000);
+			}),
+	);
+	await clickRetry();
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_REALTIME + 1));
+	expect(screen.getByText(item.title)).toBeVisible();
+	expect(screen.getByRole("button", { name: "Retry refresh" })).toBeEnabled();
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 2_010));
+	expect(get).toHaveBeenCalledTimes(1);
 	expect(post).toHaveBeenCalledTimes(1);
 });
 

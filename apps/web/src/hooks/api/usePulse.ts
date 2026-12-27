@@ -1,6 +1,6 @@
 import type { PulseAction, PulseCacheType, PulseResponse } from "@arr/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import {
 	dispatchPulseAction,
@@ -10,7 +10,7 @@ import {
 } from "../../lib/api-client/pulse";
 import { getErrorMessage } from "../../lib/error-utils";
 import { anonymizeHealthMessage, useIncognitoMode } from "../../lib/incognito";
-import { POLLING_FAST, POLLING_STATS } from "../../lib/polling-intervals";
+import { POLLING_FAST, POLLING_REALTIME, POLLING_STATS } from "../../lib/polling-intervals";
 import {
 	dashboardKeys,
 	huntingKeys,
@@ -49,12 +49,13 @@ export interface PulseActionVariables {
 export const usePulseActionMutation = () => {
 	const queryClient = useQueryClient();
 	const [incognito] = useIncognitoMode();
+	const initialRead = useRef<Promise<void> | null>(null);
 
 	const mutation = useMutation<PulseActionResponse, Error, PulseActionVariables>({
 		mutationFn: ({ signalId, action }) => dispatchPulseAction(signalId, action),
-		onSuccess: async (_result, { action }) => {
+		onSuccess: (_result, { action }) => {
 			// The Pulse prefix already covers the dashboard attention query.
-			const initialRead = queryClient.invalidateQueries({ queryKey: pulseKeys.all });
+			const pulseRead = queryClient.invalidateQueries({ queryKey: pulseKeys.all });
 
 			// Domain-specific invalidation so status widgets update in-place.
 			switch (action.kind) {
@@ -74,9 +75,8 @@ export const usePulseActionMutation = () => {
 					// domain roots.
 					if (isJellyfinCacheRefresh(action)) {
 						queryClient.invalidateQueries({ queryKey: jellyfinKeys.all });
-						// Start the follow-up delay after this read settles. Otherwise a
-						// slow GET can still be in flight and absorb the second read.
-						await initialRead;
+						// Acknowledge the POST immediately, even if the GET stalls.
+						initialRead.current = pulseRead;
 					} else if (
 						action.target.cacheType === "plex" ||
 						action.target.cacheType === "plex_episode"
@@ -120,14 +120,28 @@ export const usePulseActionMutation = () => {
 	// more if this row is still mounted. Never replay the action.
 	useEffect(() => {
 		if (!refreshRequested) return;
-		const timer = window.setTimeout(() => {
+		let expired = false;
+		const release = () => {
+			expired = true;
 			reset();
-			void queryClient.refetchQueries(
-				{ queryKey: pulseKeys.all, type: "active" },
-				{ cancelRefetch: false },
-			);
-		}, POLLING_FAST);
-		return () => window.clearTimeout(timer);
+		};
+		let timer = window.setTimeout(release, POLLING_REALTIME);
+		void initialRead.current?.then(() => {
+			if (expired) return;
+			window.clearTimeout(timer);
+			// A refetch while the first GET is pending would reuse that request.
+			timer = window.setTimeout(() => {
+				release();
+				void queryClient.refetchQueries(
+					{ queryKey: pulseKeys.all, type: "active" },
+					{ cancelRefetch: false },
+				);
+			}, POLLING_FAST);
+		});
+		return () => {
+			expired = true;
+			window.clearTimeout(timer);
+		};
 	}, [queryClient, refreshRequested, reset]);
 
 	return { ...mutation, refreshRequested };
