@@ -11,8 +11,13 @@ export function selectApiTestPhases(argv, sqliteWorkers = "4") {
 			if (!["all", "sqlite", "postgres"].includes(phase))
 				throw new Error("API test --phase must be all, sqlite, or postgres.");
 		} else if (/^--balanced-sqlite-shard(?:=|$)/.test(argument)) {
-			if (balancedSqliteShard !== undefined || !/^--balanced-sqlite-shard=[1-4]\/4$/.test(argument))
-				throw new Error("--balanced-sqlite-shard requires a single selection from 1/4 to 4/4.");
+			if (
+				balancedSqliteShard !== undefined ||
+				!/^--balanced-sqlite-shard=(?:[1-4]\/4|[1-6]\/6)$/.test(argument)
+			)
+				throw new Error(
+					"--balanced-sqlite-shard requires one shard from 1/4 to 4/4 or 1/6 to 6/6.",
+				);
 			balancedSqliteShard = argument.slice("--balanced-sqlite-shard=".length);
 		} else if (!["run", "--run"].includes(argument)) vitestArguments.push(argument);
 	}

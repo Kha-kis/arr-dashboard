@@ -433,8 +433,8 @@ SQLite; PostgreSQL-only mode rejects extra Vitest arguments. Each phase owns its
 native fixtures, forwards signals, waits for physical child exit, and retains
 private files on uncertain failure. PostgreSQL-only mode allocates no SQLite actor.
 
-CI runs quality checks first, then independent database, package, API, contract,
-heap, browser and Docker jobs. Four hosted SQLite shards use one worker each
+In full CI, six hosted SQLite shards start alongside the quality checks.
+The other test jobs wait for quality to pass. Each SQLite shard uses one worker
 to avoid overlapping native fixture startup on the same runner. The SQLite
 driver also supports two or four workers for local runs. PostgreSQL runs once,
 serially, on its own runner. The existing

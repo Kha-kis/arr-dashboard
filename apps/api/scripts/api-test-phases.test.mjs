@@ -41,20 +41,32 @@ test("explicit SQLite forwards legal Vitest selection and consumes only its phas
 	assert.equal(select(["--phase", "sqlite"]).phase, "sqlite");
 });
 
-test("balanced CI selection requires an unfiltered SQLite phase and one of four shards", () => {
-	assert.deepEqual(select(["--phase=sqlite", "--balanced-sqlite-shard=3/4"], "1"), {
-		phase: "sqlite",
-		vitestArguments: [],
-		balancedSqliteShard: "3/4",
-		sqliteWorkers: "1",
-		runSqlite: true,
-		runPostgres: false,
-	});
+test("balanced CI selection accepts one unfiltered SQLite shard out of four or six", () => {
+	for (const total of [4, 6]) {
+		for (let index = 1; index <= total; index++) {
+			const shard = `${index}/${total}`;
+			assert.deepEqual(select(["--phase=sqlite", `--balanced-sqlite-shard=${shard}`], "1"), {
+				phase: "sqlite",
+				vitestArguments: [],
+				balancedSqliteShard: shard,
+				sqliteWorkers: "1",
+				runSqlite: true,
+				runPostgres: false,
+			});
+		}
+	}
 	for (const args of [
 		["--balanced-sqlite-shard=3/4"],
 		["--phase=postgres", "--balanced-sqlite-shard=3/4"],
 		["--phase=sqlite", "--balanced-sqlite-shard"],
 		["--phase=sqlite", "--balanced-sqlite-shard=5/4"],
+		["--phase=sqlite", "--balanced-sqlite-shard=0/6"],
+		["--phase=sqlite", "--balanced-sqlite-shard=7/6"],
+		["--phase=sqlite", "--balanced-sqlite-shard=1/5"],
+		["--phase=sqlite", "--balanced-sqlite-shard=3.5/6"],
+		["--phase=sqlite", "--balanced-sqlite-shard=2/4", "--balanced-sqlite-shard=6/6"],
+		["--phase=sqlite", "--balanced-sqlite-shard=5/6", "src/one.test.ts"],
+		["--phase=postgres", "--balanced-sqlite-shard=1/6"],
 		["--phase=sqlite", "--balanced-sqlite-shard=1/3"],
 		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "--balanced-sqlite-shard=1/4"],
 		["--phase=sqlite", "--balanced-sqlite-shard=3/4", "--shard=2/4"],
@@ -102,7 +114,7 @@ test("interactive mode and unsupported worker limits remain refused", () => {
 	for (const flag of ["--watch", "--ui", "--watch=true", "--ui=true"]) {
 		assert.throws(() => select([flag]), /noninteractive/);
 	}
-	for (const workers of ["", "0", "3", "8"])
+	for (const workers of ["", "0", "3", "6", "8"])
 		assert.throws(() => select([], workers), /ARR_API_TEST_WORKERS/);
 });
 
@@ -230,12 +242,12 @@ for (const { name, args, failPhase, code, events } of [
 		code: 0,
 		events: [...sqliteSequence, "dispose-sqlite"],
 	},
-	{
-		name: "balanced SQLite CI uses native setup and only its requested shard",
-		args: ["--phase=sqlite", "--balanced-sqlite-shard=3/4"],
+	...["3/4", "6/6"].map((shard) => ({
+		name: `balanced SQLite CI uses native setup and only its requested shard ${shard}`,
+		args: ["--phase=sqlite", `--balanced-sqlite-shard=${shard}`],
 		code: 0,
 		events: [...sqliteSequence, "dispose-sqlite"],
-	},
+	})),
 	{
 		name: "PostgreSQL-only never prepares an unused SQLite fixture",
 		args: ["--phase=postgres"],
@@ -266,8 +278,12 @@ for (const { name, args, failPhase, code, events } of [
 		);
 		if (args.includes("--phase=sqlite")) {
 			const { args: sqliteArgs, source } = result.calls.find((call) => call.event === "run:sqlite");
-			if (args.includes("--balanced-sqlite-shard=3/4")) {
-				assert.ok(sqliteArgs.includes("--shard=3/4"));
+			const balanced = args.find((argument) => argument.startsWith("--balanced-sqlite-shard="));
+			if (balanced) {
+				assert.deepEqual(
+					sqliteArgs.filter((argument) => argument.startsWith("--shard=")),
+					[`--shard=${balanced.split("=")[1]}`],
+				);
 				assert.match(source, /sqlite-ci-sequencer[.]mjs/);
 				assert.match(source, /sequence: \{ sequencer \}/);
 			} else {
