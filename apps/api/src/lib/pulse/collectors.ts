@@ -700,6 +700,17 @@ type OwnedJellyfinHealthSource = Awaited<
 	ReturnType<typeof readOwnedJellyfinCacheHealthSources>
 >[number];
 
+// A stale episode publication can also have aged out of its library generation.
+// Don't explain identity, invalid receipts or unknown failures as simple aging.
+const RETAINED_EPISODE_REASONS = new Set<ProviderObservationReasonCode>([
+	"publication-stale",
+	"publication-superseded",
+	"positive-only",
+	"coverage-incomplete",
+	"accepted-skips",
+	"provider-limit",
+]);
+
 function projectJellyfinPulseItem(
 	source: OwnedJellyfinHealthSource,
 	observationNow: Date,
@@ -707,6 +718,7 @@ function projectJellyfinPulseItem(
 	const item = source.item;
 	const status = item.providerStatus?.sources[0]?.status;
 	const cacheType = item.cacheType;
+	const episode = cacheType.endsWith("_episode");
 	const provider = cacheType.startsWith("emby") ? "emby" : "jellyfin";
 	const cacheLabel =
 		cacheType === "jellyfin"
@@ -768,7 +780,9 @@ function projectJellyfinPulseItem(
 		},
 		"retryable-failure": {
 			suffix: "cache refresh failed",
-			detail: "Cache refresh did not complete.",
+			detail: episode
+				? "Check the library cache before retrying the episode refresh."
+				: "Cache refresh did not complete.",
 			severity: "warning" as const,
 			actionLabel: "Check settings",
 		},
@@ -784,22 +798,38 @@ function projectJellyfinPulseItem(
 			severity: "warning" as const,
 			actionLabel: "Check settings",
 		},
-	} as const;
-	const retainedSupersededEpisode =
+	};
+	let detail = details[projection.condition];
+	if (
 		projection.condition === "unavailable" &&
-		cacheType.endsWith("_episode") &&
+		episode &&
 		status?.availability === "last-known" &&
-		status.evidence === "complete" &&
-		status.reasonCodes.length === 1 &&
-		status.reasonCodes[0] === "publication-superseded";
-	const detail = retainedSupersededEpisode
-		? {
+		status.evidence !== "unknown" &&
+		status.observedAt !== null &&
+		status.reasonCodes.every((reason) => RETAINED_EPISODE_REASONS.has(reason))
+	) {
+		if (status.reasonCodes.includes("publication-stale")) {
+			detail = {
+				...details.unavailable,
+				suffix: "cache is out of date",
+				detail:
+					status.evidence === "complete"
+						? "Previous episode results are still available."
+						: "Some episode results are still available. Coverage is incomplete.",
+			};
+		} else if (
+			status.evidence === "complete" &&
+			status.reasonCodes.length === 1 &&
+			status.reasonCodes[0] === "publication-superseded"
+		) {
+			detail = {
 				...details.unavailable,
 				suffix: "cache uses last-known evidence",
 				detail: "Previous episode results were retained. A refresh needs current library evidence.",
 				actionLabel: "View status",
-			}
-		: details[projection.condition];
+			};
+		}
+	}
 	const action =
 		projection.condition === "retryable-failure" && !activeWatch
 			? actionForCache(

@@ -27,13 +27,13 @@ export interface PulseActionButtonProps {
 
 export function PulseActionButton({ signalId, action, className }: PulseActionButtonProps) {
 	const mutation = usePulseActionMutation();
-	const isPending = mutation.isPending;
+	const { isPending, refreshRequested } = mutation;
 
 	return (
 		<button
 			type="button"
 			onClick={() => mutation.mutate({ signalId, action })}
-			disabled={isPending}
+			disabled={isPending || refreshRequested}
 			aria-busy={isPending}
 			className={[
 				"inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium",
@@ -44,7 +44,7 @@ export function PulseActionButton({ signalId, action, className }: PulseActionBu
 			].join(" ")}
 		>
 			{isPending ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : null}
-			{action.label}
+			{refreshRequested ? "Refresh requested" : action.label}
 		</button>
 	);
 }

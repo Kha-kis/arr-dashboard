@@ -500,7 +500,8 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		expect(library.action).toBeUndefined();
 		expect(episode).toMatchObject({
 			severity: "warning",
-			title: "Home Jellyfin: Jellyfin episodes cache evidence is unavailable",
+			title: "Home Jellyfin: Jellyfin episodes cache is out of date",
+			detail: "Previous episode results are still available.",
 		});
 		expect(episode.action).toBeUndefined();
 		expect(second.items.find((item: { id: string }) => item.id === library.id)).toMatchObject({
@@ -544,6 +545,77 @@ describe("GET /pulse — cache.refresh action emission", () => {
 				timestamp: "2026-09-01T00:00:00.000Z",
 			});
 			expect(item.action).toBeUndefined();
+		},
+	);
+
+	it.each([
+		["jellyfin_episode", "Jellyfin episodes"],
+		["emby_episode", "Emby episodes"],
+	] as const)(
+		"keeps stale partial %s observations distinct from missing evidence in both feeds",
+		async (cacheType, label) => {
+			cacheStatuses = [];
+			const source = makeHealthSource({
+				cacheType,
+				service: cacheType === "emby_episode" ? "EMBY" : "JELLYFIN",
+				instanceName: "Media",
+				status: {
+					availability: "last-known",
+					evidence: "positive-only",
+					latestAttempt: "successful",
+					reasonCodes: [
+						"positive-only",
+						"coverage-incomplete",
+						"publication-stale",
+						"publication-superseded",
+					],
+					domains: [
+						{
+							domain: "episode-inventory",
+							availability: "last-known",
+							evidence: "positive-only",
+							valueSemantics: "lower-bound",
+							observedAt: "2026-09-01T00:00:00.000Z",
+							reasonCodes: ["positive-only", "coverage-incomplete"],
+						},
+					],
+				},
+			});
+			evidenceMocks.readOwnedJellyfinCacheHealthSources.mockResolvedValueOnce([source]);
+			for (const path of ["/pulse", "/pulse?attentionOnly=true"]) {
+				const { items } = (await injectAuthenticated("GET", path)).json();
+				const row = items.find((item: { id: string }) => item.id.endsWith(cacheType));
+				expect(row).toMatchObject({
+					title: `Media: ${label} cache is out of date`,
+					detail: "Some episode results are still available. Coverage is incomplete.",
+					severity: "warning",
+					timestamp: "2026-09-01T00:00:00.000Z",
+					actionUrl: "/settings",
+				});
+				expect(row.action).toBeUndefined();
+			}
+		},
+	);
+
+	it.each(["receipt-invalid", "rows-inconsistent", "unknown-failure"] as const)(
+		"does not claim retained results for %s episode evidence",
+		async (reason) => {
+			cacheStatuses = [];
+			evidenceMocks.readOwnedJellyfinCacheHealthSources.mockResolvedValueOnce([
+				makeHealthSource({
+					cacheType: "jellyfin_episode",
+					status: {
+						availability: "last-known",
+						evidence: "positive-only",
+						latestAttempt: "idle",
+						reasonCodes: ["publication-stale", reason],
+					},
+				}),
+			]);
+			const { items } = (await injectAuthenticated("GET", "/pulse?attentionOnly=true")).json();
+			const row = items.find((item: { source: string }) => item.source === "jellyfin");
+			expect(row.title).toContain("cache evidence is unavailable");
+			expect(row.action).toBeUndefined();
 		},
 	);
 
@@ -647,6 +719,8 @@ describe("GET /pulse — cache.refresh action emission", () => {
 			},
 		});
 		expect(JSON.stringify(items[0])).not.toContain("fetch failed");
+		expect(items[0].detail).toBe("Cache refresh did not complete.");
+		expect(items[1].detail).toBe("Check the library cache before retrying the episode refresh.");
 		expect(items[1].action).toMatchObject({
 			target: { instanceId: "inst-jellyfin", cacheType: "jellyfin_episode" },
 			label: "Retry refresh",

@@ -23,9 +23,9 @@ const INCOGNITO_STORAGE_KEY = "arr-dashboard-incognito-mode";
 
 // Mock the API client so we can inject deterministic errors.
 const mockDispatchPulseAction = vi.fn();
-vi.mock("../../../lib/api-client/pulse", () => ({
+vi.mock(import("../../../lib/api-client/pulse"), async (importOriginal) => ({
+	...(await importOriginal()),
 	dispatchPulseAction: (...args: unknown[]) => mockDispatchPulseAction(...args),
-	fetchPulse: vi.fn(),
 }));
 
 // Capture toast calls so we can assert exact text without a real DOM toast.
@@ -44,25 +44,14 @@ vi.mock("sonner", () => ({
 
 import { usePulseActionMutation } from "../usePulse";
 
+let queryClient: QueryClient;
+
 function wrapper({ children }: { children: ReactNode }) {
-	const qc = new QueryClient({
-		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-	});
 	return (
-		<QueryClientProvider client={qc}>
+		<QueryClientProvider client={queryClient}>
 			<IncognitoProvider>{children}</IncognitoProvider>
 		</QueryClientProvider>
 	);
-}
-
-function wrapperWithClient(queryClient: QueryClient) {
-	return function TestWrapper({ children }: { children: ReactNode }) {
-		return (
-			<QueryClientProvider client={queryClient}>
-				<IncognitoProvider>{children}</IncognitoProvider>
-			</QueryClientProvider>
-		);
-	};
 }
 
 const SAMPLE_ACTION = {
@@ -76,6 +65,9 @@ const SAMPLE_ACTION = {
 };
 
 beforeEach(() => {
+	queryClient = new QueryClient({
+		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+	});
 	mockDispatchPulseAction.mockReset();
 	toastErrorCalls.length = 0;
 	toastSuccessCalls.length = 0;
@@ -83,6 +75,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	queryClient.clear();
 	localStorage.removeItem(INCOGNITO_STORAGE_KEY);
 });
 
@@ -181,13 +174,9 @@ describe("usePulseActionMutation — incognito-mode error toast sanitization", (
 describe("usePulseActionMutation — Jellyfin cache refresh", () => {
 	it("invalidates Jellyfin keys and reports Jellyfin in the success toast", async () => {
 		mockDispatchPulseAction.mockResolvedValue({ status: "ok" });
-		const queryClient = new QueryClient({
-			defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-		});
+		queryClient.setQueryData(jellyfinKeys.cacheHealth(), {});
 		const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-		const { result } = renderHook(() => usePulseActionMutation(), {
-			wrapper: wrapperWithClient(queryClient),
-		});
+		const { result } = renderHook(() => usePulseActionMutation(), { wrapper });
 
 		await act(async () => {
 			result.current.mutate({
@@ -200,9 +189,13 @@ describe("usePulseActionMutation — Jellyfin cache refresh", () => {
 				},
 			});
 		});
-		await waitFor(() => expect(toastSuccessCalls).toEqual(["Media cache refresh triggered"]));
+		await waitFor(() =>
+			expect(toastSuccessCalls).toEqual([
+				"Media cache refresh requested. The warning may remain while it runs.",
+			]),
+		);
 
-		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: jellyfinKeys.cacheHealth() });
+		expect(queryClient.getQueryState(jellyfinKeys.cacheHealth())?.isInvalidated).toBe(true);
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: jellyfinKeys.all });
 		expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: plexKeys.cacheHealth() });
 		expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: tautulliKeys.all });
@@ -221,19 +214,15 @@ describe("usePulseActionMutation — Jellyfin cache refresh", () => {
 			"jellyfin_episode" as const,
 			jellyfinKeys.cacheHealth(),
 			jellyfinKeys.all,
-			"Media episode cache refresh triggered",
+			"Media episode cache refresh requested. The warning may remain while it runs.",
 		],
 	] as const)(
 		"invalidates the matching cache domain and uses episode-specific copy for %s refresh",
 		async (_label, cacheType, cacheHealthKey, providerKey, expectedToast) => {
 			mockDispatchPulseAction.mockResolvedValue({ status: "ok" });
-			const queryClient = new QueryClient({
-				defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-			});
+			queryClient.setQueryData(cacheHealthKey, {});
 			const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-			const { result } = renderHook(() => usePulseActionMutation(), {
-				wrapper: wrapperWithClient(queryClient),
-			});
+			const { result } = renderHook(() => usePulseActionMutation(), { wrapper });
 
 			await act(async () => {
 				result.current.mutate({
@@ -248,7 +237,7 @@ describe("usePulseActionMutation — Jellyfin cache refresh", () => {
 			});
 			await waitFor(() => expect(toastSuccessCalls).toEqual([expectedToast]));
 
-			expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: cacheHealthKey });
+			expect(queryClient.getQueryState(cacheHealthKey)?.isInvalidated).toBe(true);
 			expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: providerKey });
 		},
 	);

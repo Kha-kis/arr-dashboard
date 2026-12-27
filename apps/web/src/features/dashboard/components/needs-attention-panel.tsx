@@ -26,15 +26,15 @@
 import type { PulseItem, PulseSeverity } from "@arr/shared";
 import { AlertTriangle, CheckCircle2, ChevronRight, XCircle } from "lucide-react";
 import Link from "next/link";
+import { usePulseQuery } from "../../../hooks/api/usePulse";
 import {
 	anonymizeHealthMessage,
 	anonymizePulseText,
 	useIncognitoMode,
 } from "../../../lib/incognito";
-import { usePulseQuery } from "../../../hooks/api/usePulse";
-import { PulseActionButton } from "../../pulse/components/pulse-action-button";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { cn } from "../../../lib/utils";
+import { PulseActionButton } from "../../pulse/components/pulse-action-button";
 
 const MAX_VISIBLE_ITEMS = 10;
 
@@ -171,9 +171,9 @@ function AttentionRow({ item, incognito }: { item: PulseItem; incognito: boolean
 			>
 				<Icon className="h-3.5 w-3.5" aria-hidden="true" />
 			</div>
-			<div className="min-w-0 flex-1">
-				<p className="truncate text-sm font-medium text-foreground">{title}</p>
-				{detail && <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">{detail}</p>}
+			<div className="min-w-0 flex-1 max-sm:basis-3/4 wrap-anywhere">
+				<p className="sm:truncate text-sm font-medium text-foreground">{title}</p>
+				{detail && <p className="mt-0.5 sm:line-clamp-1 text-xs text-muted-foreground">{detail}</p>}
 			</div>
 			{item.action && <PulseActionButton signalId={item.id} action={item.action} />}
 			{item.actionUrl && (

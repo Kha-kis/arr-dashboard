@@ -1,14 +1,16 @@
 import type { PulseAction, PulseCacheType, PulseResponse } from "@arr/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { toast } from "sonner";
 import {
 	dispatchPulseAction,
 	fetchPulse,
+	isJellyfinCacheRefresh,
 	type PulseActionResponse,
 } from "../../lib/api-client/pulse";
 import { getErrorMessage } from "../../lib/error-utils";
 import { anonymizeHealthMessage, useIncognitoMode } from "../../lib/incognito";
-import { POLLING_STATS } from "../../lib/polling-intervals";
+import { POLLING_FAST, POLLING_STATS } from "../../lib/polling-intervals";
 import {
 	dashboardKeys,
 	huntingKeys,
@@ -48,13 +50,11 @@ export const usePulseActionMutation = () => {
 	const queryClient = useQueryClient();
 	const [incognito] = useIncognitoMode();
 
-	return useMutation<PulseActionResponse, Error, PulseActionVariables>({
+	const mutation = useMutation<PulseActionResponse, Error, PulseActionVariables>({
 		mutationFn: ({ signalId, action }) => dispatchPulseAction(signalId, action),
 		onSuccess: (_result, { action }) => {
-			// Pulse is always invalidated so the resolved row drops from
-			// both the full feed and the dashboard attention panel.
+			// The Pulse prefix already covers the dashboard attention query.
 			queryClient.invalidateQueries({ queryKey: pulseKeys.all });
-			queryClient.invalidateQueries({ queryKey: pulseKeys.attention() });
 
 			// Domain-specific invalidation so status widgets update in-place.
 			switch (action.kind) {
@@ -71,11 +71,7 @@ export const usePulseActionMutation = () => {
 					// namespace. Plex and Tautulli share the Plex cache-health
 					// endpoint, while their downstream widgets use separate
 					// domain roots.
-					if (
-						action.target.cacheType === "jellyfin" ||
-						action.target.cacheType === "jellyfin_episode"
-					) {
-						queryClient.invalidateQueries({ queryKey: jellyfinKeys.cacheHealth() });
+					if (isJellyfinCacheRefresh(action)) {
 						queryClient.invalidateQueries({ queryKey: jellyfinKeys.all });
 					} else if (
 						action.target.cacheType === "plex" ||
@@ -113,6 +109,25 @@ export const usePulseActionMutation = () => {
 			toast.error(incognito ? anonymizeHealthMessage(raw) : raw);
 		},
 	});
+
+	const { reset } = mutation;
+	const refreshRequested = mutation.isSuccess && isJellyfinCacheRefresh(mutation.variables.action);
+
+	// An accepted background refresh can outlive the immediate GET. Check once
+	// more if this row is still mounted. Never replay the action.
+	useEffect(() => {
+		if (!refreshRequested) return;
+		const timer = window.setTimeout(() => {
+			reset();
+			void queryClient.refetchQueries(
+				{ queryKey: pulseKeys.all, type: "active" },
+				{ cancelRefetch: false },
+			);
+		}, POLLING_FAST);
+		return () => window.clearTimeout(timer);
+	}, [queryClient, refreshRequested, reset]);
+
+	return { ...mutation, refreshRequested };
 };
 
 function successCopyForAction(action: PulseAction): string {
@@ -126,8 +141,9 @@ function successCopyForAction(action: PulseAction): string {
 				plex: "Plex cache refresh triggered",
 				plex_episode: "Plex episode cache refresh triggered",
 				tautulli: "Tautulli cache refresh triggered",
-				jellyfin: "Media cache refresh triggered",
-				jellyfin_episode: "Media episode cache refresh triggered",
+				jellyfin: "Media cache refresh requested. The warning may remain while it runs.",
+				jellyfin_episode:
+					"Media episode cache refresh requested. The warning may remain while it runs.",
 			};
 			return copy[action.target.cacheType];
 		}
