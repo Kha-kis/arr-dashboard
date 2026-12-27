@@ -281,6 +281,48 @@ describe("CleanupRuleDialog", () => {
 			expect(onSave).toHaveBeenCalledTimes(1);
 		});
 
+		it.each([{ userNames: 42 }, { userNames: ["HiddenViewer", null] }])(
+			"keeps a malformed saved viewer list editable without a silent rewrite ($userNames)",
+			async ({ userNames }) => {
+				const age = { ruleType: "age", parameters: { operator: "older_than", days: 90 } } as const;
+				const editRule = makeEditRule({
+					ruleType: "composite",
+					operator: "AND",
+					parameters: {},
+					conditions: [
+						age,
+						{ ruleType: "plex_watched_by", parameters: { operator: "excludes_all", userNames } },
+					],
+				});
+				const props = { editRule, onSave: vi.fn(), onOpenChange: vi.fn(), isSaving: false };
+				const { rerender } = renderDialog(props);
+				const save = screen.getByRole("button", { name: "Save Changes" });
+				expect(save).toBeDisabled();
+				fireEvent.submit(save.closest("form")!);
+				expect(props.onSave).not.toHaveBeenCalled();
+				expect(screen.getByText(/saved viewer list is invalid/i)).toBeInTheDocument();
+				expect(screen.queryByText("HiddenViewer")).not.toBeInTheDocument();
+
+				setCurrentPlexViewers();
+				rerender(<CleanupRuleDialog {...props} open />);
+				expect(save).toBeDisabled();
+				fireEvent.click(screen.getByRole("checkbox", { name: "OtherViewer" }));
+				expect(save).toBeEnabled();
+				fireEvent.click(save);
+				await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
+				expect(props.onSave.mock.calls[0]![0]).toMatchObject({
+					operator: "AND",
+					conditions: [
+						age,
+						{
+							ruleType: "plex_watched_by",
+							parameters: { operator: "excludes_all", userNames: ["OtherViewer"] },
+						},
+					],
+				});
+			},
+		);
+
 		it("disables Save when the last viewer is cleared in a combined rule", () => {
 			setCurrentPlexViewers();
 			const onSave = vi.fn();

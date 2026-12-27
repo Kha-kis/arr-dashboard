@@ -47,6 +47,7 @@ import {
 } from "../../rule-criteria/components/condition-params-fields";
 import { MultiSelectField } from "../../rule-criteria/components/multi-select-field";
 import {
+	getValidViewerNames,
 	tautulliWatchedByHint,
 	WatchedByUsersField,
 } from "../../rule-criteria/components/watched-by-users-field";
@@ -1734,10 +1735,11 @@ export function CleanupRuleDialog({
 					(condition) =>
 						(condition.ruleType === "plex_watched_by" ||
 							condition.ruleType === "tautulli_watched_by") &&
-						(!Array.isArray(condition.params.userNames) || condition.params.userNames.length === 0),
+						!getValidViewerNames(condition.params.userNames)?.length,
 				)
-			: (ruleType === "plex_watched_by" && selectedPlexUsers.length === 0) ||
-				(ruleType === "tautulli_watched_by" && selectedTautulliUsers.length === 0));
+			: (ruleType === "plex_watched_by" && !getValidViewerNames(selectedPlexUsers)?.length) ||
+				(ruleType === "tautulli_watched_by" &&
+					!getValidViewerNames(selectedTautulliUsers)?.length));
 
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();

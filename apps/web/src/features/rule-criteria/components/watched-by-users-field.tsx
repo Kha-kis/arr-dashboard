@@ -16,6 +16,13 @@ interface WatchedByUsersFieldProps {
 	labelClass: string;
 }
 
+// A stored condition can have a malformed list even though new writes require nonempty names.
+export function getValidViewerNames(value: unknown): string[] | undefined {
+	return Array.isArray(value) && value.every((name) => typeof name === "string" && name.length > 0)
+		? value
+		: undefined;
+}
+
 export function tautulliWatchedByHint(fields?: CleanupFieldOptionsResponse) {
 	return fields?.hasPlex &&
 		isCurrentAuthoritativePlexEvidence(fields.plexEvidence) &&
@@ -73,12 +80,15 @@ export function WatchedByUsersField({
 	provider,
 	fieldOptions,
 	fixedRuleType = false,
+	selected: rawSelected,
 	...props
 }: WatchedByUsersFieldProps) {
 	const [incognitoMode] = useIncognitoMode();
 	const { users, emptyMessage } = getViewerOptions(provider, fieldOptions, fixedRuleType);
+	const validSelection = getValidViewerNames(rawSelected);
+	const selected = validSelection ?? [];
 	const available = new Set(users);
-	const unavailable = [...new Set(props.selected)].filter((user) => !available.has(user));
+	const unavailable = [...new Set(selected)].filter((user) => !available.has(user));
 	// Keep raw values for selection. Use the position before filtering to distinguish aliases.
 	const aliases = incognitoMode
 		? new Map(
@@ -97,9 +107,16 @@ export function WatchedByUsersField({
 				{...props}
 				label={`${provider} Users`}
 				options={users}
+				selected={selected}
 				displayValue={displayValue}
 				emptyMessage={emptyMessage}
 			/>
+			{!validSelection && (
+				<p role="alert" className="text-xs text-destructive">
+					The saved viewer list is invalid. Select viewers again or cancel to leave the rule
+					unchanged.
+				</p>
+			)}
 			{!props.loading && unavailable.length > 0 && (
 				<div className="space-y-1 text-xs">
 					<p className="text-muted-foreground">Saved viewers outside the current list</p>
@@ -110,7 +127,7 @@ export function WatchedByUsersField({
 								type="button"
 								className="max-w-full rounded-md border px-2 py-1 [overflow-wrap:anywhere] hover:bg-muted"
 								aria-label={`Remove ${displayValue(user)} from this condition`}
-								onClick={() => props.onChange(props.selected.filter((name) => name !== user))}
+								onClick={() => props.onChange(selected.filter((name) => name !== user))}
 							>
 								{displayValue(user)} <span aria-hidden="true">×</span>
 							</button>
