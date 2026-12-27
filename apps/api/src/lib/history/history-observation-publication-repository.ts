@@ -223,6 +223,7 @@ async function publishInTransaction(
 		attemptStartedAt: attempt.attemptedAt,
 		normalizedRows: receipt.normalizedRows,
 		rawObserved: receipt.rawRecordCount,
+		totalRecordsHint: receipt.totalRecordsHint,
 		pagesAttempted: 1,
 		pagesCompleted: 1,
 		fatalCount: 0,

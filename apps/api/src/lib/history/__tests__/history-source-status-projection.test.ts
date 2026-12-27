@@ -115,7 +115,7 @@ function input(
 function project(
 	overrides: Partial<HistorySourceStatusProjectionInput> = {},
 ): ProviderObservationStatus {
-	return projectHistorySourceStatus(input(overrides));
+	return projectHistorySourceStatus(input(overrides)).providerStatus;
 }
 
 function expectSanitized(result: ProviderObservationStatus): void {
@@ -131,6 +131,43 @@ function expectSanitized(result: ProviderObservationStatus): void {
 }
 
 describe("History source-status projection", () => {
+	it("only exposes a reported total for the matching verified publication", () => {
+		const publicationMetadata = encodeHistoryObservationMetadata(
+			{ ...metadata(), version: 2, providerTotal: 94_484 },
+			NOW,
+		);
+		const published = status({ publicationMetadata });
+		const projection = (overrides: Partial<HistorySourceStatusProjectionInput> = {}) =>
+			projectHistorySourceStatus(input({ status: published, ...overrides }));
+		expect(projection().providerTotal).toBe(94_484);
+		expect(projection({ status: status() }).providerTotal).toBeNull();
+		expect(projection({ status: null }).providerTotal).toBeNull();
+		expect(projection({ connectionGeneration: 5 }).providerTotal).toBeNull();
+		expect(projection({ service: "radarr" }).providerTotal).toBeNull();
+		expect(projection({ status: { ...published, publishedAt: NOW } }).providerTotal).toBeNull();
+		expect(projection({ now: new Date(PUBLISHED_AT.getTime() + 900_001) })).toMatchObject({
+			providerTotal: 94_484,
+			providerStatus: { availability: "last-known", observedAt: PUBLISHED_AT.toISOString() },
+		});
+		expect(
+			projection({
+				status: {
+					...published,
+					lastAttemptAt: NOW,
+					lastAttemptResult: "error",
+					lastAttemptReason: "provider-unavailable",
+				},
+			}),
+		).toMatchObject({
+			providerTotal: 94_484,
+			providerStatus: {
+				availability: "last-known",
+				latestAttempt: "failed",
+				observedAt: PUBLISHED_AT.toISOString(),
+			},
+		});
+	});
+
 	it.each(SERVICES)("projects a fresh %s publication as positive-only partial", (service) => {
 		const result = project({
 			service,

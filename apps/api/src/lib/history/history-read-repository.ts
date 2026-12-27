@@ -332,7 +332,7 @@ function anchorWhere(
 	};
 }
 
-function sourceProjection(source: ValidSource) {
+function sourceProjection(source: ValidSource, includeProviderTotals: boolean) {
 	const retained =
 		source.rowAuthority === "positive"
 			? numericStatusField(source.status, "retainedObservationCount")
@@ -342,8 +342,9 @@ function sourceProjection(source: ValidSource) {
 		instanceId: source.id,
 		instanceName: source.label,
 		service: source.service,
-		providerStatus: source.projection,
+		providerStatus: source.projection.providerStatus,
 		retainedObservationCount: retained,
+		...(includeProviderTotals ? { providerTotal: source.projection.providerTotal } : {}),
 	};
 }
 
@@ -380,7 +381,7 @@ function sourceStatusProjection(source: UnknownRecord, now: Date): ValidSource |
 		status: statusNumbersValid ? (currentStatus as never) : null,
 		now,
 	});
-	const authority = deriveHistoryRowAuthority(projection);
+	const authority = deriveHistoryRowAuthority(projection.providerStatus);
 	const publicationRevision =
 		statusNumbersValid && currentStatus
 			? numericStatusField(currentStatus, "publicationRevision")
@@ -479,7 +480,9 @@ async function readInTransaction(
 	}
 
 	const authorizedSources = sources.filter((source) => source.rowAuthority === "positive");
-	const catalog = sources.map(sourceProjection);
+	const catalog = sources.map((source) =>
+		sourceProjection(source, input.query.includeProviderTotals === true),
+	);
 	if (catalog.some((source) => source === null)) return { kind: "unavailable" };
 	if (authorizedSources.length === 0) {
 		const response: HistoryResponseV2 = {

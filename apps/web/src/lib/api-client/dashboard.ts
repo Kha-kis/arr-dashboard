@@ -77,6 +77,7 @@ export async function fetchMultiInstanceHistory(
 		instanceId: request.instanceId,
 		eventType: request.eventType,
 		hideProwlarrRss: request.hideProwlarrRss,
+		includeProviderTotals: true,
 	});
 
 	try {

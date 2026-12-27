@@ -34,6 +34,7 @@ export type HistoryPublicationPreflightInput = {
 	attemptStartedAt: Date;
 	normalizedRows: readonly NormalizedHistoryObservation[];
 	rawObserved: number;
+	totalRecordsHint?: number | null;
 	pagesAttempted: number;
 	pagesCompleted: number;
 	fatalCount: number;
@@ -162,6 +163,7 @@ function createPublicationMetadata(
 	pagesAttempted: number,
 	pagesCompleted: number,
 	fatalCount: number,
+	totalRecordsHint: number | null,
 ): string | null {
 	const lowerBound = databaseNow.getTime() - HISTORY_OBSERVATION_RETENTION_WINDOW_MS;
 	const eligible = rows.filter((row) => row.eventAt.getTime() >= lowerBound);
@@ -208,7 +210,9 @@ function createPublicationMetadata(
 	try {
 		const metadata = encodeHistoryObservationMetadata(
 			{
-				version: 1,
+				...(totalRecordsHint === null
+					? { version: 1 }
+					: { version: 2, providerTotal: totalRecordsHint }),
 				service,
 				connectionGeneration,
 				publicationLevel: "positive-only",
@@ -234,6 +238,7 @@ function preflight(input: unknown): HistoryPublicationPreflightResult {
 		attemptStartedAt,
 		normalizedRows,
 		rawObserved,
+		totalRecordsHint = null,
 		pagesAttempted,
 		pagesCompleted,
 		fatalCount,
@@ -247,6 +252,8 @@ function preflight(input: unknown): HistoryPublicationPreflightResult {
 	if (!Array.isArray(normalizedRows)) return PRESERVE_RECEIPT_INVALID;
 	if (
 		!isSafeCount(rawObserved) ||
+		(totalRecordsHint !== null &&
+			(!isSafeCount(totalRecordsHint) || totalRecordsHint < rawObserved)) ||
 		!isSafeCount(pagesAttempted) ||
 		!isSafeCount(pagesCompleted) ||
 		!isSafeCount(fatalCount)
@@ -357,6 +364,7 @@ function preflight(input: unknown): HistoryPublicationPreflightResult {
 		pagesAttempted,
 		pagesCompleted,
 		fatalCount,
+		totalRecordsHint,
 	);
 	if (!publicationMetadata) return PRESERVE_RECEIPT_INVALID;
 	return {

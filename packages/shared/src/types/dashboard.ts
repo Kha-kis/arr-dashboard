@@ -415,8 +415,14 @@ export const historySourceV2Schema = z
 		service: historyServiceSchema,
 		providerStatus: positiveObservationStatusSchema,
 		retainedObservationCount: safeNonnegativeIntegerSchema,
+		providerTotal: safeNonnegativeIntegerSchema.nullable().optional(),
 	})
-	.strict();
+	.strict()
+	.refine(
+		({ providerTotal, providerStatus }) =>
+			providerTotal == null ||
+			(providerStatus.availability !== "unavailable" && providerStatus.observedAt !== null),
+	);
 export type HistorySourceV2 = z.infer<typeof historySourceV2Schema>;
 
 export const historyPageInfoV2Schema = z

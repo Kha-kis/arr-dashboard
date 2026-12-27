@@ -19,8 +19,20 @@ export interface HistoryObservationPublicationMetadataV1 {
 	coverageReceipt: ProviderCoverageReceiptV1;
 }
 
+// A provider's reported total is a snapshot, never proof of complete coverage.
+type HistoryObservationPublicationMetadataV2 = Omit<
+	HistoryObservationPublicationMetadataV1,
+	"version"
+> & {
+	version: 2;
+	providerTotal: number;
+};
+
 type MetadataDecodeResult =
-	| { ok: true; metadata: HistoryObservationPublicationMetadataV1 }
+	| {
+			ok: true;
+			metadata: HistoryObservationPublicationMetadataV1 | HistoryObservationPublicationMetadataV2;
+	  }
 	| { ok: false };
 
 const INVALID_METADATA_ERROR = "Invalid History observation metadata";
@@ -44,7 +56,8 @@ const HISTORY_SERVICES: readonly HistoryService[] = [
 
 function hasExactKeys(value: Record<string, unknown>): boolean {
 	const actual = Object.keys(value).sort();
-	const expected = [...METADATA_KEYS].sort();
+	const expected =
+		value.version === 2 ? [...METADATA_KEYS, "providerTotal"].sort() : [...METADATA_KEYS].sort();
 	return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
 }
 
@@ -163,7 +176,7 @@ export function decodeHistoryObservationMetadata(
 	const nowMs = validNowMs(now);
 	if (!value || nowMs === null || !hasExactKeys(value)) return { ok: false };
 	if (
-		value.version !== 1 ||
+		(value.version !== 1 && value.version !== 2) ||
 		!isHistoryService(value.service) ||
 		value.publicationLevel !== "positive-only" ||
 		value.completeness !== "partial" ||
@@ -184,19 +197,26 @@ export function decodeHistoryObservationMetadata(
 	);
 	if (!coverageReceipt) return { ok: false };
 
-	return {
-		ok: true,
-		metadata: {
-			version: 1,
-			service: value.service,
-			connectionGeneration: value.connectionGeneration,
-			publicationLevel: "positive-only",
-			completeness: "partial",
-			observedAt: value.observedAt,
-			publishedObservationCount: value.publishedObservationCount,
-			coverageReceipt,
-		},
+	const metadata: HistoryObservationPublicationMetadataV1 = {
+		version: 1,
+		service: value.service,
+		connectionGeneration: value.connectionGeneration,
+		publicationLevel: "positive-only",
+		completeness: "partial",
+		observedAt: value.observedAt,
+		publishedObservationCount: value.publishedObservationCount,
+		coverageReceipt,
 	};
+	if (value.version === 1) return { ok: true, metadata };
+	const unit = coverageReceipt.units[0];
+	if (
+		!unit ||
+		!isSafeNonnegativeInteger(value.providerTotal) ||
+		value.providerTotal < unit.rawObserved
+	) {
+		return { ok: false };
+	}
+	return { ok: true, metadata: { ...metadata, version: 2, providerTotal: value.providerTotal } };
 }
 
 export function encodeHistoryObservationMetadata(metadata: unknown, now?: unknown): string {

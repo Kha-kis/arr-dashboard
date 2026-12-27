@@ -43,9 +43,14 @@ export type HistorySourceStatusProjectionInput = {
 	now: unknown;
 };
 
+type HistorySourceProjection = {
+	providerStatus: ProviderObservationStatus;
+	providerTotal: number | null;
+};
+
 export function projectHistorySourceStatus(
 	input: HistorySourceStatusProjectionInput,
-): ProviderObservationStatus {
+): HistorySourceProjection {
 	if (!isRecord(input)) return unavailable("unknown-failure");
 	if (!isHistoryService(input.service)) return unavailable("identity-unverified");
 	if (!isSafeGeneration(input.connectionGeneration)) return unavailable("unknown-failure");
@@ -108,10 +113,17 @@ export function projectHistorySourceStatus(
 		now: new Date(now.getTime()),
 		maxAgeMs: PUBLICATION_MAX_AGE_MS,
 	});
-	return addAttemptReason(projected, attempt);
+	const providerStatus = addAttemptReason(projected, attempt);
+	return {
+		providerStatus,
+		providerTotal:
+			metadata.version === 2 && providerStatus.availability !== "unavailable"
+				? metadata.providerTotal
+				: null,
+	};
 }
 
-function noPublication(attempt: HistorySourceAttemptProjection): ProviderObservationStatus {
+function noPublication(attempt: HistorySourceAttemptProjection): HistorySourceProjection {
 	const latestAttempt = attemptState(attempt);
 	const reasons: ProviderObservationReasonCode[] = ["no-publication"];
 	if (attempt.valid && attempt.state === "running") reasons.push("refresh-running");
@@ -124,7 +136,7 @@ function noPublication(attempt: HistorySourceAttemptProjection): ProviderObserva
 function invalidPublication(
 	reason: ProviderObservationReasonCode,
 	attempt: HistorySourceAttemptProjection,
-): ProviderObservationStatus {
+): HistorySourceProjection {
 	const reasons: ProviderObservationReasonCode[] = [reason];
 	if (attempt.valid && attempt.state === "failed") reasons.push(attempt.reason);
 	return unavailableWithLatest(reasons, attemptState(attempt));
@@ -148,21 +160,24 @@ function addAttemptReason(
 	return { ...projected, latestAttempt: "failed", reasonCodes: uniqueReasons(reasonCodes) };
 }
 
-function unavailable(reason: ProviderObservationReasonCode): ProviderObservationStatus {
+function unavailable(reason: ProviderObservationReasonCode): HistorySourceProjection {
 	return unavailableWithLatest([reason], "idle");
 }
 
 function unavailableWithLatest(
 	reasonCodes: readonly ProviderObservationReasonCode[],
 	latestAttempt: ProviderObservationAttemptState,
-): ProviderObservationStatus {
+): HistorySourceProjection {
 	return {
-		availability: "unavailable",
-		evidence: "unknown",
-		observedAt: null,
-		ageSeconds: null,
-		latestAttempt,
-		reasonCodes: uniqueReasons(reasonCodes),
+		providerTotal: null,
+		providerStatus: {
+			availability: "unavailable",
+			evidence: "unknown",
+			observedAt: null,
+			ageSeconds: null,
+			latestAttempt,
+			reasonCodes: uniqueReasons(reasonCodes),
+		},
 	};
 }
 

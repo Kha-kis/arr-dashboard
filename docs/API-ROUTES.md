@@ -319,13 +319,31 @@ contract; bulk manual import remains unsupported by the bulk API route.
 
 `GET /api/dashboard/history` is protected and reads only the durable local
 observation publication. Query keys are `limit` (integer 1–100), `cursor`,
-`startDate`, `endDate`, `search`, `service`, `instanceId`, `eventType`, and
-`hideProwlarrRss`. The response is strict History v2: retained observations,
-positive-only per-source status, and page metadata whose
-`matchingObservedCount` is the exact local retained match count, not a provider
-total. The cursor is opaque and expires after 30 minutes; clients restart
+`startDate`, `endDate`, `search`, `service`, `instanceId`, `eventType`,
+`hideProwlarrRss`, and `includeProviderTotals` (`true` or `false`, default
+`false`). History v2 returns retained observations and per-source status.
+The cursor is opaque and expires after 30 minutes. Clients restart
 pagination when it is stale. Invalid queries/cursors return generic 400,
 stale cursors return generic 409, and unavailable reads return generic 503.
+
+- `pageInfo.matchingObservedCount` counts local observations matching the filters.
+- `sources[].retainedObservationCount` counts locally retained rows for that
+  instance across all filters.
+- `includeProviderTotals=true` adds `sources[].providerTotal` without changing
+  the cursor, filters or page size. This is the unfiltered count the provider
+  reported at `providerStatus.observedAt`. It can be higher or lower than the
+  retained count. It says nothing about whether local history is complete.
+
+The background collector saves the count with the source publication. A
+failed refresh can leave a last-known count with its original timestamp.
+Older publications, unavailable sources, and successful reads without a valid
+total return `null` when requested. A reported zero remains `0`. Viewing
+History makes no requests to providers.
+
+After an upgrade, totals appear as each provider reports them during normal
+collection. If you roll back to a build that only understands version 1
+publication metadata, a source with a saved total can appear unavailable
+until that build publishes a fresh page. The retained rows stay in place.
 
 ### Media-server cache refresh contract
 

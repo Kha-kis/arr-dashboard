@@ -33,7 +33,7 @@ describe("fetchMultiInstanceHistory", () => {
 		});
 		const url = vi.mocked(fetch).mock.calls[0]?.[0];
 		expect(String(url)).toBe(
-			"/api/dashboard/history?limit=7&cursor=opaque+cursor%2Ftoken&startDate=2026-09-01T00%3A00%3A00.000Z&endDate=2026-09-01T23%3A59%3A59.999Z&search=private+title&service=sonarr&instanceId=instance-1&eventType=grabbed&hideProwlarrRss=false",
+			"/api/dashboard/history?limit=7&cursor=opaque+cursor%2Ftoken&startDate=2026-09-01T00%3A00%3A00.000Z&endDate=2026-09-01T23%3A59%3A59.999Z&search=private+title&service=sonarr&instanceId=instance-1&eventType=grabbed&hideProwlarrRss=false&includeProviderTotals=true",
 		);
 	});
 
@@ -46,7 +46,7 @@ describe("fetchMultiInstanceHistory", () => {
 		);
 		await fetchMultiInstanceHistory({ limit: 1, cursor: null, hideProwlarrRss: false });
 		expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toBe(
-			"/api/dashboard/history?limit=1&hideProwlarrRss=false",
+			"/api/dashboard/history?limit=1&hideProwlarrRss=false&includeProviderTotals=true",
 		);
 	});
 
