@@ -442,6 +442,11 @@ describe("Plex publication authority", () => {
 			expect(events).toEqual([
 				expect.objectContaining({ stage, reason: "plex_metadata_refresh_in_progress" }),
 			]);
+			const budget = lines
+				.map((line) => JSON.parse(line))
+				.find((event) => event.category === "plex-canonical-collection");
+			expect(budget.collectionId).toMatch(/^[a-f0-9-]{36}$/);
+			expect(events[0].collectionId).toBe(budget.collectionId);
 			expect(lines.join("")).not.toContain("private-section-canary");
 			client.getActivities = vi.fn(async () => []);
 			await expect(
@@ -766,6 +771,51 @@ describe("Plex publication authority", () => {
 				await running;
 				vi.useRealTimers();
 			}
+		},
+	);
+
+	it.each(["publication", "settlement", "failure"])(
+		"logs publication rejection only for a current failure (%s)",
+		async (edge) => {
+			const fixture = prisma();
+			const error = vi.fn();
+			const attempt = await refreshPlexCache({
+				prisma: fixture.db,
+				instance: ownedSnapshot(),
+				log,
+			});
+			expect(attempt.complete).toBe(true);
+			const prior = structuredClone(fixture.rows);
+			if (edge === "publication") {
+				// Lose the actual current-attempt predicate after admission, before
+				// recording the successful generation. No synthetic failure is thrown.
+				const update = fixture.tx.cacheRefreshStatus.updateMany.getMockImplementation()!;
+				fixture.tx.cacheRefreshStatus.updateMany.mockImplementation(async (args) => {
+					if (args.data.lastAttemptResult === "success") fixture.setClaimMatches(false);
+					return update(args);
+				});
+			} else {
+				fixture.tx.plexGenerationTarget.createMany.mockImplementationOnce(async () => {
+					if (edge !== "failure") fixture.setClaimMatches(false);
+					throw new Error("synthetic write failed");
+				});
+			}
+			const result = await refreshPlexCache({
+				prisma: fixture.db,
+				instance: ownedSnapshot(),
+				log: { ...log, error },
+			});
+			expect(result).toMatchObject({
+				complete: false,
+				upserted: 0,
+				errors: edge === "failure" ? 1 : 0,
+			});
+			expect(result.superseded === true).toBe(edge !== "failure");
+			expect(fixture.rows).toEqual(prior);
+			const rejected = error.mock.calls.filter(
+				([event]) => event.category === "plex-cache-publication-rejected",
+			);
+			expect(rejected).toHaveLength(edge === "failure" ? 1 : 0);
 		},
 	);
 
@@ -1383,6 +1433,7 @@ describe("Plex publication authority", () => {
 		expect(log.warn).toHaveBeenCalledWith(
 			{
 				category: "plex-canonical-collection-rejected",
+				collectionId: expect.stringMatching(/^[a-f0-9-]{36}$/),
 				stage: "collection-comparison",
 				reason,
 			},

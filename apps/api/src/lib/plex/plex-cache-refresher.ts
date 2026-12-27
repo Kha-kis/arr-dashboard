@@ -566,7 +566,8 @@ export async function refreshPlexCache(
 		return await refreshPlexCacheWithAttempt(context, attempt);
 	} catch (error) {
 		const result = unpublishedResult(error, attempt?.attemptedAt);
-		log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
+		if (!result.superseded)
+			log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
 		return result;
 	}
 }
@@ -581,6 +582,7 @@ export async function refreshPlexCacheWithAttempt(
 	attempt: PlexCacheRefreshAttempt,
 ): Promise<PlexCacheRefreshResult> {
 	const { prisma, instance, log } = context;
+	let publicationStaged = false;
 	try {
 		const result = await withGuardedProviderPublication(
 			prisma,
@@ -594,11 +596,19 @@ export async function refreshPlexCacheWithAttempt(
 							plexClientForSnapshot(instance, log, readContext),
 							instance.id,
 							log,
-							{ attemptStartedAt: attempt.attemptedAt },
+							{
+								attemptStartedAt: attempt.attemptedAt,
+								beginTerminalCollection: readContext.beginTerminalCollection,
+								collectionId: readContext.collectionId,
+							},
 						),
 					context.signal,
 				),
-			async (tx, collected) => await publishPlexCacheSnapshot(tx, instance, attempt!, collected),
+			async (tx, collected) => {
+				const staged = await publishPlexCacheSnapshot(tx, instance, attempt, collected);
+				publicationStaged = staged.kind !== "unpublished" && !!staged.completedAt;
+				return staged;
+			},
 			{
 				cleanupRunClaimToken: context.cleanupRunClaimToken,
 				signal: context.signal,
@@ -637,11 +647,19 @@ export async function refreshPlexCacheWithAttempt(
 				{ cleanupRunClaimToken: context.cleanupRunClaimToken },
 			);
 			if (!(error instanceof ProviderIdentityGuardError) && finished === "superseded") {
+				// A completed attempt can also lose its in-progress marker when the
+				// commit succeeds and its acknowledgement is lost. Do not claim rejection.
+				if (publicationStaged) {
+					log.warn(
+						{ category: "plex-cache-publication-unconfirmed" },
+						"Plex cache publication outcome unconfirmed",
+					);
+				}
 				publicationError = new PlexRefreshAttemptSupersededError();
 			}
 		}
 		const result = unpublishedResult(publicationError, attempt.attemptedAt);
-		if (!(error instanceof PlexCollectionDeadlineError)) {
+		if (!result.superseded && !(error instanceof PlexCollectionDeadlineError)) {
 			log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
 		}
 		return result;
@@ -1018,7 +1036,11 @@ export async function collectSettledPlexCacheLiveEvidence(
 	client: PlexClient,
 	instanceId: string,
 	log: FastifyBaseLogger,
-	options: { attemptStartedAt?: Date } = {},
+	options: {
+		attemptStartedAt?: Date;
+		beginTerminalCollection?: () => void;
+		collectionId?: PlexReadContext["collectionId"];
+	} = {},
 ): Promise<PlexCacheCollectionResult> {
 	const attemptStartedAt = options.attemptStartedAt ?? new Date();
 	let stage: CanonicalCollectionStage = "start-probe";
@@ -1029,6 +1051,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 	) => {
 		logPlexCollectionRejection(log, {
 			category: "plex-canonical-collection-rejected",
+			...(options.collectionId ? { collectionId: options.collectionId } : {}),
 			stage,
 			reason,
 			...(catalogChanges ? { catalogChanges } : {}),
@@ -1085,6 +1108,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 			);
 		}
 		stage = "terminal-collection";
+		options.beginTerminalCollection?.();
 		let final = await collectPlexCacheLiveEvidence(client, instanceId, log, {
 			...collectionOptions,
 			settlementSections: terminalObservation.all,

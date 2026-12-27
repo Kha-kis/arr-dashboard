@@ -245,6 +245,7 @@ export interface PlexTargetMetadata {
 
 const DEFAULT_TIMEOUT = 15_000;
 const SAFETY_PAGE_SIZE = 200;
+const CANONICAL_HISTORY_PAGE_SIZE = 500;
 // Metadata identifiers are encoded into the URL path rather than paged through
 // query parameters. Keep this transport budget independent from result paging
 // so large libraries remain verifiable behind bounded URI/proxy limits.
@@ -333,7 +334,18 @@ export type PlexReadPhase =
 	| "metadata"
 	| "other";
 
+export type PlexHistoryReadStats = {
+	pages: number;
+	rows: number;
+	keyGaps: number;
+	duplicates: number;
+	cappedPages: number;
+};
+
 export type PlexReadContext = {
+	collectionId?: ReturnType<typeof import("node:crypto").randomUUID>;
+	beginTerminalCollection?: () => void;
+	historyStats?: (verification: boolean) => PlexHistoryReadStats;
 	signal: AbortSignal;
 	onRequest: (phase: PlexReadPhase) => void;
 };
@@ -351,7 +363,17 @@ function readPhase(path: string): PlexReadPhase {
 	return "other";
 }
 
+class PlexResponseError extends Error {
+	constructor(
+		readonly status: number,
+		statusText: string,
+	) {
+		super(`Plex API error: HTTP ${status} ${statusText}`);
+	}
+}
+
 export class PlexClient {
+	private largeHistoryPagesRejected = false;
 	private readonly baseUrl: string;
 	private readonly token: string;
 	private readonly log: FastifyBaseLogger;
@@ -1061,12 +1083,19 @@ export class PlexClient {
 		return this.getHistoryPass(options);
 	}
 
-	private async getHistoryPass(options?: {
-		maxResults?: number;
-		requireComplete?: boolean;
-	}): Promise<PlexHistoryItem[]> {
+	private async getHistoryPass(
+		options?: {
+			maxResults?: number;
+			requireComplete?: boolean;
+		},
+		verification = false,
+	): Promise<PlexHistoryItem[]> {
+		const stats = this.readContext?.historyStats?.(verification);
 		const allItems: PlexHistoryItem[] = [];
-		const pageSize = 200;
+		// Keep the initial probe and ordinary history reads small. For a large
+		// complete walk, batch the remainder without skipping any rechecks.
+		// Advance by the response length even when Plex caps the requested size.
+		let pageSize = SAFETY_PAGE_SIZE;
 		const maxResults = options?.maxResults ?? 5000;
 		const requireComplete = options?.requireComplete ?? false;
 		const seenHistoryRows = new Set<string>();
@@ -1083,11 +1112,27 @@ export class PlexClient {
 					: Math.min(maxResults, expectedTotal) - allItems.length;
 			const take = Math.min(pageSize, remaining);
 
-			const data = await this.request(
-				`/status/sessions/history/all?sort=${HISTORY_SORT}&X-Plex-Container-Start=${offset}&X-Plex-Container-Size=${take}`,
-				{ schema: plexHistoryResponseSchema },
-			);
-
+			if (stats) stats.pages++;
+			let data: z.infer<typeof plexHistoryResponseSchema>;
+			try {
+				data = await this.request(
+					`/status/sessions/history/all?sort=${HISTORY_SORT}&X-Plex-Container-Start=${offset}&X-Plex-Container-Size=${take}`,
+					{ schema: plexHistoryResponseSchema },
+				);
+			} catch (error) {
+				// Some proxies reject an enlarged range instead of returning a short
+				// page. Negotiate back to the original size at this exact offset once.
+				// Cancellation, invalid data and transport failures never take this path.
+				if (
+					take <= SAFETY_PAGE_SIZE ||
+					!(error instanceof PlexResponseError) ||
+					![400, 413, 416, 422].includes(error.status)
+				)
+					throw error;
+				this.largeHistoryPagesRejected = true;
+				pageSize = SAFETY_PAGE_SIZE;
+				continue;
+			}
 			const container = data.MediaContainer;
 			const items = container.Metadata ?? [];
 			if (container.offset !== offset || container.size !== items.length) {
@@ -1095,6 +1140,15 @@ export class PlexClient {
 			}
 			if (expectedTotal === undefined) {
 				expectedTotal = container.totalSize;
+				if (
+					!this.largeHistoryPagesRejected &&
+					this.readContext &&
+					requireComplete &&
+					expectedTotal > 2 * CANONICAL_HISTORY_PAGE_SIZE &&
+					items.length === take
+				) {
+					pageSize = CANONICAL_HISTORY_PAGE_SIZE;
+				}
 				if (requireComplete && expectedTotal > maxResults) {
 					throw new Error(
 						`Plex history contains ${expectedTotal} rows, exceeding the safe ${maxResults}-row limit`,
@@ -1109,11 +1163,15 @@ export class PlexClient {
 			if (items.length === 0 && offset < Math.min(expectedTotal, maxResults)) {
 				throw new Error("Plex history pagination stopped before the declared total");
 			}
+			if (stats && items.length < take && offset + items.length < expectedTotal)
+				stats.cappedPages++;
 			for (const item of items) {
+				if (stats) stats.rows++;
 				if (requireComplete && !item.historyKey) {
 					throw new Error("Plex history did not provide a stable row identity");
 				}
 				if (item.historyKey && seenHistoryRows.has(item.historyKey)) {
+					if (stats) stats.duplicates++;
 					throw new Error("Plex history returned a duplicate row while paging");
 				}
 				if (item.historyKey) seenHistoryRows.add(item.historyKey);
@@ -1122,13 +1180,20 @@ export class PlexClient {
 				const directShowId = item.grandparentRatingKey;
 				const blankDirectShowId = directShowId !== undefined && directShowId.trim() === "";
 				const useCanonicalShowId = blankDirectShowId && canonicalShowId !== undefined;
+				const showId = useCanonicalShowId
+					? canonicalShowId
+					: (directShowId ?? extractRatingKey(item.grandparentKey));
+				if (
+					stats &&
+					((item.type === "movie" && !item.ratingKey?.trim()) ||
+						(item.type === "episode" && (!showId?.trim() || useCanonicalShowId)))
+				)
+					stats.keyGaps++;
 				allItems.push({
 					historyKey: item.historyKey,
 					ratingKey: item.ratingKey,
 					parentRatingKey: item.parentRatingKey ?? extractRatingKey(item.parentKey),
-					grandparentRatingKey: useCanonicalShowId
-						? canonicalShowId
-						: (directShowId ?? extractRatingKey(item.grandparentKey)),
+					grandparentRatingKey: showId,
 					...(useCanonicalShowId ? { grandparentKeyFallback: true as const } : {}),
 					title: item.title,
 					grandparentTitle: item.grandparentTitle,
@@ -1149,10 +1214,13 @@ export class PlexClient {
 
 	/** Re-read and compare every watch-relevant field before publication. */
 	async verifyHistorySnapshot(history: readonly PlexHistoryItem[]): Promise<void> {
-		const verification = await this.getHistoryPass({
-			maxResults: SAFETY_MAX_ITEMS,
-			requireComplete: true,
-		});
+		const verification = await this.getHistoryPass(
+			{
+				maxResults: SAFETY_MAX_ITEMS,
+				requireComplete: true,
+			},
+			true,
+		);
 		const signatures = (items: readonly PlexHistoryItem[]) =>
 			items
 				.map((item) =>
@@ -1490,7 +1558,7 @@ export class PlexClient {
 
 		if (!response.ok) {
 			this.log.warn({ status: response.status, path }, "Plex API non-OK response");
-			throw new Error(`Plex API error: HTTP ${response.status} ${response.statusText}`);
+			throw new PlexResponseError(response.status, response.statusText);
 		}
 
 		const contentType = response.headers.get("content-type") ?? "";
