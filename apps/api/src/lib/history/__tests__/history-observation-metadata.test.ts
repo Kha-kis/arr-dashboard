@@ -126,24 +126,7 @@ describe("History observation publication metadata", () => {
 		expect(evaluation.reasonCodes).toEqual(["positive-only", "coverage-incomplete"]);
 	});
 
-	it("round-trips a reported total without turning it into coverage evidence", () => {
-		const value = { ...metadata(), version: 2, providerTotal: 203_057 };
-		expect(decode(encodeHistoryObservationMetadata(value, NOW))).toEqual({
-			ok: true,
-			metadata: value,
-		});
-		expect(decode({ ...value, version: 1 })).toEqual({ ok: false });
-		expect(decode({ ...value, rawProviderResponse: {} })).toEqual({ ok: false });
-	});
-
-	it.each([null, "10", -1, 0, 1.2, Number.MAX_SAFE_INTEGER + 1])(
-		"rejects an invalid reported total for a page with one row: %p",
-		(providerTotal) => {
-			expect(decode({ ...metadata(), version: 2, providerTotal })).toEqual({ ok: false });
-		},
-	);
-
-	it("requires exactly the eight v1 top-level keys and rejects reasonCodes", () => {
+	it("requires exactly the eight top-level keys and rejects reasonCodes", () => {
 		const input = metadata();
 		const missing = { ...input } as Record<string, unknown>;
 		delete missing.coverageReceipt;

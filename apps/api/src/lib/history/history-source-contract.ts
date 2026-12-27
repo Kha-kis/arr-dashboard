@@ -14,6 +14,20 @@ export const HISTORY_COLLECTION_MAX_SOURCE_TURNS = 100;
 export const HISTORY_COLLECTION_MAX_TURNS_PER_SOURCE = 2;
 export const HISTORY_OBSERVATION_METADATA_MAX_BYTES = 8 * 1024;
 export const HISTORY_OBSERVATION_RECEIPT_SCOPE = "history";
+export const HISTORY_TOTAL_CACHE_TYPE = "history_total";
+
+// A nonempty page proves a lower bound. An empty backfill can be beyond the
+// current end if upstream History shrank between requests.
+export function coversHistoryPage(total: number, page: number, rows: number): boolean {
+	return rows === 0 || total >= (page - 1) * HISTORY_COLLECTION_PAGE_SIZE + rows;
+}
+
+export function historyTotalGeneration(
+	service: HistoryServiceType,
+	publicationRevision: number,
+): string {
+	return `${service}:${publicationRevision}`;
+}
 
 export function isHistoryServiceType(value: unknown): value is HistoryServiceType {
 	return typeof value === "string" && (HISTORY_SERVICE_TYPES as readonly string[]).includes(value);

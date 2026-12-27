@@ -2,6 +2,7 @@ import type { HistoryService } from "@arr/shared";
 import { LidarrClient, ProwlarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
 import type { ArrClient } from "../arr/client-factory.js";
 import {
+	coversHistoryPage,
 	HISTORY_COLLECTION_MAX_REQUESTS,
 	HISTORY_COLLECTION_PAGE_SIZE,
 } from "./history-source-contract.js";
@@ -41,7 +42,7 @@ function getValidTotalRecordsHint(
 		typeof totalRecords !== "number" ||
 		!Number.isSafeInteger(totalRecords) ||
 		totalRecords < 0 ||
-		totalRecords < (page - 1) * HISTORY_COLLECTION_PAGE_SIZE + recordCount
+		!coversHistoryPage(totalRecords, page, recordCount)
 	) {
 		return null;
 	}

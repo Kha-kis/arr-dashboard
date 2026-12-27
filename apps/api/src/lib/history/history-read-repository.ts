@@ -25,6 +25,7 @@ import {
 	decodeHistoryCursor,
 	encodeHistoryCursor,
 } from "./history-read-cursor.js";
+import { HISTORY_TOTAL_CACHE_TYPE, historyTotalGeneration } from "./history-source-contract.js";
 import { projectHistorySourceStatus } from "./history-source-status-projection.js";
 
 const TRANSACTION_TIMEOUT_MS = 10_000;
@@ -74,6 +75,7 @@ type ValidSource = {
 	connectionGeneration: number;
 	status: UnknownRecord | null;
 	projection: ReturnType<typeof projectHistorySourceStatus>;
+	totalSnapshots: unknown;
 	publicationRevision: number | null;
 	retentionEpoch: number | null;
 	rowAuthority: "positive" | "unavailable";
@@ -98,6 +100,7 @@ type SourceCore = {
 	service: SupportedServiceType;
 	connectionGeneration: number;
 	historySourceStatus: UnknownRecord | null;
+	cacheRefreshStatuses?: unknown;
 };
 
 const SOURCE_STATUS_SELECT = {
@@ -118,6 +121,20 @@ const SOURCE_SELECT = {
 	service: true,
 	connectionGeneration: true,
 	historySourceStatus: { select: SOURCE_STATUS_SELECT },
+} as const;
+
+// The unique (instanceId, cacheType) key bounds this to one row per source.
+const TOTAL_SELECT = {
+	where: { cacheType: HISTORY_TOTAL_CACHE_TYPE },
+	select: {
+		instanceId: true,
+		connectionGeneration: true,
+		generationId: true,
+		generationMetadata: true,
+		lastRefreshedAt: true,
+		lastResult: true,
+		itemCount: true,
+	},
 } as const;
 
 const OBSERVATION_SELECT = {
@@ -332,6 +349,38 @@ function anchorWhere(
 	};
 }
 
+function providerTotal(source: ValidSource): number | null {
+	const snapshots = source.totalSnapshots;
+	if (
+		source.rowAuthority !== "positive" ||
+		source.publicationRevision === null ||
+		!Array.isArray(snapshots) ||
+		snapshots.length !== 1
+	)
+		return null;
+	const snapshot: unknown = snapshots[0];
+	if (
+		!isRecord(snapshot) ||
+		snapshot.instanceId !== source.id ||
+		snapshot.connectionGeneration !== source.connectionGeneration ||
+		snapshot.generationId !==
+			historyTotalGeneration(source.serviceType, source.publicationRevision) ||
+		snapshot.lastResult !== "success" ||
+		!validDate(snapshot.lastRefreshedAt) ||
+		snapshot.lastRefreshedAt.toISOString() !== source.projection.observedAt ||
+		!safeInteger(snapshot.itemCount) ||
+		typeof snapshot.generationMetadata !== "string" ||
+		snapshot.generationMetadata.length > 16
+	)
+		return null;
+	const total = Number(snapshot.generationMetadata);
+	return safeInteger(total) &&
+		String(total) === snapshot.generationMetadata &&
+		total >= snapshot.itemCount
+		? total
+		: null;
+}
+
 function sourceProjection(source: ValidSource, includeProviderTotals: boolean) {
 	const retained =
 		source.rowAuthority === "positive"
@@ -342,9 +391,9 @@ function sourceProjection(source: ValidSource, includeProviderTotals: boolean) {
 		instanceId: source.id,
 		instanceName: source.label,
 		service: source.service,
-		providerStatus: source.projection.providerStatus,
+		providerStatus: source.projection,
 		retainedObservationCount: retained,
-		...(includeProviderTotals ? { providerTotal: source.projection.providerTotal } : {}),
+		...(includeProviderTotals ? { providerTotal: providerTotal(source) } : {}),
 	};
 }
 
@@ -381,7 +430,7 @@ function sourceStatusProjection(source: UnknownRecord, now: Date): ValidSource |
 		status: statusNumbersValid ? (currentStatus as never) : null,
 		now,
 	});
-	const authority = deriveHistoryRowAuthority(projection.providerStatus);
+	const authority = deriveHistoryRowAuthority(projection);
 	const publicationRevision =
 		statusNumbersValid && currentStatus
 			? numericStatusField(currentStatus, "publicationRevision")
@@ -398,6 +447,7 @@ function sourceStatusProjection(source: UnknownRecord, now: Date): ValidSource |
 		connectionGeneration: source.connectionGeneration,
 		status: currentStatus,
 		projection,
+		totalSnapshots: source.cacheRefreshStatuses,
 		publicationRevision,
 		retentionEpoch,
 		rowAuthority: authority,
@@ -443,7 +493,9 @@ async function readInTransaction(
 		where: sourceWhere(input.ownerId),
 		orderBy: { id: "asc" },
 		take: HISTORY_SOURCE_MAX_COUNT + 1,
-		select: SOURCE_SELECT,
+		select: input.query.includeProviderTotals
+			? { ...SOURCE_SELECT, cacheRefreshStatuses: TOTAL_SELECT }
+			: SOURCE_SELECT,
 	});
 	if (!Array.isArray(rawSources) || rawSources.length > HISTORY_SOURCE_MAX_COUNT)
 		return { kind: "unavailable" };

@@ -97,6 +97,16 @@ describe("History source scheduling authority", () => {
 			},
 		],
 		[
+			"empty backfill after upstream History was cleared",
+			{ phase: "backfill", collectionPage: 2, backfillPage: 2 },
+			{ rawRecordCount: 0, normalizedRows: [], totalRecordsHint: 0 },
+			{
+				result: "success",
+				terminal: true,
+				successor: { phase: "head", collectionPage: 1, backfillPage: 2 },
+			},
+		],
+		[
 			"head full nonterminal",
 			{ phase: "head", collectionPage: 1, backfillPage: 8 },
 			{ rawRecordCount: 100, normalizedRows: Array(100).fill({}), totalRecordsHint: 250 },

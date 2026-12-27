@@ -15,7 +15,9 @@ import {
 } from "./history-source-attempt.js";
 import {
 	HISTORY_SERVICE_TYPES,
+	HISTORY_TOTAL_CACHE_TYPE,
 	historyServiceTypeToService,
+	historyTotalGeneration,
 	isHistoryServiceType,
 } from "./history-source-contract.js";
 import {
@@ -223,7 +225,6 @@ async function publishInTransaction(
 		attemptStartedAt: attempt.attemptedAt,
 		normalizedRows: receipt.normalizedRows,
 		rawObserved: receipt.rawRecordCount,
-		totalRecordsHint: receipt.totalRecordsHint,
 		pagesAttempted: 1,
 		pagesCompleted: 1,
 		fatalCount: 0,
@@ -310,6 +311,23 @@ async function publishInTransaction(
 		},
 	});
 	if (publicationChanged.count !== 1) throw new PublicationRollbackError();
+
+	// Save the display count atomically without changing the v1 receipt that
+	// authorizes retained rows. Provider totals can exceed Prisma's 32-bit Int.
+	const key = { instanceId: instance.id, cacheType: HISTORY_TOTAL_CACHE_TYPE };
+	const snapshot = {
+		connectionGeneration: instance.connectionGeneration,
+		generationId: historyTotalGeneration(instance.service, status.publicationRevision + 1),
+		generationMetadata: receipt.totalRecordsHint?.toString() ?? null,
+		lastRefreshedAt: databaseNow,
+		lastResult: "success",
+		itemCount: receipt.rawRecordCount,
+	};
+	await tx.cacheRefreshStatus.upsert({
+		where: { instanceId_cacheType: key },
+		create: { ...key, ...snapshot },
+		update: snapshot,
+	});
 	return {
 		kind: "published",
 		finish: preflight.finish,

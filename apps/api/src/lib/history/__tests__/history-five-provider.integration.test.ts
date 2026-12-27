@@ -291,6 +291,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 
 			async function page(
 				options: { cursor?: string; totals?: boolean; sonarrOnly?: boolean } = {},
+				expectedTotals: Record<string, number | null> = upstreamTotals,
 			) {
 				observationReads.length = 0;
 				const reply = await app.inject({
@@ -318,7 +319,7 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 						Object.fromEntries(
 							result.sources.map((source) => [source.service, source.providerTotal]),
 						),
-					).toEqual(upstreamTotals);
+					).toEqual(expectedTotals);
 				} else {
 					for (const source of body.sources) expect(source).not.toHaveProperty("providerTotal");
 				}
@@ -349,6 +350,64 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			const repeatedFirst = await page({ totals: true });
 			expect(repeatedFirst.items).toEqual(first.items);
 			await page({ totals: true, sonarrOnly: true });
+			// A reader predating provider totals must still recognize this publication
+			// even when the next provider refresh fails.
+			const instanceId = "pagination-sonarr";
+			const status = await database.historySourceStatus.findUniqueOrThrow({
+				where: { instanceId },
+			});
+			const metadata = JSON.parse(status.publicationMetadata ?? "{}");
+			expect(metadata.version).toBe(1);
+			expect(metadata).not.toHaveProperty("providerTotal");
+			if (!status.publishedAt) throw new Error("expected a published source");
+			const earlier = new Date(status.publishedAt.getTime() - 60_000);
+			metadata.observedAt = earlier.toISOString();
+			metadata.coverageReceipt.observedAt = metadata.observedAt;
+			metadata.coverageReceipt.attemptStartedAt = metadata.observedAt;
+			const where = { instanceId_cacheType: { instanceId, cacheType: "history_total" } };
+			const saved = await database.cacheRefreshStatus.update({
+				where,
+				data: { lastRefreshedAt: earlier },
+			});
+			await database.historySourceStatus.update({
+				where: { instanceId },
+				data: {
+					publishedAt: earlier,
+					publicationMetadata: JSON.stringify(metadata),
+					lastAttemptAt: status.publishedAt,
+					lastAttemptResult: "error",
+					lastAttemptReason: "provider-unavailable",
+				},
+			});
+			const stale = await page({ totals: true });
+			expect(stale.sources.find((source) => source.instanceId === instanceId)).toMatchObject({
+				providerStatus: { availability: "last-known" },
+				providerTotal: upstreamTotals.sonarr,
+			});
+			for (const mismatch of [
+				{ generationId: "other-publication" },
+				{ connectionGeneration: 2 },
+				{ lastRefreshedAt: new Date(0) },
+				{ generationMetadata: "invalid" },
+				{ generationMetadata: "0" }, // the published page had one row
+				{ generationMetadata: "9007199254740992" },
+			]) {
+				await database.cacheRefreshStatus.update({
+					where,
+					data: {
+						generationId: saved.generationId,
+						connectionGeneration: saved.connectionGeneration,
+						lastRefreshedAt: saved.lastRefreshedAt,
+						generationMetadata: saved.generationMetadata,
+						...mismatch,
+					},
+				});
+				const incomplete = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
+				expect(incomplete.items).toEqual(first.items);
+			}
+			await database.cacheRefreshStatus.delete({ where });
+			const legacy = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
+			expect(legacy.items).toEqual(first.items);
 			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(1);
 		} finally {
 			try {
@@ -386,8 +445,20 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					},
 				});
 				const client = new SonarrClient({ baseUrl, apiKey: SYNTHETIC_CREDENTIAL });
-				vi.spyOn(client.history, "get")
-					.mockResolvedValueOnce({ records: [], totalRecords: id === "alpha" ? 0 : 22 } as never)
+				const get = vi.spyOn(client.history, "get");
+				if (id === "alpha") {
+					// The provider can shrink between a full head and its backfill.
+					const date = new Date(Date.now() - 60_000).toISOString();
+					get.mockResolvedValueOnce({
+						records: Array.from({ length: 100 }, (_, i) => rawRecord(SERVICES[4], i + 1, date)),
+						totalRecords: 200,
+					} as never);
+				}
+				get
+					.mockResolvedValueOnce({
+						records: [],
+						totalRecords: id === "alpha" ? 0 : Number.MAX_SAFE_INTEGER,
+					} as never)
 					.mockResolvedValueOnce({ records: [], totalRecords: id === "alpha" ? 12 : -1 } as never)
 					.mockResolvedValueOnce({ records: [] } as never);
 				clients.set(id, client);
@@ -395,13 +466,17 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			const clientFactory = {
 				createAnyClient: vi.fn((instance: { id: string }) => clients.get(instance.id)!),
 			};
-			async function collectAndRead() {
+			async function collectAndRead(requests = 2) {
 				expect(
 					await collectHistoryObservationsForOwner(
 						{ prisma: database, clientFactory, dialect: "sqlite" },
 						ownerId,
 					),
-				).toMatchObject({ status: "completed", providerRequestCount: 2, publishedTurnCount: 2 });
+				).toMatchObject({
+					status: "completed",
+					providerRequestCount: requests,
+					publishedTurnCount: requests,
+				});
 				await database.$disconnect();
 				const result = await readHistoryRepository({
 					prisma: database,
@@ -411,15 +486,20 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					query: parseQuery({ includeProviderTotals: "true" }),
 				});
 				if (result.kind !== "ok") throw new Error("expected a readable publication");
-				expect(result.response.items).toEqual([]);
+				expect(result.response.pageInfo.matchingObservedCount).toBe(100);
 				return Object.fromEntries(
 					result.response.sources.map((s) => [s.instanceId, s.providerTotal]),
 				);
 			}
-			expect(await collectAndRead()).toEqual({ alpha: 0, beta: 22 });
+			expect(await collectAndRead(3)).toEqual({ alpha: 0, beta: Number.MAX_SAFE_INTEGER });
+			expect(clients.get("alpha")?.history.get).toHaveBeenNthCalledWith(
+				2,
+				historyRequestOptions("sonarr", 2),
+			);
 			expect(await collectAndRead()).toEqual({ alpha: 12, beta: null });
 			expect(await collectAndRead()).toEqual({ alpha: null, beta: null });
-			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(3);
+			expect(clients.get("alpha")?.history.get).toHaveBeenCalledTimes(4);
+			expect(clients.get("beta")?.history.get).toHaveBeenCalledTimes(3);
 		} finally {
 			if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
 			else process.env.DATABASE_URL = previousDatabaseUrl;

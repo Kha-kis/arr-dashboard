@@ -1,5 +1,6 @@
 import type { NormalizedHistoryObservation } from "../dashboard/history-utils.js";
 import {
+	coversHistoryPage,
 	HISTORY_COLLECTION_MAX_REQUESTS,
 	HISTORY_COLLECTION_PAGE_SIZE,
 } from "./history-source-contract.js";
@@ -200,7 +201,7 @@ function isValidReceipt(value: unknown, collectionPage: number): value is Histor
 	if (value.totalRecordsHint !== null && !isSafeCount(value.totalRecordsHint)) return false;
 	if (
 		value.totalRecordsHint !== null &&
-		value.totalRecordsHint < (collectionPage - 1) * HISTORY_SOURCE_PAGE_SIZE + value.rawRecordCount
+		!coversHistoryPage(value.totalRecordsHint, collectionPage, value.rawRecordCount)
 	)
 		return false;
 	return true;

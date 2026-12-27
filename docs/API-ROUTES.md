@@ -341,9 +341,9 @@ total return `null` when requested. A reported zero remains `0`. Viewing
 History makes no requests to providers.
 
 After an upgrade, totals appear as each provider reports them during normal
-collection. If you roll back to a build that only understands version 1
-publication metadata, a source with a saved total can appear unavailable
-until that build publishes a fresh page. The retained rows stay in place.
+collection. A missing or stale count entry cannot hide retained observations.
+Only a count from the same instance, connection generation and publication
+can be shown alongside those rows.
 
 ### Media-server cache refresh contract
 

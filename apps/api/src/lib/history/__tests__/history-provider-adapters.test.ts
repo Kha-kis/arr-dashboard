@@ -230,6 +230,16 @@ describe("fetchHistoryProviderPage", () => {
 		},
 	);
 
+	it.each([0, 99])(
+		"keeps total %i on an empty page beyond the current end",
+		async (totalRecords) => {
+			const client = new SonarrClient(config);
+			mockResponse(client, { records: [], totalRecords });
+			const result = await fetchHistoryProviderPage({ service: "sonarr", client, page: 2 });
+			expect(result.kind === "page" && result.totalRecordsHint).toBe(totalRecords);
+		},
+	);
+
 	it("uses the covered-row lower bound for later pages", async () => {
 		const client = new SonarrClient(config);
 		mockResponse(client, { records: [{ id: 1 }, { id: 2 }], totalRecords: 102 });
