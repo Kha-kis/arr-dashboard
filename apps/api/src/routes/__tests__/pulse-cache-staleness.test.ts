@@ -406,7 +406,7 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		expect(findCacheStatuses).toHaveBeenCalledWith({
 			where: {
 				instance: { userId: `user-cache-${userCounter}`, enabled: true },
-				cacheType: { notIn: ["jellyfin", "jellyfin_episode", "tautulli", "history_total"] },
+				cacheType: { notIn: ["jellyfin", "jellyfin_episode", "tautulli"] },
 			},
 			include: { instance: { select: { label: true, service: true } } },
 		});
@@ -980,20 +980,11 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		});
 	});
 	it("emits a cache.refresh action on a stale Plex cache row", async () => {
-		cacheStatuses = [
-			makeRow({ id: "plex-row", cacheType: "plex", instanceId: "inst-plex" }),
-			makeRow({
-				id: "history-row",
-				instanceId: "inst-sonarr",
-				cacheType: "history_total",
-				instance: { label: "Sonarr", service: "SONARR", enabled: true },
-			}),
-		];
+		cacheStatuses = [makeRow({ id: "plex-row", cacheType: "plex", instanceId: "inst-plex" })];
 
 		const res = await injectAuthenticated("GET", "/pulse");
 		const body = JSON.parse(res.payload);
 		const item = body.items.find((i: { id: string }) => i.id === "cache-stale-plex-row");
-		expect(body.items.some((i: { id: string }) => i.id.includes("history-row"))).toBe(false);
 
 		expect(item).toBeDefined();
 		expect(item.action).toEqual({
@@ -1916,7 +1907,7 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		expect(findCacheStatuses).toHaveBeenCalledWith({
 			where: {
 				instance: { userId: `user-cache-${userCounter}`, enabled: true },
-				cacheType: { notIn: ["jellyfin", "jellyfin_episode", "tautulli", "history_total"] },
+				cacheType: { notIn: ["jellyfin", "jellyfin_episode", "tautulli"] },
 			},
 			include: { instance: { select: { label: true, service: true } } },
 		});

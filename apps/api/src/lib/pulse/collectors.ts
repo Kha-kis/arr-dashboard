@@ -40,7 +40,6 @@ import {
 	withIsolatedRuntimePrismaReadClient,
 } from "../backup/restore-runtime-client.js";
 import { QuiApiError, QuiInstanceUnreachableError } from "../errors.js";
-import { HISTORY_TOTAL_CACHE_TYPE } from "../history/history-source-contract.js";
 import { getHuntingSearchPauseReason } from "../hunting/command-pause.js";
 import type { JellyfinCacheHealthInstance } from "../jellyfin/jellyfin-cache-health.js";
 import {
@@ -1022,10 +1021,7 @@ const collectCacheStaleness: Collector = async (app, userId) => {
 			prisma.cacheRefreshStatus.findMany({
 				where: {
 					instance: { userId, enabled: true },
-					// A History total has no independent freshness or refresh action.
-					cacheType: {
-						notIn: ["jellyfin", "jellyfin_episode", "tautulli", HISTORY_TOTAL_CACHE_TYPE],
-					},
+					cacheType: { notIn: ["jellyfin", "jellyfin_episode", "tautulli"] },
 				},
 				include: { instance: { select: { label: true, service: true } } },
 			}),

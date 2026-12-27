@@ -334,16 +334,15 @@ stale cursors return generic 409, and unavailable reads return generic 503.
   reported at `providerStatus.observedAt`. It can be higher or lower than the
   retained count. It says nothing about whether local history is complete.
 
-The background collector saves the count with the source publication. A
-failed refresh can leave a last-known count with its original timestamp.
-Older publications, unavailable sources, and successful reads without a valid
-total return `null` when requested. A reported zero remains `0`. Viewing
-History makes no requests to providers.
+The API caches each count in memory after a successful publication. A failed
+refresh can leave a last-known count with its original timestamp. A reported
+zero remains `0`. Unavailable sources and successful reads without a valid
+count return `null` when requested.
 
-After an upgrade, totals appear as each provider reports them during normal
-collection. A missing or stale count entry cannot hide retained observations.
-Only a count from the same instance, connection generation and publication
-can be shown alongside those rows.
+The cache holds at most 1,000 source counts per application client. After an
+API restart or eviction, the count is `null` until the provider reports it
+again during normal collection. Retained rows remain available independently.
+Viewing History makes no requests to providers.
 
 ### Media-server cache refresh contract
 

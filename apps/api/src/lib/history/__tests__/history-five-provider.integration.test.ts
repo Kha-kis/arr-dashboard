@@ -247,8 +247,21 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 					return client;
 				}),
 			};
+			const observationReads: { take: number | undefined; rows: number }[] = [];
+			const measuredDatabase = database.$extends({
+				query: {
+					historyObservation: {
+						async findMany({ args, query }) {
+							const rows = await query(args);
+							observationReads.push({ take: args.take, rows: rows.length });
+							return rows;
+						},
+					},
+				},
+			});
+			const applicationClient = measuredDatabase as unknown as typeof database;
 			const collected = await collectHistoryObservationsForOwner(
-				{ prisma: database, clientFactory, dialect: "sqlite" },
+				{ prisma: applicationClient, clientFactory, dialect: "sqlite" },
 				ownerId,
 			);
 			expect(collected).toMatchObject({
@@ -266,21 +279,9 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 				take: 50,
 			});
 			const expectedIds = orderedRows.map((row) => row.id);
-			const observationReads: { take: number | undefined; rows: number }[] = [];
-			const measuredDatabase = database.$extends({
-				query: {
-					historyObservation: {
-						async findMany({ args, query }) {
-							const rows = await query(args);
-							observationReads.push({ take: args.take, rows: rows.length });
-							return rows;
-						},
-					},
-				},
-			});
 			// The route uses the extended client's transaction and read methods.
 			// Keep lifecycle methods such as disconnect on the original client.
-			app.decorate("prisma", measuredDatabase as unknown as typeof database);
+			app.decorate("prisma", applicationClient);
 			app.decorate("encryptor", new Encryptor(DATABASE_KEY));
 			app.decorate("dbProvider", "sqlite");
 			app.addHook("preHandler", async (request) => {
@@ -350,64 +351,38 @@ describe("assembled five-provider History observation proof", { timeout: 30_000 
 			const repeatedFirst = await page({ totals: true });
 			expect(repeatedFirst.items).toEqual(first.items);
 			await page({ totals: true, sonarrOnly: true });
-			// A reader predating provider totals must still recognize this publication
-			// even when the next provider refresh fails.
 			const instanceId = "pagination-sonarr";
 			const status = await database.historySourceStatus.findUniqueOrThrow({
 				where: { instanceId },
 			});
-			const metadata = JSON.parse(status.publicationMetadata ?? "{}");
-			expect(metadata.version).toBe(1);
-			expect(metadata).not.toHaveProperty("providerTotal");
-			if (!status.publishedAt) throw new Error("expected a published source");
-			const earlier = new Date(status.publishedAt.getTime() - 60_000);
-			metadata.observedAt = earlier.toISOString();
-			metadata.coverageReceipt.observedAt = metadata.observedAt;
-			metadata.coverageReceipt.attemptStartedAt = metadata.observedAt;
-			const where = { instanceId_cacheType: { instanceId, cacheType: "history_total" } };
-			const saved = await database.cacheRefreshStatus.update({
-				where,
-				data: { lastRefreshedAt: earlier },
+			expect(JSON.parse(status.publicationMetadata ?? "{}").version).toBe(1);
+			expect(status.publicationMetadata).not.toContain("providerTotal");
+			expect(await database.cacheRefreshStatus.count()).toBe(0);
+			// A replacement application client starts without any reported totals.
+			// The same durable publication must still return the same authorized rows.
+			const cold = await readHistoryRepository({
+				prisma: database,
+				dialect: "sqlite",
+				ownerId,
+				encryptor: new Encryptor(DATABASE_KEY),
+				query: parseQuery({ limit: "25", includeProviderTotals: "true" }),
 			});
+			if (cold.kind !== "ok") throw new Error("expected readable history after client replacement");
+			expect(cold.response.items).toEqual(first.items);
+			expect(cold.response.sources.map((source) => source.providerTotal)).toEqual([
+				null,
+				null,
+				null,
+				null,
+			]);
+
+			// A cached number from a different publication has no authority over the rows.
 			await database.historySourceStatus.update({
 				where: { instanceId },
-				data: {
-					publishedAt: earlier,
-					publicationMetadata: JSON.stringify(metadata),
-					lastAttemptAt: status.publishedAt,
-					lastAttemptResult: "error",
-					lastAttemptReason: "provider-unavailable",
-				},
+				data: { publicationRevision: { increment: 1 } },
 			});
-			const stale = await page({ totals: true });
-			expect(stale.sources.find((source) => source.instanceId === instanceId)).toMatchObject({
-				providerStatus: { availability: "last-known" },
-				providerTotal: upstreamTotals.sonarr,
-			});
-			for (const mismatch of [
-				{ generationId: "other-publication" },
-				{ connectionGeneration: 2 },
-				{ lastRefreshedAt: new Date(0) },
-				{ generationMetadata: "invalid" },
-				{ generationMetadata: "0" }, // the published page had one row
-				{ generationMetadata: "9007199254740992" },
-			]) {
-				await database.cacheRefreshStatus.update({
-					where,
-					data: {
-						generationId: saved.generationId,
-						connectionGeneration: saved.connectionGeneration,
-						lastRefreshedAt: saved.lastRefreshedAt,
-						generationMetadata: saved.generationMetadata,
-						...mismatch,
-					},
-				});
-				const incomplete = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
-				expect(incomplete.items).toEqual(first.items);
-			}
-			await database.cacheRefreshStatus.delete({ where });
-			const legacy = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
-			expect(legacy.items).toEqual(first.items);
+			const changed = await page({ totals: true }, { ...upstreamTotals, sonarr: null });
+			expect(changed.items).toEqual(first.items);
 			for (const client of clients.values()) expect(client.history.get).toHaveBeenCalledTimes(1);
 		} finally {
 			try {

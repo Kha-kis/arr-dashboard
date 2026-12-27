@@ -12,6 +12,7 @@ import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "../../../generated/prisma/client.js";
 import { Encryptor } from "../../auth/encryption.js";
+import { rememberHistoryTotal } from "../history-provider-total.js";
 import { type HistoryReadQuery, parseHistoryReadQuery } from "../history-read-contract.js";
 import { readHistoryRepository } from "../history-read-repository.js";
 
@@ -289,6 +290,18 @@ function expectOwnerFence(value: unknown, ownerId = OWNER_A): void {
 	expect(record.instance).toEqual({ userId: ownerId });
 }
 
+function seedSonarrTotal(prisma: object) {
+	rememberHistoryTotal(prisma, {
+		ownerId: OWNER_A,
+		instanceId: "instance-sonarr",
+		service: "sonarr",
+		connectionGeneration: 1,
+		publicationRevision: 1,
+		observedAt: PUBLISHED_AT,
+		total: 94_484,
+	});
+}
+
 describe("owner-scoped History read repository", () => {
 	it("uses database time and a bounded Serializable transaction, with an exact source owner fence", async () => {
 		const { prisma, tx } = reader();
@@ -413,8 +426,20 @@ describe("owner-scoped History read repository", () => {
 			],
 			rows: [row()],
 		});
-		const result = await read(prisma);
-		expect(result).toMatchObject({ kind: "ok", response: { items: [expect.any(Object)] } });
+		seedSonarrTotal(prisma);
+		const result = await read(prisma, { query: query({ includeProviderTotals: "true" }) });
+		expect(result).toMatchObject({
+			kind: "ok",
+			response: {
+				items: [expect.any(Object)],
+				sources: [
+					{
+						providerTotal: 94_484,
+						providerStatus: { availability: "last-known", observedAt: PUBLISHED_AT },
+					},
+				],
+			},
+		});
 	});
 
 	it.each([
@@ -429,10 +454,15 @@ describe("owner-scoped History read repository", () => {
 				sources: [source("sonarr", { historySourceStatus: status("sonarr", overrides) })],
 				rows: [row()],
 			});
-			const result = await read(prisma);
+			seedSonarrTotal(prisma);
+			const result = await read(prisma, { query: query({ includeProviderTotals: "true" }) });
 			expect(result).toMatchObject({
 				kind: "ok",
-				response: { items: [], pageInfo: { matchingObservedCount: 0 } },
+				response: {
+					items: [],
+					sources: [{ providerTotal: null }],
+					pageInfo: { matchingObservedCount: 0 },
+				},
 			});
 			expect(tx.historyObservation.findMany).not.toHaveBeenCalled();
 		},

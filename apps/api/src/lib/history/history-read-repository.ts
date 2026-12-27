@@ -12,6 +12,7 @@ import type { Encryptor } from "../auth/encryption.js";
 import { withIsolatedRuntimePrismaReadTransaction } from "../backup/restore-runtime-client.js";
 import { decodeHistoryNormalizedPayload } from "../dashboard/history-utils.js";
 import type { PrismaClientInstance } from "../prisma.js";
+import { readHistoryTotal } from "./history-provider-total.js";
 import {
 	deriveHistoryRowAuthority,
 	type HistoryReadFilter,
@@ -25,7 +26,6 @@ import {
 	decodeHistoryCursor,
 	encodeHistoryCursor,
 } from "./history-read-cursor.js";
-import { HISTORY_TOTAL_CACHE_TYPE, historyTotalGeneration } from "./history-source-contract.js";
 import { projectHistorySourceStatus } from "./history-source-status-projection.js";
 
 const TRANSACTION_TIMEOUT_MS = 10_000;
@@ -75,7 +75,6 @@ type ValidSource = {
 	connectionGeneration: number;
 	status: UnknownRecord | null;
 	projection: ReturnType<typeof projectHistorySourceStatus>;
-	totalSnapshots: unknown;
 	publicationRevision: number | null;
 	retentionEpoch: number | null;
 	rowAuthority: "positive" | "unavailable";
@@ -100,7 +99,6 @@ type SourceCore = {
 	service: SupportedServiceType;
 	connectionGeneration: number;
 	historySourceStatus: UnknownRecord | null;
-	cacheRefreshStatuses?: unknown;
 };
 
 const SOURCE_STATUS_SELECT = {
@@ -121,20 +119,6 @@ const SOURCE_SELECT = {
 	service: true,
 	connectionGeneration: true,
 	historySourceStatus: { select: SOURCE_STATUS_SELECT },
-} as const;
-
-// The unique (instanceId, cacheType) key bounds this to one row per source.
-const TOTAL_SELECT = {
-	where: { cacheType: HISTORY_TOTAL_CACHE_TYPE },
-	select: {
-		instanceId: true,
-		connectionGeneration: true,
-		generationId: true,
-		generationMetadata: true,
-		lastRefreshedAt: true,
-		lastResult: true,
-		itemCount: true,
-	},
 } as const;
 
 const OBSERVATION_SELECT = {
@@ -349,51 +333,34 @@ function anchorWhere(
 	};
 }
 
-function providerTotal(source: ValidSource): number | null {
-	const snapshots = source.totalSnapshots;
-	if (
-		source.rowAuthority !== "positive" ||
-		source.publicationRevision === null ||
-		!Array.isArray(snapshots) ||
-		snapshots.length !== 1
-	)
-		return null;
-	const snapshot: unknown = snapshots[0];
-	if (
-		!isRecord(snapshot) ||
-		snapshot.instanceId !== source.id ||
-		snapshot.connectionGeneration !== source.connectionGeneration ||
-		snapshot.generationId !==
-			historyTotalGeneration(source.serviceType, source.publicationRevision) ||
-		snapshot.lastResult !== "success" ||
-		!validDate(snapshot.lastRefreshedAt) ||
-		snapshot.lastRefreshedAt.toISOString() !== source.projection.observedAt ||
-		!safeInteger(snapshot.itemCount) ||
-		typeof snapshot.generationMetadata !== "string" ||
-		snapshot.generationMetadata.length > 16
-	)
-		return null;
-	const total = Number(snapshot.generationMetadata);
-	return safeInteger(total) &&
-		String(total) === snapshot.generationMetadata &&
-		total >= snapshot.itemCount
-		? total
-		: null;
-}
-
-function sourceProjection(source: ValidSource, includeProviderTotals: boolean) {
+function sourceProjection(source: ValidSource, input: HistoryReadRepositoryInput) {
 	const retained =
 		source.rowAuthority === "positive"
 			? numericStatusField(source.status, "retainedObservationCount")
 			: 0;
 	if (retained === null) return null;
+	const includeTotal = input.query.includeProviderTotals === true;
+	const total =
+		includeTotal &&
+		source.rowAuthority === "positive" &&
+		source.publicationRevision !== null &&
+		source.projection.observedAt
+			? readHistoryTotal(input.prisma, {
+					ownerId: input.ownerId,
+					instanceId: source.id,
+					service: source.service,
+					connectionGeneration: source.connectionGeneration,
+					publicationRevision: source.publicationRevision,
+					observedAt: source.projection.observedAt,
+				})
+			: null;
 	return {
 		instanceId: source.id,
 		instanceName: source.label,
 		service: source.service,
 		providerStatus: source.projection,
 		retainedObservationCount: retained,
-		...(includeProviderTotals ? { providerTotal: providerTotal(source) } : {}),
+		...(includeTotal ? { providerTotal: total } : {}),
 	};
 }
 
@@ -447,7 +414,6 @@ function sourceStatusProjection(source: UnknownRecord, now: Date): ValidSource |
 		connectionGeneration: source.connectionGeneration,
 		status: currentStatus,
 		projection,
-		totalSnapshots: source.cacheRefreshStatuses,
 		publicationRevision,
 		retentionEpoch,
 		rowAuthority: authority,
@@ -493,9 +459,7 @@ async function readInTransaction(
 		where: sourceWhere(input.ownerId),
 		orderBy: { id: "asc" },
 		take: HISTORY_SOURCE_MAX_COUNT + 1,
-		select: input.query.includeProviderTotals
-			? { ...SOURCE_SELECT, cacheRefreshStatuses: TOTAL_SELECT }
-			: SOURCE_SELECT,
+		select: SOURCE_SELECT,
 	});
 	if (!Array.isArray(rawSources) || rawSources.length > HISTORY_SOURCE_MAX_COUNT)
 		return { kind: "unavailable" };
@@ -532,9 +496,7 @@ async function readInTransaction(
 	}
 
 	const authorizedSources = sources.filter((source) => source.rowAuthority === "positive");
-	const catalog = sources.map((source) =>
-		sourceProjection(source, input.query.includeProviderTotals === true),
-	);
+	const catalog = sources.map((source) => sourceProjection(source, input));
 	if (catalog.some((source) => source === null)) return { kind: "unavailable" };
 	if (authorizedSources.length === 0) {
 		const response: HistoryResponseV2 = {
