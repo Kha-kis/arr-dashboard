@@ -1,13 +1,16 @@
 import type { PulseItem, PulseResponse } from "@arr/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
 import { POLLING_FAST, POLLING_REALTIME } from "../../../../lib/polling-intervals";
 import { pulseKeys } from "../../../../lib/query-keys";
 import { NeedsAttentionPanel } from "../../../dashboard/components/needs-attention-panel";
 
-const post = vi.fn<() => Response>();
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+
+const post = vi.fn<() => Response | Promise<Response>>();
 const get = vi.fn<() => Response | Promise<Response>>();
 
 function feed(items: PulseItem[]): PulseResponse {
@@ -98,25 +101,49 @@ it.each(["jellyfin", "jellyfin_episode"] as const)(
 	},
 );
 
-it("waits for a slow first read before rechecking a stale warning", async () => {
+it("waits for the POST to confirm the refresh before acknowledging it or reading status", async () => {
+	renderWarning("jellyfin");
+	const receipt = Promise.withResolvers<Response>();
+	post.mockReturnValueOnce(receipt.promise);
+	await clickRetry();
+	expect(post).toHaveBeenCalledTimes(1);
+	expect(screen.getByRole("button", { name: "Retry refresh" })).toBeDisabled();
+	expect(screen.queryByText("Refresh requested")).toBeNull();
+	expect(toast.success).not.toHaveBeenCalled();
+	expect(get).not.toHaveBeenCalled();
+
+	await act(async () => {
+		receipt.resolve(Response.json({ status: "ok" }));
+		await vi.advanceTimersByTimeAsync(1);
+	});
+	expect(screen.getByRole("button", { name: "Refresh requested" })).toBeDisabled();
+	expect(toast.success).toHaveBeenCalledTimes(1);
+	expect(get).toHaveBeenCalledTimes(1);
+	expect(post).toHaveBeenCalledTimes(1);
+});
+
+it("waits five seconds after a slow first read before rechecking a stale warning", async () => {
 	const item = renderWarning("jellyfin_episode");
-	get.mockImplementationOnce(
-		() =>
-			new Promise<Response>((resolve) => {
-				setTimeout(() => resolve(Response.json(feed([item]))), POLLING_FAST + 2_000);
-			}),
-	);
+	const first = Promise.withResolvers<Response>();
+	get.mockReturnValueOnce(first.promise);
 	await clickRetry();
 	expect(screen.getByRole("button", { name: "Refresh requested" })).toBeDisabled();
-	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1_000));
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 2_000));
 	expect(get).toHaveBeenCalledTimes(1);
 	expect(screen.getByRole("button", { name: "Refresh requested" })).toBeDisabled();
 
 	get.mockImplementation(() => Response.json(feed([])));
-	await act(() => vi.advanceTimersByTimeAsync(1_010));
-	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1));
-	expect(screen.getByText("No actionable items right now")).toBeVisible();
+	await act(async () => {
+		first.resolve(Response.json(feed([item])));
+		await vi.advanceTimersByTimeAsync(0);
+	});
+	expect(get).toHaveBeenCalledTimes(1);
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST - 1));
+	expect(get).toHaveBeenCalledTimes(1);
+	await act(() => vi.advanceTimersByTimeAsync(1));
 	expect(get).toHaveBeenCalledTimes(2);
+	await act(() => vi.advanceTimersByTimeAsync(1));
+	expect(screen.getByText("No actionable items right now")).toBeVisible();
 	expect(post).toHaveBeenCalledTimes(1);
 });
 
