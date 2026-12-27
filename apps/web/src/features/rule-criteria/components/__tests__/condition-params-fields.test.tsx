@@ -64,6 +64,84 @@ function renderFields(
 	return onParamsChange;
 }
 
+describe("Watched By selectors", () => {
+	beforeEach(() => {
+		localStorage.setItem("arr-dashboard-incognito-mode", "false");
+	});
+
+	it("distinguishes current Plex history with no viewers from incomplete coverage", () => {
+		const plex = { ...fieldOptions, hasPlex: true };
+		renderFields("plex_watched_by", undefined, {
+			...plex,
+			plexEvidence: {
+				publicationLevel: "authoritative",
+				completeness: "complete",
+				reasonCodes: [],
+			},
+		});
+		expect(screen.getByText(/no viewers in the current Plex watch history/i)).toBeInTheDocument();
+		renderFields("plex_watched_by", undefined, {
+			...plex,
+			plexEvidence: { publicationLevel: "positive-only", completeness: "partial", reasonCodes: [] },
+		});
+		expect(screen.getByText(/Plex users are unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByText(/no viewers|sync your library first/i)).not.toBeInTheDocument();
+	});
+
+	it("masks distinct Plex viewers with colliding aliases and submits only the chosen raw name", () => {
+		localStorage.setItem("arr-dashboard-incognito-mode", "true");
+		const onChange = renderFields("plex_watched_by", undefined, {
+			...fieldOptions,
+			hasPlex: true,
+			plexUsers: ["ViewerAB", "ViewerBA"],
+			plexEvidence: {
+				publicationLevel: "authoritative",
+				completeness: "complete",
+				reasonCodes: [],
+			},
+		});
+		const [first, second] = screen.getAllByRole("checkbox");
+		expect(screen.queryByText(/ViewerAB|ViewerBA/)).not.toBeInTheDocument();
+		expect(first!.closest("label")!.textContent).not.toEqual(second!.closest("label")!.textContent);
+		fireEvent.click(second!);
+		expect(onChange).toHaveBeenCalledWith({ operator: "includes_any", userNames: ["ViewerBA"] });
+	});
+
+	it("shows no empty hint while loading and distinguishes a failed options read", () => {
+		const fields = (loading: boolean) => (
+			<IncognitoProvider>
+				<ConditionParamsFields
+					ruleType="plex_watched_by"
+					params={getDefaultConditionParams("plex_watched_by")}
+					onParamsChange={vi.fn()}
+					fieldOptions={undefined}
+					fieldOptionsLoading={loading}
+					inputClass="input"
+					labelClass="label"
+				/>
+			</IncognitoProvider>
+		);
+		const { rerender } = render(fields(true));
+		expect(
+			screen.queryByText(/unavailable|load Plex users|sync your library/i),
+		).not.toBeInTheDocument();
+		rerender(fields(false));
+		expect(screen.getByText(/load Plex users/i)).toBeInTheDocument();
+	});
+
+	it("keeps the saved Tautulli users when only positive watch counts are supported", () => {
+		const onChange = renderFields(
+			"tautulli_watched_by",
+			{ operator: "includes_any", userNames: ["SavedViewer"] },
+			{ ...fieldOptions, hasTautulliPositiveWatchCount: true },
+		);
+		expect(screen.getByText(/Tautulli watch history by user is unavailable/i)).toBeInTheDocument();
+		expect(screen.queryByText(/sync your library first/i)).not.toBeInTheDocument();
+		expect(screen.getByText("1 selected")).toBeInTheDocument();
+		expect(onChange).not.toHaveBeenCalled();
+	});
+});
+
 describe("ConditionParamsFields Jellyfin composite conditions", () => {
 	beforeEach(() => {
 		localStorage.setItem("arr-dashboard-incognito-mode", "false");

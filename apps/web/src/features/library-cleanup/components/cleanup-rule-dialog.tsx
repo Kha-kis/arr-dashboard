@@ -47,6 +47,10 @@ import {
 } from "../../rule-criteria/components/condition-params-fields";
 import { MultiSelectField } from "../../rule-criteria/components/multi-select-field";
 import {
+	tautulliWatchedByHint,
+	WatchedByUsersField,
+} from "../../rule-criteria/components/watched-by-users-field";
+import {
 	type BuildParamsState,
 	buildParams as buildParamsPure,
 	splitCsv,
@@ -1722,9 +1726,15 @@ export function CleanupRuleDialog({
 		}
 	};
 
+	const missingWatchedByUsers =
+		targetScope === "series" &&
+		!isComposite &&
+		((ruleType === "plex_watched_by" && selectedPlexUsers.length === 0) ||
+			(ruleType === "tautulli_watched_by" && selectedTautulliUsers.length === 0));
+
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
-		if (imdbInstanceScopeError) return;
+		if (imdbInstanceScopeError || missingWatchedByUsers) return;
 		const isEpisodeScope = targetScope === "episode";
 		if (!isEpisodeScope && isComposite && conditions.length === 0) {
 			setCompositeError("Composite rules must have at least one condition");
@@ -2394,6 +2404,11 @@ export function CleanupRuleDialog({
 																</button>
 															);
 														})}
+														{cat.id === "tautulli" && positiveTautulliOnly && (
+															<p className="col-span-2 text-xs text-muted-foreground">
+																{tautulliWatchedByHint(fieldOptions)}
+															</p>
+														)}
 													</div>
 												)}
 											</div>
@@ -2760,7 +2775,7 @@ export function CleanupRuleDialog({
 						</button>
 						<button
 							type="submit"
-							disabled={!name.trim() || isSaving}
+							disabled={!name.trim() || isSaving || missingWatchedByUsers}
 							className="inline-flex items-center rounded-lg px-4 py-2 text-sm font-medium text-white transition-all duration-200 disabled:opacity-50"
 							style={{
 								background: `linear-gradient(135deg, ${gradient.from}, ${gradient.to})`,
@@ -3754,18 +3769,15 @@ function ParamsFields(props: ParamsFieldsProps) {
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Tautulli Users"
-						options={fieldOptions?.tautulliUsers ?? []}
+					<WatchedByUsersField
+						provider="Tautulli"
+						fieldOptions={fieldOptions}
 						selected={selectedTautulliUsers}
 						onChange={setSelectedTautulliUsers}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Tautulli users have watched them.
-					</p>
 				</div>
 			);
 
@@ -3905,18 +3917,15 @@ function ParamsFields(props: ParamsFieldsProps) {
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Plex Users"
-						options={fieldOptions?.plexUsers ?? []}
+					<WatchedByUsersField
+						provider="Plex"
+						fieldOptions={fieldOptions}
 						selected={selectedPlexUsers}
 						onChange={setSelectedPlexUsers}
 						loading={fieldOptionsLoading}
 						inputClass={inputClass}
 						labelClass={labelClass}
 					/>
-					<p className="text-xs text-muted-foreground">
-						Flag items based on which Plex users have watched them.
-					</p>
 				</div>
 			);
 

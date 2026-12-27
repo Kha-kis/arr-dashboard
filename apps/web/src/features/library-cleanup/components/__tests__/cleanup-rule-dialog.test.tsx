@@ -186,6 +186,90 @@ describe("CleanupRuleDialog", () => {
 		mockFieldOptions.hasTautulliPositiveWatchCount = false;
 		mockFieldOptions.hasJellyfin = false;
 		mockFieldOptions.plexEvidence = undefined;
+		mockFieldOptions.plexUsers = [];
+	});
+
+	describe("Watched By selectors", () => {
+		function choosePlex() {
+			fireEvent.change(screen.getByPlaceholderText("e.g., Old low-rated movies"), {
+				target: { value: "Plex viewers" },
+			});
+			fireEvent.click(screen.getByRole("button", { name: "Plex Integration" }));
+			fireEvent.click(screen.getByText("Plex: Watched By"));
+		}
+
+		it("preserves a saved Tautulli condition without a sync prompt or Plex substitution", async () => {
+			mockFieldOptions.hasTautulliPositiveWatchCount = true;
+			mockFieldOptions.hasPlex = true;
+			mockFieldOptions.plexUsers = ["PlexViewer"];
+			mockFieldOptions.plexEvidence = {
+				publicationLevel: "authoritative",
+				completeness: "complete",
+				reasonCodes: [],
+			};
+			const parameters = { operator: "excludes_all", userNames: ["SavedViewer"] };
+			const editRule = makeEditRule({ ruleType: "tautulli_watched_by", parameters });
+			const onSave = vi.fn();
+			renderDialog({ editRule, onSave });
+
+			expect(await screen.findByText("Tautulli Users")).toBeInTheDocument();
+			expect(
+				screen.getByText(/Tautulli watch history by user is unavailable/i),
+			).toBeInTheDocument();
+			expect(screen.queryByText(/sync your library first/i)).not.toBeInTheDocument();
+			expect(screen.queryByText("PlexViewer")).not.toBeInTheDocument();
+			expect(onSave).not.toHaveBeenCalled();
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+			expect(onSave.mock.calls[0]![0]).toMatchObject({
+				ruleType: "tautulli_watched_by",
+				parameters,
+			});
+		});
+
+		it("saves only the selected Plex viewer when Tautulli has no user history", async () => {
+			mockFieldOptions.hasTautulliPositiveWatchCount = true;
+			mockFieldOptions.hasPlex = true;
+			mockFieldOptions.plexUsers = ["PlexViewer", "OtherViewer"];
+			mockFieldOptions.plexEvidence = {
+				publicationLevel: "authoritative",
+				completeness: "complete",
+				reasonCodes: [],
+			};
+			const onSave = vi.fn();
+			renderDialog({ onSave });
+			fireEvent.click(screen.getByRole("button", { name: "Tautulli Integration" }));
+			expect(screen.queryByText("Tautulli: Watched By")).not.toBeInTheDocument();
+			expect(screen.getByText(/choose Plex: Watched By/i)).toBeInTheDocument();
+			choosePlex();
+			fireEvent.click(screen.getByRole("checkbox", { name: "PlexViewer" }));
+			fireEvent.click(screen.getByRole("button", { name: "Add Rule" }));
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+			expect(onSave.mock.calls[0]![0]).toMatchObject({
+				ruleType: "plex_watched_by",
+				parameters: { operator: "includes_any", userNames: ["PlexViewer"] },
+			});
+		});
+
+		it("does not report an empty library or submit an empty user list during a failed Plex refresh", () => {
+			mockFieldOptions.hasPlex = true;
+			mockFieldOptions.plexEvidence = {
+				publicationLevel: "unavailable",
+				completeness: "unknown",
+				availability: "last-known",
+				attemptState: "error",
+				reasonCodes: ["latest_attempt_failed"],
+			};
+			const onSave = vi.fn();
+			renderDialog({ onSave });
+			choosePlex();
+			const add = screen.getByRole("button", { name: "Add Rule" });
+			fireEvent.submit(add.closest("form")!);
+			expect(onSave).not.toHaveBeenCalled();
+			expect(add).toBeDisabled();
+			expect(screen.getByText(/Plex users are unavailable/i)).toBeInTheDocument();
+			expect(screen.queryByText(/sync your library first/i)).not.toBeInTheDocument();
+		});
 	});
 
 	// ================================================================
@@ -238,6 +322,10 @@ describe("CleanupRuleDialog", () => {
 			renderDialog();
 
 			fireEvent.click(screen.getByRole("button", { name: "Tautulli Integration" }));
+			expect(
+				screen.getByText(/Tautulli watch history by user is unavailable/i),
+			).toBeInTheDocument();
+			expect(screen.queryByText(/choose Plex: Watched By/i)).not.toBeInTheDocument();
 			fireEvent.click(screen.getByText("Tautulli: Watch Count"));
 
 			const operator = screen.getByLabelText("Operator");
