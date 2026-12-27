@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "../../prisma.js";
 import { evaluateProviderCoverageReceipt } from "../../provider-observation/coverage-receipt.js";
 import { projectProviderObservationStatus } from "../../provider-observation/status-projection.js";
+import { readOwnedJellyfinCacheHealthSources } from "../jellyfin-cache-health.js";
 import {
 	readOwnedJellyfinEpisodeDisplaySources,
 	readOwnedJellyfinLibraryAndEpisodeDisplaySources,
@@ -815,6 +816,36 @@ describe("generation-scoped episode display freshness", () => {
 			},
 			mutationAvailable: false,
 			authority: null,
+		});
+	});
+
+	it("retains partial episode observations when both the publication and its parent age out", async () => {
+		const f = fixture();
+		const sources = await readOwnedJellyfinCacheHealthSources({
+			prisma: f.prisma as unknown as JellyfinEvidencePrisma,
+			userId: "owner-1",
+			instances: [{ ...f.instance, label: "Media", createdAt: publishedAt }],
+			now: new Date("2026-09-02T12:20:00.000Z"),
+			maxAgeMs,
+		});
+		const episode = sources.find(({ item }) => item.cacheType === "jellyfin_episode");
+		expect(episode?.item).toMatchObject({
+			lastRefreshedAt: publishedAt.toISOString(),
+			isStale: true,
+			itemCount: null,
+			observedItemCount: 2,
+		});
+		expect(episode?.item.providerStatus?.sources[0]?.status).toMatchObject({
+			availability: "last-known",
+			evidence: "positive-only",
+			latestAttempt: "successful",
+			reasonCodes: expect.arrayContaining([
+				"positive-only",
+				"coverage-incomplete",
+				"publication-stale",
+				"publication-superseded",
+			]),
+			domains: [{ domain: "episode-inventory", availability: "last-known" }],
 		});
 	});
 

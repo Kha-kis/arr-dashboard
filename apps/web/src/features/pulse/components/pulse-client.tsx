@@ -114,7 +114,7 @@ function PulseItemRow({
 		<div
 			id={item.id}
 			data-pulse-item-id={item.id}
-			className="flex items-start gap-3 rounded-lg border border-border/30 bg-card/20 px-4 py-3 transition-colors hover:bg-card/40 animate-in fade-in slide-in-from-bottom-2 scroll-mt-24"
+			className="flex flex-wrap items-start gap-3 rounded-lg border border-border/30 bg-card/20 px-4 py-3 transition-colors hover:bg-card/40 animate-in fade-in slide-in-from-bottom-2 scroll-mt-24 sm:flex-nowrap"
 			style={{
 				animationDelay: `${index * 30}ms`,
 				animationFillMode: "backwards",
@@ -130,9 +130,9 @@ function PulseItemRow({
 				<CategoryIcon className="h-4 w-4" />
 			</div>
 
-			<div className="min-w-0 flex-1">
+			<div className="min-w-0 flex-1 max-sm:basis-3/4 wrap-anywhere">
 				<p className="text-sm font-medium text-foreground">{title}</p>
-				{detail && <p className="mt-0.5 text-xs text-muted-foreground line-clamp-2">{detail}</p>}
+				{detail && <p className="mt-0.5 text-xs text-muted-foreground sm:line-clamp-2">{detail}</p>}
 				<p className="mt-1 text-xs text-muted-foreground/80">
 					{formattedTimestamp ? (
 						<time dateTime={item.timestamp}>Timestamp: {formattedTimestamp}</time>

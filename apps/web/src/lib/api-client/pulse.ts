@@ -1,5 +1,5 @@
 import type { PulseAction, PulseResponse } from "@arr/shared";
-import { apiRequest } from "./base";
+import { apiRequest, InvalidSuccessResponseError } from "./base";
 
 export interface FetchPulseParams {
 	attentionOnly?: boolean;
@@ -15,6 +15,13 @@ export interface PulseActionResponse {
 	detail?: string;
 }
 
+export function isJellyfinCacheRefresh(action: PulseAction) {
+	return (
+		action.kind === "cache.refresh" &&
+		(action.target.cacheType === "jellyfin" || action.target.cacheType === "jellyfin_episode")
+	);
+}
+
 /**
  * Dispatch an operator action for a Pulse signal.
  *
@@ -27,7 +34,14 @@ export async function dispatchPulseAction(
 	signalId: string,
 	action: PulseAction,
 ): Promise<PulseActionResponse> {
-	return apiRequest<PulseActionResponse>(`/api/pulse/${encodeURIComponent(signalId)}/action`, {
-		json: action,
-	});
+	const verifyRefresh = isJellyfinCacheRefresh(action);
+	const result = await apiRequest<PulseActionResponse>(
+		`/api/pulse/${encodeURIComponent(signalId)}/action`,
+		{
+			json: action,
+			...(verifyRefresh && { expectedSuccessStatus: 200, requireJsonSuccess: true }),
+		},
+	);
+	if (verifyRefresh && result?.status !== "ok") throw new InvalidSuccessResponseError();
+	return result;
 }
