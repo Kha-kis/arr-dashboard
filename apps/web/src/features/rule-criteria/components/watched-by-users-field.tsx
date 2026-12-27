@@ -19,7 +19,7 @@ export function tautulliWatchedByHint(fields?: CleanupFieldOptionsResponse) {
 	return fields?.hasPlex &&
 		isCurrentAuthoritativePlexEvidence(fields.plexEvidence) &&
 		fields.plexUsers.length > 0
-		? "Tautulli watch history by user is unavailable. To use Plex history, choose Plex: Watched By in a separate rule."
+		? "Tautulli watch history by user is unavailable. For Plex history, choose Plex: Watched By and review all conditions before saving."
 		: "Tautulli watch history by user is unavailable. A library sync won’t enable this condition.";
 }
 

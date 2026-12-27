@@ -93,7 +93,7 @@ describe("Watched By selectors", () => {
 		const onChange = renderFields("plex_watched_by", undefined, {
 			...fieldOptions,
 			hasPlex: true,
-			plexUsers: ["ViewerAB", "ViewerBA"],
+			plexUsers: ["ViewerAB", "ViewerBA", "Guest3", "Guest4", "Guest5", "Guest6", "Guest7"],
 			plexEvidence: {
 				publicationLevel: "authoritative",
 				completeness: "complete",
@@ -102,8 +102,14 @@ describe("Watched By selectors", () => {
 		});
 		const [first, second] = screen.getAllByRole("checkbox");
 		expect(screen.queryByText(/ViewerAB|ViewerBA/)).not.toBeInTheDocument();
-		expect(first!.closest("label")!.textContent).not.toEqual(second!.closest("label")!.textContent);
-		fireEvent.click(second!);
+		const secondAlias = second!.closest("label")!.textContent;
+		expect(first!.closest("label")!.textContent).not.toEqual(secondAlias);
+		const filter = screen.getByPlaceholderText("Filter plex users...");
+		fireEvent.change(filter, { target: { value: "Viewer" } });
+		expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+		fireEvent.change(filter, { target: { value: secondAlias } });
+		expect(screen.getByRole("checkbox")).toHaveAccessibleName(secondAlias!);
+		fireEvent.click(screen.getByRole("button", { name: "Select all visible" }));
 		expect(onChange).toHaveBeenCalledWith({ operator: "includes_any", userNames: ["ViewerBA"] });
 	});
 

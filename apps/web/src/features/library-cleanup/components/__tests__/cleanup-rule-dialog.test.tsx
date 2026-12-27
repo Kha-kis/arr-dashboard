@@ -190,6 +190,17 @@ describe("CleanupRuleDialog", () => {
 	});
 
 	describe("Watched By selectors", () => {
+		function setCurrentPlexViewers() {
+			mockFieldOptions.hasTautulliPositiveWatchCount = true;
+			mockFieldOptions.hasPlex = true;
+			mockFieldOptions.plexUsers = ["PlexViewer", "OtherViewer"];
+			mockFieldOptions.plexEvidence = {
+				publicationLevel: "authoritative",
+				completeness: "complete",
+				reasonCodes: [],
+			};
+		}
+
 		function choosePlex() {
 			fireEvent.change(screen.getByPlaceholderText("e.g., Old low-rated movies"), {
 				target: { value: "Plex viewers" },
@@ -199,14 +210,7 @@ describe("CleanupRuleDialog", () => {
 		}
 
 		it("preserves a saved Tautulli condition without a sync prompt or Plex substitution", async () => {
-			mockFieldOptions.hasTautulliPositiveWatchCount = true;
-			mockFieldOptions.hasPlex = true;
-			mockFieldOptions.plexUsers = ["PlexViewer"];
-			mockFieldOptions.plexEvidence = {
-				publicationLevel: "authoritative",
-				completeness: "complete",
-				reasonCodes: [],
-			};
+			setCurrentPlexViewers();
 			const parameters = { operator: "excludes_all", userNames: ["SavedViewer"] };
 			const editRule = makeEditRule({ ruleType: "tautulli_watched_by", parameters });
 			const onSave = vi.fn();
@@ -227,15 +231,51 @@ describe("CleanupRuleDialog", () => {
 			});
 		});
 
+		it("keeps the other conditions when changing one saved viewer condition to Plex", async () => {
+			setCurrentPlexViewers();
+			const age = { ruleType: "age", parameters: { operator: "older_than", days: 90 } } as const;
+			const editRule = makeEditRule({
+				ruleType: "composite",
+				operator: "AND",
+				parameters: {},
+				conditions: [
+					age,
+					{
+						ruleType: "tautulli_watched_by",
+						parameters: { operator: "excludes_all", userNames: ["SavedViewer"] },
+					},
+				],
+			});
+			const onSave = vi.fn();
+			renderDialog({ editRule, onSave });
+			expect(screen.getByText(/choose Plex: Watched By/i)).not.toHaveTextContent(/separate rule/i);
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+			expect(onSave.mock.calls[0]![0]).toMatchObject({
+				operator: "AND",
+				conditions: editRule.conditions,
+			});
+
+			fireEvent.change(screen.getAllByLabelText("Condition type")[1]!, {
+				target: { value: "plex_watched_by" },
+			});
+			fireEvent.click(screen.getByRole("checkbox", { name: "PlexViewer" }));
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+			expect(onSave.mock.calls[1]![0]).toMatchObject({
+				operator: "AND",
+				conditions: [
+					age,
+					{
+						ruleType: "plex_watched_by",
+						parameters: { operator: "includes_any", userNames: ["PlexViewer"] },
+					},
+				],
+			});
+		});
+
 		it("saves only the selected Plex viewer when Tautulli has no user history", async () => {
-			mockFieldOptions.hasTautulliPositiveWatchCount = true;
-			mockFieldOptions.hasPlex = true;
-			mockFieldOptions.plexUsers = ["PlexViewer", "OtherViewer"];
-			mockFieldOptions.plexEvidence = {
-				publicationLevel: "authoritative",
-				completeness: "complete",
-				reasonCodes: [],
-			};
+			setCurrentPlexViewers();
 			const onSave = vi.fn();
 			renderDialog({ onSave });
 			fireEvent.click(screen.getByRole("button", { name: "Tautulli Integration" }));
