@@ -814,8 +814,8 @@ function projectJellyfinPulseItem(
 				suffix: "cache is out of date",
 				detail:
 					status.evidence === "complete"
-						? "Previous episode results are still available."
-						: "Some episode results are still available. Coverage is incomplete.",
+						? "The last saved episode scan had complete coverage."
+						: "The last saved episode scan had incomplete coverage.",
 			};
 		} else if (
 			status.evidence === "complete" &&

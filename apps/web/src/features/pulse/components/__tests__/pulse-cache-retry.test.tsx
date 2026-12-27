@@ -8,7 +8,7 @@ import { pulseKeys } from "../../../../lib/query-keys";
 import { NeedsAttentionPanel } from "../../../dashboard/components/needs-attention-panel";
 
 const post = vi.fn<() => Response>();
-const get = vi.fn<() => Response>();
+const get = vi.fn<() => Response | Promise<Response>>();
 
 function feed(items: PulseItem[]): PulseResponse {
 	return {
@@ -97,6 +97,27 @@ it.each(["jellyfin", "jellyfin_episode"] as const)(
 		expect(post).toHaveBeenCalledTimes(1);
 	},
 );
+
+it("waits for a slow first read before rechecking a stale warning", async () => {
+	const item = renderWarning("jellyfin_episode");
+	get.mockImplementationOnce(
+		() =>
+			new Promise<Response>((resolve) => {
+				setTimeout(() => resolve(Response.json(feed([item]))), POLLING_FAST + 2_000);
+			}),
+	);
+	await clickRetry();
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1_000));
+	expect(get).toHaveBeenCalledTimes(1);
+	expect(screen.getByRole("button")).toBeDisabled();
+
+	get.mockImplementation(() => Response.json(feed([])));
+	await act(() => vi.advanceTimersByTimeAsync(1_010));
+	await act(() => vi.advanceTimersByTimeAsync(POLLING_FAST + 1));
+	expect(screen.getByText("No actionable items right now")).toBeVisible();
+	expect(get).toHaveBeenCalledTimes(2);
+	expect(post).toHaveBeenCalledTimes(1);
+});
 
 it("keeps the warning and returns control after one follow-up when a refresh still fails", async () => {
 	renderWarning("jellyfin_episode");

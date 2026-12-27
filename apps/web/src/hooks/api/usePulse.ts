@@ -52,9 +52,9 @@ export const usePulseActionMutation = () => {
 
 	const mutation = useMutation<PulseActionResponse, Error, PulseActionVariables>({
 		mutationFn: ({ signalId, action }) => dispatchPulseAction(signalId, action),
-		onSuccess: (_result, { action }) => {
+		onSuccess: async (_result, { action }) => {
 			// The Pulse prefix already covers the dashboard attention query.
-			queryClient.invalidateQueries({ queryKey: pulseKeys.all });
+			const initialRead = queryClient.invalidateQueries({ queryKey: pulseKeys.all });
 
 			// Domain-specific invalidation so status widgets update in-place.
 			switch (action.kind) {
@@ -67,12 +67,16 @@ export const usePulseActionMutation = () => {
 					toast.success(successCopyForAction(action));
 					break;
 				case "cache.refresh":
+					toast.success(successCopyForAction(action));
 					// Jellyfin has its own cache-health endpoint and query
 					// namespace. Plex and Tautulli share the Plex cache-health
 					// endpoint, while their downstream widgets use separate
 					// domain roots.
 					if (isJellyfinCacheRefresh(action)) {
 						queryClient.invalidateQueries({ queryKey: jellyfinKeys.all });
+						// Start the follow-up delay after this read settles. Otherwise a
+						// slow GET can still be in flight and absorb the second read.
+						await initialRead;
 					} else if (
 						action.target.cacheType === "plex" ||
 						action.target.cacheType === "plex_episode"
@@ -83,7 +87,6 @@ export const usePulseActionMutation = () => {
 						queryClient.invalidateQueries({ queryKey: plexKeys.cacheHealth() });
 						queryClient.invalidateQueries({ queryKey: tautulliKeys.all });
 					}
-					toast.success(successCopyForAction(action));
 					break;
 				case "queue.retry":
 					// Drop the whole dashboard queue key — the retried item's

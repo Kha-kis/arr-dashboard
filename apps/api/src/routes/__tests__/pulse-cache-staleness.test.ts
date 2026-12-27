@@ -501,7 +501,7 @@ describe("GET /pulse — cache.refresh action emission", () => {
 		expect(episode).toMatchObject({
 			severity: "warning",
 			title: "Home Jellyfin: Jellyfin episodes cache is out of date",
-			detail: "Previous episode results are still available.",
+			detail: "The last saved episode scan had complete coverage.",
 		});
 		expect(episode.action).toBeUndefined();
 		expect(second.items.find((item: { id: string }) => item.id === library.id)).toMatchObject({
@@ -549,11 +549,12 @@ describe("GET /pulse — cache.refresh action emission", () => {
 	);
 
 	it.each([
-		["jellyfin_episode", "Jellyfin episodes"],
-		["emby_episode", "Emby episodes"],
+		["jellyfin_episode", "Jellyfin episodes", 0],
+		["jellyfin_episode", "Jellyfin episodes", 2],
+		["emby_episode", "Emby episodes", undefined],
 	] as const)(
-		"keeps stale partial %s observations distinct from missing evidence in both feeds",
-		async (cacheType, label) => {
+		"distinguishes a stale %s scan (%s, observed %s) from missing evidence in both feeds",
+		async (cacheType, label, observedItemCount) => {
 			cacheStatuses = [];
 			const source = makeHealthSource({
 				cacheType,
@@ -581,13 +582,15 @@ describe("GET /pulse — cache.refresh action emission", () => {
 					],
 				},
 			});
-			evidenceMocks.readOwnedJellyfinCacheHealthSources.mockResolvedValueOnce([source]);
+			evidenceMocks.readOwnedJellyfinCacheHealthSources.mockResolvedValueOnce([
+				{ ...source, item: { ...source.item, observedItemCount } },
+			]);
 			for (const path of ["/pulse", "/pulse?attentionOnly=true"]) {
 				const { items } = (await injectAuthenticated("GET", path)).json();
 				const row = items.find((item: { id: string }) => item.id.endsWith(cacheType));
 				expect(row).toMatchObject({
 					title: `Media: ${label} cache is out of date`,
-					detail: "Some episode results are still available. Coverage is incomplete.",
+					detail: "The last saved episode scan had incomplete coverage.",
 					severity: "warning",
 					timestamp: "2026-09-01T00:00:00.000Z",
 					actionUrl: "/settings",
