@@ -7,6 +7,7 @@ import { MultiSelectField } from "./multi-select-field";
 
 interface WatchedByUsersFieldProps {
 	provider: "Plex" | "Tautulli";
+	fixedRuleType?: boolean;
 	fieldOptions: CleanupFieldOptionsResponse | undefined;
 	selected: string[];
 	onChange: (values: string[]) => void;
@@ -23,17 +24,26 @@ export function tautulliWatchedByHint(fields?: CleanupFieldOptionsResponse) {
 		: "Tautulli watch history by user is unavailable. A library sync won’t enable this condition.";
 }
 
-function getViewerOptions(provider: "Plex" | "Tautulli", fields?: CleanupFieldOptionsResponse) {
+function getViewerOptions(
+	provider: "Plex" | "Tautulli",
+	fields: CleanupFieldOptionsResponse | undefined,
+	fixedRuleType: boolean,
+) {
 	if (!fields) {
 		return {
 			users: [],
-			emptyMessage: `Couldn’t load ${provider} users. Reopen the editor to try again.`,
+			emptyMessage: `Couldn’t load ${provider} users. Reload the page to try again. Unsaved changes will be lost.`,
 		};
 	}
 	if (provider === "Tautulli") {
 		// A positive watch count cannot identify who watched an item.
 		if (!fields.hasTautulli) {
-			return { users: [], emptyMessage: tautulliWatchedByHint(fields) };
+			return {
+				users: [],
+				emptyMessage: fixedRuleType
+					? "Tautulli watch history by user is unavailable. This saved rule can’t switch providers. Cancel to keep it unchanged."
+					: tautulliWatchedByHint(fields),
+			};
 		}
 		return {
 			users: fields.tautulliUsers,
@@ -62,14 +72,24 @@ function getViewerOptions(provider: "Plex" | "Tautulli", fields?: CleanupFieldOp
 export function WatchedByUsersField({
 	provider,
 	fieldOptions,
+	fixedRuleType = false,
 	...props
 }: WatchedByUsersFieldProps) {
 	const [incognitoMode] = useIncognitoMode();
-	const { users, emptyMessage } = getViewerOptions(provider, fieldOptions);
+	const { users, emptyMessage } = getViewerOptions(provider, fieldOptions, fixedRuleType);
+	const available = new Set(users);
+	const unavailable = [...new Set(props.selected)].filter((user) => !available.has(user));
 	// Keep raw values for selection. Use the position before filtering to distinguish aliases.
 	const aliases = incognitoMode
-		? new Map(users.map((user, index) => [user, `${getLinuxUsername(user)} ${index + 1}`]))
+		? new Map(
+				[...users, ...unavailable].map((user, index) => [
+					user,
+					`${getLinuxUsername(user)} ${index + 1}`,
+				]),
+			)
 		: undefined;
+	const displayValue = (user: string) =>
+		aliases ? (aliases.get(user) ?? getLinuxUsername(user)) : user;
 	return (
 		<>
 			<MultiSelectField
@@ -77,9 +97,27 @@ export function WatchedByUsersField({
 				{...props}
 				label={`${provider} Users`}
 				options={users}
-				displayValue={aliases ? (user) => aliases.get(user) ?? getLinuxUsername(user) : undefined}
+				displayValue={displayValue}
 				emptyMessage={emptyMessage}
 			/>
+			{!props.loading && unavailable.length > 0 && (
+				<div className="space-y-1 text-xs">
+					<p className="text-muted-foreground">Saved viewers outside the current list</p>
+					<div className="flex flex-wrap gap-2">
+						{unavailable.map((user) => (
+							<button
+								key={user}
+								type="button"
+								className="max-w-full rounded-md border px-2 py-1 [overflow-wrap:anywhere] hover:bg-muted"
+								aria-label={`Remove ${displayValue(user)} from this condition`}
+								onClick={() => props.onChange(props.selected.filter((name) => name !== user))}
+							>
+								{displayValue(user)} <span aria-hidden="true">×</span>
+							</button>
+						))}
+					</div>
+				</div>
+			)}
 			{!props.loading && users.length > 0 && (
 				<p className="text-xs text-muted-foreground">
 					Select at least one {provider} user to match against watch history.

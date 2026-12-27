@@ -113,6 +113,33 @@ describe("Watched By selectors", () => {
 		expect(onChange).toHaveBeenCalledWith({ operator: "includes_any", userNames: ["ViewerBA"] });
 	});
 
+	it("masks saved viewers outside the available list and removes only the intended one", () => {
+		localStorage.setItem("arr-dashboard-incognito-mode", "true");
+		const onChange = renderFields(
+			"plex_watched_by",
+			{ operator: "excludes_all", userNames: ["ViewerAB", "ViewerBA", "Current"] },
+			{
+				...fieldOptions,
+				hasPlex: true,
+				plexUsers: ["Current"],
+				plexEvidence: {
+					publicationLevel: "authoritative",
+					completeness: "complete",
+					reasonCodes: [],
+				},
+			},
+		);
+		const removals = screen.getAllByRole("button", { name: /remove .* from this condition/i });
+		expect(removals).toHaveLength(2);
+		expect(removals[0]!.textContent).not.toEqual(removals[1]!.textContent);
+		expect(document.body.innerHTML).not.toMatch(/ViewerAB|ViewerBA|Current/);
+		fireEvent.click(removals[1]!);
+		expect(onChange).toHaveBeenCalledWith({
+			operator: "excludes_all",
+			userNames: ["ViewerAB", "Current"],
+		});
+	});
+
 	it("shows no empty hint while loading and distinguishes a failed options read", () => {
 		const fields = (loading: boolean) => (
 			<IncognitoProvider>

@@ -70,8 +70,12 @@ const mockServicesQueryState: {
 	isError: false,
 };
 
+let fieldOptionsFailed = false;
 vi.mock("@/hooks/api/useLibraryCleanup", () => ({
-	useCleanupFieldOptions: () => ({ data: mockFieldOptions, isLoading: false }),
+	useCleanupFieldOptions: () => ({
+		data: fieldOptionsFailed ? undefined : mockFieldOptions,
+		isLoading: false,
+	}),
 }));
 
 vi.mock("@/hooks/api/useServicesQuery", () => ({
@@ -182,6 +186,7 @@ describe("CleanupRuleDialog", () => {
 		mockServicesQueryState.isFetching = false;
 		mockServicesQueryState.isError = false;
 		mockFieldOptions.hasPlex = false;
+		fieldOptionsFailed = false;
 		mockFieldOptions.hasTautulli = false;
 		mockFieldOptions.hasTautulliPositiveWatchCount = false;
 		mockFieldOptions.hasJellyfin = false;
@@ -217,6 +222,8 @@ describe("CleanupRuleDialog", () => {
 			renderDialog({ editRule, onSave });
 
 			expect(await screen.findByText("Tautulli Users")).toBeInTheDocument();
+			expect(screen.getByText(/this saved rule can’t switch providers/i)).toBeInTheDocument();
+			expect(screen.queryByText(/choose Plex: Watched By/i)).not.toBeInTheDocument();
 			expect(
 				screen.getByText(/Tautulli watch history by user is unavailable/i),
 			).toBeInTheDocument();
@@ -229,6 +236,77 @@ describe("CleanupRuleDialog", () => {
 				ruleType: "tautulli_watched_by",
 				parameters,
 			});
+		});
+
+		it("points to a page reload when a failed options read persists after reopening", () => {
+			fieldOptionsFailed = true;
+			const props = {
+				editRule: makeEditRule({
+					ruleType: "plex_watched_by",
+					parameters: { operator: "includes_any", userNames: ["SavedViewer"] },
+				}),
+				onSave: vi.fn(),
+				onOpenChange: vi.fn(),
+				isSaving: false,
+			};
+			const { rerender } = renderDialog(props);
+			expect(screen.getByText(/couldn’t load Plex users/i)).toBeInTheDocument();
+			rerender(<CleanupRuleDialog {...props} open={false} />);
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(screen.getByText(/reload the page to try again/i)).toBeInTheDocument();
+			expect(props.onSave).not.toHaveBeenCalled();
+		});
+
+		it("shows a saved Plex viewer during a partial refresh without offering unverified names", async () => {
+			setCurrentPlexViewers();
+			mockFieldOptions.plexEvidence = {
+				publicationLevel: "positive-only",
+				completeness: "partial",
+				reasonCodes: [],
+			};
+			const parameters = { operator: "excludes_all", userNames: ["SavedViewer"] };
+			const onSave = vi.fn();
+			renderDialog({ editRule: makeEditRule({ ruleType: "plex_watched_by", parameters }), onSave });
+			expect(screen.getByText(/Plex users are unavailable/i)).toBeInTheDocument();
+			expect(screen.queryByText("PlexViewer")).not.toBeInTheDocument();
+			const remove = screen.getByRole("button", { name: "Remove SavedViewer from this condition" });
+			const save = screen.getByRole("button", { name: "Save Changes" });
+			fireEvent.click(save);
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+			expect(onSave.mock.calls[0]![0]).toMatchObject({ ruleType: "plex_watched_by", parameters });
+			fireEvent.click(remove);
+			expect(save).toBeDisabled();
+			expect(remove).not.toBeInTheDocument();
+			fireEvent.submit(save.closest("form")!);
+			expect(onSave).toHaveBeenCalledTimes(1);
+		});
+
+		it("disables Save when the last viewer is cleared in a combined rule", () => {
+			setCurrentPlexViewers();
+			const onSave = vi.fn();
+			renderDialog({
+				editRule: makeEditRule({
+					ruleType: "composite",
+					operator: "AND",
+					parameters: {},
+					conditions: [
+						{ ruleType: "age", parameters: { operator: "older_than", days: 90 } },
+						{
+							ruleType: "plex_watched_by",
+							parameters: { operator: "includes_any", userNames: ["PlexViewer"] },
+						},
+					],
+				}),
+				onSave,
+			});
+			const save = screen.getByRole("button", { name: "Save Changes" });
+			expect(save).toBeEnabled();
+			fireEvent.click(screen.getByRole("checkbox", { name: "PlexViewer" }));
+			fireEvent.submit(save.closest("form")!);
+			expect(onSave).not.toHaveBeenCalled();
+			expect(save).toBeDisabled();
+			fireEvent.click(screen.getByRole("checkbox", { name: "OtherViewer" }));
+			expect(save).toBeEnabled();
 		});
 
 		it("keeps the other conditions when changing one saved viewer condition to Plex", async () => {
@@ -256,10 +334,16 @@ describe("CleanupRuleDialog", () => {
 				conditions: editRule.conditions,
 			});
 
+			fireEvent.click(
+				screen.getByRole("button", { name: "Remove SavedViewer from this condition" }),
+			);
+			expect(screen.getByRole("button", { name: "Save Changes" })).toBeDisabled();
 			fireEvent.change(screen.getAllByLabelText("Condition type")[1]!, {
 				target: { value: "plex_watched_by" },
 			});
+			expect(screen.getByRole("button", { name: "Save Changes" })).toBeDisabled();
 			fireEvent.click(screen.getByRole("checkbox", { name: "PlexViewer" }));
+			expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
 			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
 			expect(onSave.mock.calls[1]![0]).toMatchObject({

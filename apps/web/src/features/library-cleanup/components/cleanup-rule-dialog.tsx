@@ -1102,10 +1102,11 @@ export function CleanupRuleDialog({
 	const [selectedPlexLibraries, setSelectedPlexLibraries] = useState<string[]>([]);
 	const [excludeTags, setExcludeTags] = useState<number[]>([]);
 	const [excludeTitles, setExcludeTitles] = useState("");
+	const compositeConditions = isComposite ? expressionConditions(conditions) : [];
 	const requiresRadarrRatings =
 		targetScope === "series" &&
 		(isComposite
-			? expressionConditions(conditions).some((condition) => condition.ruleType === "imdb_rating")
+			? compositeConditions.some((condition) => condition.ruleType === "imdb_rating")
 			: ruleType === "imdb_rating");
 	const imdbInstanceScopeError = !requiresRadarrRatings
 		? null
@@ -1728,9 +1729,15 @@ export function CleanupRuleDialog({
 
 	const missingWatchedByUsers =
 		targetScope === "series" &&
-		!isComposite &&
-		((ruleType === "plex_watched_by" && selectedPlexUsers.length === 0) ||
-			(ruleType === "tautulli_watched_by" && selectedTautulliUsers.length === 0));
+		(isComposite
+			? compositeConditions.some(
+					(condition) =>
+						(condition.ruleType === "plex_watched_by" ||
+							condition.ruleType === "tautulli_watched_by") &&
+						(!Array.isArray(condition.params.userNames) || condition.params.userNames.length === 0),
+				)
+			: (ruleType === "plex_watched_by" && selectedPlexUsers.length === 0) ||
+				(ruleType === "tautulli_watched_by" && selectedTautulliUsers.length === 0));
 
 	const handleSubmit = (e: React.FormEvent) => {
 		e.preventDefault();
@@ -1749,12 +1756,10 @@ export function CleanupRuleDialog({
 		}
 		// Validate composite conditions have required fields filled in
 		if (!isEpisodeScope && isComposite) {
-			for (const cond of expressionConditions(conditions)) {
+			for (const cond of compositeConditions) {
 				const p = cond.params;
 				if (
 					(cond.ruleType === "seerr_requested_by" ||
-						cond.ruleType === "plex_watched_by" ||
-						cond.ruleType === "tautulli_watched_by" ||
 						cond.ruleType === "jellyfin_watched_by" ||
 						cond.ruleType === "seerr_modified_by") &&
 					Array.isArray(p.userNames) &&
@@ -2428,6 +2433,7 @@ export function CleanupRuleDialog({
 							</div>
 							<ParamsFields
 								ruleType={ruleType}
+								fixedRuleType={isEdit}
 								targetScope={targetScope}
 								days={days}
 								setDays={setDays}
@@ -2807,6 +2813,7 @@ export function CleanupRuleDialog({
 
 interface ParamsFieldsProps {
 	ruleType: CleanupRuleType;
+	fixedRuleType: boolean;
 	targetScope: "series" | "episode";
 	days: number;
 	setDays: (v: number) => void;
@@ -3771,6 +3778,7 @@ function ParamsFields(props: ParamsFieldsProps) {
 					</label>
 					<WatchedByUsersField
 						provider="Tautulli"
+						fixedRuleType={props.fixedRuleType}
 						fieldOptions={fieldOptions}
 						selected={selectedTautulliUsers}
 						onChange={setSelectedTautulliUsers}
