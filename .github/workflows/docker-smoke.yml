@@ -370,7 +370,8 @@ jobs:
           rm -rf /tmp/test-* 2>/dev/null || true
 
   # Compare one new package with the four completed baseline jobs on #1100.
-  # Run only for the update from the original draft head on this exact base.
+  # The event can carry an older base SHA. Check the actual merge and its
+  # draft parent before running any fixture or building an image.
   cache-capacity:
     name: Cache capacity (${{ matrix.source.name }}, ${{ matrix.platform.arch }}, ${{ matrix.journal }})
     if: >-
@@ -379,9 +380,8 @@ jobs:
       github.repository == 'Kha-kis/arr-dashboard' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main' &&
-      github.event.before == '3a41ed56c37d2ce6bd527a3097ff8eeefff30e06' &&
+      github.event.before == '6c6e52c82420c7ce3d9a3a78c9003b554e68a0f0' &&
       github.event.after == github.event.pull_request.head.sha &&
-      github.event.pull_request.base.sha == '4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c' &&
       github.run_attempt == '1'
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 285
@@ -406,6 +406,7 @@ jobs:
       - name: Check out the measurement scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 3
           persist-credentials: false
       - name: Check out the immutable product source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -415,8 +416,13 @@ jobs:
           persist-credentials: false
       - name: Check exact tree and synthetic controls
         shell: bash
+        env:
+          DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
+          DRAFT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"
+          test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"
           test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"
           test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"
           test -z "$(git -C capacity-input status --porcelain)"

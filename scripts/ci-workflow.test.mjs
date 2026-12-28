@@ -700,9 +700,8 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 			"github.repository == 'Kha-kis/arr-dashboard'",
 			"github.event.pull_request.head.repo.full_name == github.repository",
 			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
-			"github.event.before == '3a41ed56c37d2ce6bd527a3097ff8eeefff30e06'",
+			"github.event.before == '6c6e52c82420c7ce3d9a3a78c9003b554e68a0f0'",
 			"github.event.after == github.event.pull_request.head.sha",
-			"github.event.pull_request.base.sha == '4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c'",
 			"github.run_attempt == '1'",
 		].join(" && "),
 	);
@@ -726,13 +725,23 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 	const [driver, source, control, builder, image, run] = job.steps;
 	assert.equal(driver.uses, smoke.jobs.build.steps[0].uses);
 	assert.equal(source.uses, driver.uses);
-	assert.deepEqual(driver.with, { "persist-credentials": false });
+	assert.deepEqual(driver.with, { "fetch-depth": 3, "persist-credentials": false });
 	assert.deepEqual(source.with, {
 		ref: "${{ matrix.source.sha }}",
 		path: "capacity-input",
 		"persist-credentials": false,
 	});
-	assert.ok(control.run.includes("HEAD^{tree}"));
+	assert.deepEqual(control.env, {
+		DRAFT_HEAD: "${{ github.event.pull_request.head.sha }}",
+		DRAFT_BEFORE: "${{ github.event.before }}",
+	});
+	assert.deepEqual(control.run.split("\n").slice(0, 5), [
+		"set -euo pipefail",
+		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"',
+		'test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"',
+		'test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"',
+		`test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"`,
+	]);
 	assert.ok(control.run.includes("node --test scripts/cache-capacity/fixture.test.mjs"));
 	assert.ok(control.run.includes("python3 -I -B scripts/cache-capacity/controls.py"));
 	assert.equal(
