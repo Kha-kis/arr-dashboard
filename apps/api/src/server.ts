@@ -14,6 +14,7 @@ import { arrErrorToHttpStatus, isArrError } from "./lib/arr/client-factory.js";
 import { registerBackupMutationGuard } from "./lib/backup/backup-mutation-gate.js";
 import type { RestoreRuntime } from "./lib/backup/restore-runtime-admission.js";
 import { registerRestoreRuntimeActivation } from "./lib/backup/restore-runtime-bootstrap.js";
+import { isSqliteReadProofTimeout } from "./lib/backup/restore-runtime-client.js";
 import type { CombinedListenerOverrides } from "./lib/lifecycle/combined-startup.js";
 import { logger } from "./lib/logger.js";
 
@@ -113,6 +114,16 @@ export const buildServer = (options: ServerOptions = {}): FastifyInstance => {
 
 	registerSessionValidationHook(app);
 
+	registerApiErrorHandler(app);
+
+	registerPublicRoutes(app);
+	registerProtectedRoutes(app);
+	registerRestoreRuntimeActivation(app);
+
+	return app;
+};
+
+export function registerApiErrorHandler(app: FastifyInstance): void {
 	app.setErrorHandler((error: unknown, request, reply) => {
 		// === ARR SDK errors — check FIRST (ArrError also has statusCode, so must precede duck-typing check) ===
 		if (isArrError(error)) {
@@ -149,6 +160,16 @@ export const buildServer = (options: ServerOptions = {}): FastifyInstance => {
 
 		// === Prisma known errors ===
 		if (isPrismaKnownError(error)) {
+			if (
+				(request.method === "GET" || request.method === "HEAD") &&
+				isSqliteReadProofTimeout(error)
+			) {
+				request.log.warn({ prismaCode: error.code }, "SQLite read admission timed out");
+				return reply.status(503).send({
+					error: "DatabaseError",
+					message: "Database temporarily unavailable",
+				});
+			}
 			const prismaStatusMap: Record<string, number> = {
 				P2025: 404, // Record not found
 				P2002: 409, // Unique constraint violation
@@ -185,10 +206,4 @@ export const buildServer = (options: ServerOptions = {}): FastifyInstance => {
 			message: is5xx ? "Internal server error" : err.message,
 		});
 	});
-
-	registerPublicRoutes(app);
-	registerProtectedRoutes(app);
-	registerRestoreRuntimeActivation(app);
-
-	return app;
-};
+}

@@ -58,6 +58,34 @@ const BINDING_COLUMNS = [
 	"operationsDevice",
 	"operationsInode",
 ];
+// Only the installed driver's exact native busy result from a control SELECT.
+// An admission failure, LOCKED or BUSY_SNAPSHOT cannot authorize another probe.
+function isBusyGuardRead(error: unknown): error is Error {
+	return (
+		error instanceof Error &&
+		error.name === "DriverAdapterError" &&
+		typeof error.cause === "object" &&
+		error.cause !== null &&
+		"kind" in error.cause &&
+		error.cause.kind === "SocketTimeout" &&
+		"originalCode" in error.cause &&
+		error.cause.originalCode === "SQLITE_BUSY"
+	);
+}
+
+// Preserve Prisma's native timeout and metadata for callers such as Queue
+// Cleaner. Only a timeout from this read proof is eligible for HTTP 503.
+const expiredReadProofs = new WeakSet<Error>();
+export function isSqliteReadProofTimeout(error: unknown): boolean {
+	if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+	const driver = error.meta?.driverAdapterError;
+	return (
+		(error.code === "P1008" || error.code === "P2010") &&
+		driver instanceof Error &&
+		expiredReadProofs.has(driver)
+	);
+}
+
 const rollbackSql = (sql: string) => /^\s*ROLLBACK\s*;?\s*$/i.test(sql);
 const commitSql = (sql: string) => /^\s*COMMIT\s*;?\s*$/i.test(sql);
 
@@ -1009,7 +1037,7 @@ function createGuardedPrismaClient(
 				const statement = async <T>(
 					query: Query,
 					invoke: (copied: Query) => Promise<T>,
-					revalidate: () => Promise<void>,
+					revalidate: SqliteStatementFence["revalidate"],
 					assert: () => void,
 					isClosedTransactionError?: (error: unknown) => boolean,
 					busyRetryMs?: number,
@@ -1029,9 +1057,9 @@ function createGuardedPrismaClient(
 					}
 					const copied = { ...query, args: [...query.args], argTypes: [...query.argTypes] };
 					statementFences.set(copied, {
-						revalidate: async () => {
+						revalidate: async (deadline, firstBusy) => {
 							assert();
-							await revalidate();
+							await revalidate(deadline, firstBusy);
 						},
 						assert,
 						isClosedTransactionError,
@@ -1044,7 +1072,58 @@ function createGuardedPrismaClient(
 						statementFences.delete(copied);
 					}
 				};
-				await guard();
+				// Match the runtime's 100 ms read-proof window. Busy is transient in
+				// DELETE mode while a different connection commits. Retry only the
+				// proof under the original ticket. The adapter owns statement retries.
+				const guardBeforeRead = async (
+					loan: () => void,
+					sql?: string,
+					isolatedSelect = false,
+					until = Number.POSITIVE_INFINITY,
+					statementBusy?: Error,
+				) => {
+					const deadline = Math.min(until, performance.now() + 100);
+					const generation = transactionGeneration;
+					// Keep the original driver failure when the remaining budget runs out,
+					// including just after a yield. A changed authority still wins.
+					let firstBusy = statementBusy;
+					const assertRetry = () => {
+						context.assertTicket();
+						loan();
+						if (
+							closing ||
+							disposePromise ||
+							!native?.open ||
+							native.inTransaction ||
+							generation !== transactionGeneration
+						)
+							throw new RestoreRuntimeAdmissionError();
+						if (performance.now() >= deadline) {
+							if (!firstBusy) throw new RestoreRuntimeAdmissionError();
+							if (isBusyGuardRead(firstBusy)) expiredReadProofs.add(firstBusy);
+							throw firstBusy;
+						}
+					};
+					let retried = statementBusy !== undefined;
+					for (;;) {
+						try {
+							await guard(loan, sql, isolatedSelect, retried ? assertRetry : undefined);
+							if (retried) assertRetry();
+							return;
+						} catch (error) {
+							if (!isBusyGuardRead(error)) throw error;
+							firstBusy ??= error;
+							assertRetry();
+							await delay(Math.min(5, Math.max(0, deadline - performance.now())));
+							assertRetry();
+							retried = true;
+						}
+					}
+				};
+				// Only isolated readers have a known purpose at lazy connect.
+				// An ordinary client could be opening for its first write.
+				if (yielding && options?.isolatedReadLane) await guardBeforeRead(context.captureTicket());
+				else await guard();
 				return new Proxy(actual, {
 					get(target, property) {
 						if (property === "dispose") return dispose;
@@ -1165,10 +1244,8 @@ function createGuardedPrismaClient(
 							return async (query: Query) => {
 								if (options?.queueCleanerResultAttempt) throw new RestoreRuntimeAdmissionError();
 								const loan = context.captureTicket();
-								const isolatedSelect =
-									options?.isolatedReadLane === true &&
-									property === "queryRaw" &&
-									/^\s*SELECT\b/i.test(query.sql);
+								const select = property === "queryRaw" && /^\s*SELECT\b/i.test(query.sql);
+								const isolatedSelect = options?.isolatedReadLane === true && select;
 								let generation = transactionGeneration;
 								if (yielding) {
 									const deadline = performance.now() + 5000;
@@ -1183,7 +1260,8 @@ function createGuardedPrismaClient(
 											continue;
 										}
 										generation = transactionGeneration;
-										await guard(loan, query.sql, isolatedSelect);
+										if (select) await guardBeforeRead(loan, query.sql, isolatedSelect, deadline);
+										else await guard(loan, query.sql);
 										if (performance.now() >= deadline) throw new RestoreRuntimeAdmissionError();
 										// An unrelated BEGIN can race the awaited guard. Wait before
 										// first SQL rather than borrowing its transaction or losing work.
@@ -1196,7 +1274,12 @@ function createGuardedPrismaClient(
 								return statement<Awaited<ReturnType<Driver[typeof property]>>>(
 									query,
 									(copied) => target[property](copied),
-									() => guard(loan, query.sql),
+									// The adapter may already be waiting on a busy application
+									// SELECT. Re-prove its original authority within that same deadline.
+									(deadline, firstBusy) =>
+										select && yielding
+											? guardBeforeRead(loan, query.sql, isolatedSelect, deadline, firstBusy)
+											: guard(loan, query.sql),
 									() => {
 										context.assertTicket();
 										loan();
