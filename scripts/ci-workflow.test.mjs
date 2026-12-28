@@ -688,7 +688,7 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
 });
 
-test("the draft comparison cannot replace a smoke job or publish an image", () => {
+test("the isolated timer probe cannot replace a smoke job or publish an image", () => {
 	const job = smoke.jobs["cache-capacity"];
 	assert(job.name.includes("${{ matrix.journal }}"));
 	assert.deepEqual(job.permissions, { contents: "read" });
@@ -700,25 +700,22 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 			"github.repository == 'Kha-kis/arr-dashboard'",
 			"github.event.pull_request.head.repo.full_name == github.repository",
 			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
-			"github.event.before == '6c6e52c82420c7ce3d9a3a78c9003b554e68a0f0'",
+			"github.event.before == '16d671bc21f166d7abf85a840ce38353eb788e13'",
 			"github.event.after == github.event.pull_request.head.sha",
 			"github.run_attempt == '1'",
 		].join(" && "),
 	);
-	assert.equal(job["timeout-minutes"], 285);
+	assert.equal(job["timeout-minutes"], 25);
 	assert.equal(job["runs-on"], "${{ matrix.platform.runner }}");
 	assert.equal(job.strategy["fail-fast"], false);
-	assert.deepEqual(job.strategy.matrix.journal, ["wal", "delete"]);
+	assert.deepEqual(job.strategy.matrix.journal, ["delete"]);
 	assert.equal(job.env.TEST_JOURNAL, "${{ matrix.journal }}");
-	assert.deepEqual(job.strategy.matrix.platform, [
-		{ arch: "amd64", runner: "ubuntu-latest" },
-		{ arch: "arm64", runner: "ubuntu-24.04-arm" },
-	]);
+	assert.deepEqual(job.strategy.matrix.platform, [{ arch: "amd64", runner: "ubuntu-latest" }]);
 	assert.deepEqual(job.strategy.matrix.source, [
 		{
-			name: "candidate",
-			sha: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c",
-			tree: "2d59a294f17ec83914c50391bfac0cb047e9cbdb",
+			name: "scheduler",
+			sha: "e477eb339d5dba9d2b582e0191ccd7c0cee863c3",
+			tree: "a47f11a5400816565fd72dac03e4d1d162a501bf",
 		},
 	]);
 	assert.equal(job.steps.length, 6);
@@ -728,22 +725,29 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 	assert.deepEqual(driver.with, { "fetch-depth": 3, "persist-credentials": false });
 	assert.deepEqual(source.with, {
 		ref: "${{ matrix.source.sha }}",
+		"fetch-depth": 3,
 		path: "capacity-input",
 		"persist-credentials": false,
 	});
 	assert.deepEqual(control.env, {
+		EXPECTED_BASE: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c",
+		EXPECTED_PREVIOUS: "a30ce690af17ccda1446361889b936f660134e94",
 		DRAFT_HEAD: "${{ github.event.pull_request.head.sha }}",
 		DRAFT_BEFORE: "${{ github.event.before }}",
 	});
-	assert.deepEqual(control.run.split("\n").slice(0, 5), [
+	assert.deepEqual(control.run.trimEnd().split("\n"), [
 		"set -euo pipefail",
-		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"',
+		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $EXPECTED_BASE $DRAFT_HEAD"',
 		'test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"',
 		'test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"',
 		`test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"`,
+		'test -z "$(git -C capacity-input status --porcelain)"',
+		'test "$(git -C capacity-input rev-list --parents -1 HEAD)" = "$TEST_REVISION $EXPECTED_PREVIOUS"',
+		'test "$(git -C capacity-input rev-list --parents -1 HEAD^)" = "$EXPECTED_PREVIOUS $EXPECTED_BASE"',
+		"node --test scripts/cache-capacity/fixture.test.mjs scripts/cache-capacity/timer.test.mjs",
+		"python3 -I -B scripts/cache-capacity/controls.py",
+		"python3 -I -B scripts/cache-capacity/timer_controls.py",
 	]);
-	assert.ok(control.run.includes("node --test scripts/cache-capacity/fixture.test.mjs"));
-	assert.ok(control.run.includes("python3 -I -B scripts/cache-capacity/controls.py"));
 	assert.equal(
 		builder.uses,
 		smoke.jobs.build.steps.find((s) => s.uses?.startsWith("docker/setup-buildx-action@")).uses,
@@ -751,7 +755,8 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 	assert.ok(
 		image.run.includes("--load") && image.run.endsWith("arr-dashboard:capacity capacity-input\n"),
 	);
-	assert.equal(run.run, "python3 -I -B scripts/cache-capacity/compare.py");
+	assert.deepEqual(run.env, { RUNNER_KIND: "${{ runner.environment }}" });
+	assert.equal(run.run, "python3 -I -B scripts/cache-capacity/timer.py");
 	assert.doesNotMatch(
 		JSON.stringify(job),
 		/--push|--output|--cache-to|secrets\.|packages:|upload-artifact|continue-on-error|self-hosted|docker\/login/,

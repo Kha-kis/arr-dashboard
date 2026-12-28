@@ -369,34 +369,32 @@ jobs:
           done
           rm -rf /tmp/test-* 2>/dev/null || true
 
-  # Compare one new package with the four completed baseline jobs on #1100.
-  # The event can carry an older base SHA. Check the actual merge and its
-  # draft parent before running any fixture or building an image.
+  # One draft-only scheduler check. Match the actual merge parents and the
+  # separate product checkout before building or starting either fixture.
   cache-capacity:
-    name: Cache capacity (${{ matrix.source.name }}, ${{ matrix.platform.arch }}, ${{ matrix.journal }})
+    name: Plex admission (${{ matrix.source.name }}, ${{ matrix.platform.arch }}, ${{ matrix.journal }})
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
       github.event.number == 1100 && github.event.pull_request.draft &&
       github.repository == 'Kha-kis/arr-dashboard' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main' &&
-      github.event.before == '6c6e52c82420c7ce3d9a3a78c9003b554e68a0f0' &&
+      github.event.before == '16d671bc21f166d7abf85a840ce38353eb788e13' &&
       github.event.after == github.event.pull_request.head.sha &&
       github.run_attempt == '1'
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 285
+    timeout-minutes: 25
     permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
         platform:
           - {arch: amd64, runner: ubuntu-latest}
-          - {arch: arm64, runner: ubuntu-24.04-arm}
-        journal: [wal, delete]
+        journal: [delete]
         source:
-          - name: candidate
-            sha: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c"
-            tree: "2d59a294f17ec83914c50391bfac0cb047e9cbdb"
+          - name: scheduler
+            sha: "e477eb339d5dba9d2b582e0191ccd7c0cee863c3"
+            tree: "a47f11a5400816565fd72dac03e4d1d162a501bf"
     env:
       TEST_JOURNAL: ${{ matrix.journal }}
       EXPECTED_ARCH: ${{ matrix.platform.arch }}
@@ -412,22 +410,28 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.source.sha }}
+          fetch-depth: 3
           path: capacity-input
           persist-credentials: false
       - name: Check exact tree and synthetic controls
         shell: bash
         env:
+          EXPECTED_BASE: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c"
+          EXPECTED_PREVIOUS: "a30ce690af17ccda1446361889b936f660134e94"
           DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
           DRAFT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"
+          test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $EXPECTED_BASE $DRAFT_HEAD"
           test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"
           test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"
           test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"
           test -z "$(git -C capacity-input status --porcelain)"
-          node --test scripts/cache-capacity/fixture.test.mjs
+          test "$(git -C capacity-input rev-list --parents -1 HEAD)" = "$TEST_REVISION $EXPECTED_PREVIOUS"
+          test "$(git -C capacity-input rev-list --parents -1 HEAD^)" = "$EXPECTED_PREVIOUS $EXPECTED_BASE"
+          node --test scripts/cache-capacity/fixture.test.mjs scripts/cache-capacity/timer.test.mjs
           python3 -I -B scripts/cache-capacity/controls.py
+          python3 -I -B scripts/cache-capacity/timer_controls.py
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build one local image without publishing
@@ -437,7 +441,7 @@ jobs:
           docker buildx build --platform "linux/$EXPECTED_ARCH" --load \
             --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$TEST_REVISION" \
             --tag arr-dashboard:capacity capacity-input
-      - name: Observe one isolated journal through recovery and cold restart
+      - name: Check one healthy and one blocked timer through cold readback
         env:
           RUNNER_KIND: ${{ runner.environment }}
-        run: python3 -I -B scripts/cache-capacity/compare.py
+        run: python3 -I -B scripts/cache-capacity/timer.py
