@@ -1,6 +1,7 @@
 import { jellyfinUserRatingParamsSchema, jellyfinWatchedByParamsSchema } from "@arr/shared";
+import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import type { JellyfinDryRunObservation } from "../jellyfin/jellyfin-evidence-repository.js";
-import type { LibraryCleanupRule } from "../prisma.js";
+import type { LibraryCleanupRule, ServiceInstance } from "../prisma.js";
 import { safeJsonParse } from "../utils/json.js";
 import { passesCleanupRuleFilters } from "./rule-evaluators.js";
 import type { CacheItemForEval } from "./types.js";
@@ -8,7 +9,10 @@ import type { CacheItemForEval } from "./types.js";
 // These are positive observations, never eligibility, negative evidence or
 // linked account identities. Do not return a row, ID or rule result to the
 // selector. A protected item can still contribute to either count.
-export function jellyfinDryRunSummary(rules: readonly LibraryCleanupRule[]) {
+export function jellyfinDryRunSummary(
+	rules: readonly LibraryCleanupRule[],
+	instances: readonly ServiceInstance[],
+) {
 	const viewers: Array<{ rule: LibraryCleanupRule; names: string[] }> = [],
 		favorites: LibraryCleanupRule[] = [];
 	for (const rule of rules) {
@@ -35,8 +39,19 @@ export function jellyfinDryRunSummary(rules: readonly LibraryCleanupRule[]) {
 		}
 	}
 	if (!viewers.length && !favorites.length) return;
-	let viewerCount = 0,
-		favoriteCount = 0;
+	const sources = new Map<string, string>();
+	for (const instance of instances) {
+		if (!instance.enabled || (instance.service !== "RADARR" && instance.service !== "SONARR"))
+			continue;
+		try {
+			sources.set(instance.id, createArrServiceFingerprint(instance));
+		} catch {
+			// A malformed or missing origin cannot corroborate a cached title.
+		}
+	}
+	const seen = new Set<string>();
+	const favoritesByTitle = new Set<string>();
+	const viewersByTitle = new Set<string>();
 	return {
 		observe(
 			item: CacheItemForEval,
@@ -50,13 +65,39 @@ export function jellyfinDryRunSummary(rules: readonly LibraryCleanupRule[]) {
 				)
 			)
 				return;
-			const data = safeJsonParse(item.data) as { remoteIds?: { tmdbId?: unknown } } | null;
+			const fingerprint = sources.get(item.instanceId);
+			if (!fingerprint) return;
+			const data = safeJsonParse(item.data) as {
+				id?: unknown;
+				instanceId?: unknown;
+				service?: unknown;
+				type?: unknown;
+				_arrDashboardSource?: { serviceFingerprint?: unknown };
+				remoteIds?: { tmdbId?: unknown };
+			} | null;
+			if (
+				data?.id !== item.arrItemId ||
+				data.instanceId !== item.instanceId ||
+				data.type !== item.itemType ||
+				data.service !== service.toLowerCase() ||
+				data._arrDashboardSource?.serviceFingerprint !== fingerprint
+			)
+				return;
 			const id = data?.remoteIds?.tmdbId;
 			if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return;
-			const fact = facts.get(`${item.itemType}:${id}`);
+			const key = `${item.itemType}:${id}`;
+			const fact = facts.get(key);
 			if (!fact) return;
+			// Multiple ARR rows can point at the same Jellyfin title. A filter
+			// matching one copy cannot prove that it is the one the viewer saw.
+			if (seen.has(key)) {
+				favoritesByTitle.delete(key);
+				viewersByTitle.delete(key);
+				return;
+			}
+			seen.add(key);
 			if (fact.favorite && favorites.some((rule) => passesCleanupRuleFilters(item, rule, service)))
-				favoriteCount++;
+				favoritesByTitle.add(key);
 			if (
 				viewers.some(
 					({ rule, names }) =>
@@ -64,9 +105,11 @@ export function jellyfinDryRunSummary(rules: readonly LibraryCleanupRule[]) {
 						passesCleanupRuleFilters(item, rule, service),
 				)
 			)
-				viewerCount++;
+				viewersByTitle.add(key);
 		},
 		message() {
+			const viewerCount = viewersByTitle.size,
+				favoriteCount = favoritesByTitle.size;
 			const matches = [];
 			if (viewerCount) matches.push(`${viewerCount} with a matching viewer`);
 			if (favoriteCount) matches.push(`${favoriteCount} with a confirmed favorite`);

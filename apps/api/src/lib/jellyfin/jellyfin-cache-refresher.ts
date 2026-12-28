@@ -703,10 +703,15 @@ export async function collectJellyfinCacheLiveEvidence(
 			return unknown({ errors: 1, errorMessages: ["no-users"], units: [] });
 		}
 		const userIds = new Set<string>();
+		// Names must be unique under the cleanup rule's exact comparison
+		// and under compatibility normalization. Neither implies the other.
 		const viewerNames = new Set<string>();
+		const normalizedViewerNames = new Set<string>();
 		for (const user of users) {
-			if (user.name.trim() && user.name === user.name.trim())
-				viewerNames.add(user.name.normalize("NFKC").toLowerCase());
+			if (user.name.trim() && user.name === user.name.trim()) {
+				viewerNames.add(user.name.toLowerCase());
+				normalizedViewerNames.add(user.name.normalize("NFKC").toLowerCase());
+			}
 			if (!user.id.trim() || userIds.has(user.id)) {
 				log.warn(
 					{ category: "invalid-user-identity" },
@@ -1182,7 +1187,10 @@ export async function collectJellyfinCacheLiveEvidence(
 				// sourceIdentity rejects reassignment in the collector. Check its
 				// inverse too, while the per-edition IDs are still available.
 				distinctIdentities:
-					complete && sourceIdentity.size === rows.length && viewerNames.size === users.length,
+					complete &&
+					sourceIdentity.size === rows.length &&
+					viewerNames.size === users.length &&
+					normalizedViewerNames.size === users.length,
 				rows,
 				users: users
 					.map((user) => ({ id: user.id, name: user.name }))

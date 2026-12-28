@@ -71,6 +71,8 @@ async function setup(version = "12.4.0") {
 	const rejected: string[] = [];
 	const upstream = {
 		duplicateName: false,
+		primaryName: "Local",
+		aliasName: "local",
 		revoked: false,
 		missingParent: false,
 		changedView: false,
@@ -199,8 +201,8 @@ async function setup(version = "12.4.0") {
 				return Response.json([]);
 			case "/Users":
 				return Response.json([
-					{ Id: "viewer", Name: "Local" },
-					...(upstream.duplicateName ? [{ Id: "alias", Name: "local" }] : []),
+					{ Id: "viewer", Name: upstream.primaryName },
+					...(upstream.duplicateName ? [{ Id: "alias", Name: upstream.aliasName }] : []),
 				]);
 			case "/Users/viewer/Views":
 				return Response.json(
@@ -805,6 +807,65 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 	const sonarr = await prisma.serviceInstance.findFirstOrThrow({
 		where: { userId, service: "SONARR" },
 	});
+	const target = await prisma.libraryCache.findFirstOrThrow({
+		where: { instanceId: sonarr.id, arrItemId: 100 },
+	});
+	const duplicate = await prisma.libraryCache.create({
+		data: {
+			instanceId: sonarr.id,
+			arrItemId: 555,
+			itemType: "series",
+			title: "A second library copy",
+			data: JSON.stringify({ ...JSON.parse(target.data), id: 555, path: "/other/root" }),
+		},
+	});
+	expect.soft(await check(executeCleanupPreview), "multiple library copies").toBeUndefined();
+	const qui = await prisma.serviceInstance.create({
+		data: {
+			userId,
+			service: "QUI",
+			label: "Protected copies",
+			baseUrl: "https://qui.example.test",
+			encryptedApiKey: credential.value,
+			encryptionIv: credential.iv,
+		},
+	});
+	await prisma.libraryCleanupConfig.update({
+		where: { userId },
+		data: { respectQuiSeeding: true },
+	});
+	for (const torrentState of ["seeding", "downloading"]) {
+		await prisma.libraryCache.update({ where: { id: duplicate.id }, data: { torrentState } });
+		expect.soft(await check(executeCleanupPreview), torrentState).toBeUndefined();
+	}
+	await prisma.serviceInstance.update({ where: { id: qui.id }, data: { enabled: false } });
+	await prisma.libraryCache.delete({ where: { id: duplicate.id } });
+	expect(await check(executeCleanupPreview)).toContain("1 with a matching viewer");
+	for (const altered of [
+		{ id: 999 },
+		{ instanceId: "other" },
+		{ service: "radarr" },
+		{ type: "movie" },
+		{ _arrDashboardSource: null },
+	]) {
+		await prisma.libraryCache.update({
+			where: { id: target.id },
+			data: { data: JSON.stringify({ ...JSON.parse(target.data), ...altered }) },
+		});
+		expect
+			.soft(await check(executeCleanupPreview), `inconsistent ${Object.keys(altered)[0]}`)
+			.toBeUndefined();
+	}
+	await prisma.libraryCache.update({ where: { id: target.id }, data: { data: target.data } });
+	await prisma.serviceInstance.update({
+		where: { id: sonarr.id },
+		data: { baseUrl: "https://replacement.example.test", connectionGeneration: { increment: 1 } },
+	});
+	expect.soft(await check(executeCleanupPreview), "repointed instance").toBeUndefined();
+	await prisma.serviceInstance.update({
+		where: { id: sonarr.id },
+		data: { baseUrl: sonarr.baseUrl, connectionGeneration: { increment: 1 } },
+	});
 	await prisma.serviceInstance.update({ where: { id: sonarr.id }, data: { enabled: false } });
 	const excluded = await executeCleanupPreview(deps, userId);
 	expect(excluded.warnings?.some((s) => s.startsWith("Jellyfin dry-run evidence")) ?? false).toBe(
@@ -845,10 +906,12 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 		data: {
 			generationId: original.generationId,
 			lastAttemptAt: new Date(),
-			lastAttemptResult: "failed",
+			lastAttemptResult: "error",
 		},
 	});
+	reads = 0;
 	expect(await check(executeCleanupPreview)).toBeUndefined();
+	expect(reads, "failed attempt").toBe(0);
 	await prisma.cacheRefreshStatus.update({
 		where,
 		data: { lastAttemptAt: original.lastAttemptAt, lastAttemptResult: original.lastAttemptResult },
@@ -857,6 +920,14 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 	f.upstream.duplicateName = true;
 	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
 	expect(await check(executeCleanupPreview)).toBeUndefined();
+	// The raw lowercase keys collide even though NFKC then lowercase differs.
+	f.upstream.primaryName = "\u03f9";
+	f.upstream.aliasName = "\u03f2";
+	await change(rule("jellyfin_watched_by", { operator: "includes_any", userNames: ["\u03f2"] }));
+	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
+	expect.soft(await check(executeCleanupPreview), "distinct comparison keys").toBeUndefined();
+	f.upstream.primaryName = "Local";
+	await change(viewer);
 	f.upstream.duplicateName = false;
 	f.series.push({ ...f.series[0]!, Id: "same-title-different-edition" });
 	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
@@ -871,3 +942,85 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 	expect(await prisma.libraryCleanupApproval.count()).toBe(0);
 	expect(f.rejected).toEqual([]);
 }, 60_000);
+
+it("keeps the full Jellyfin authority recheck and avoids extra scans on refusal", async () => {
+	const f = await setup("10.11.11");
+	const { prisma, userId, id } = f;
+	await prisma.libraryCleanupRule.update({
+		where: { id: "fixture-deck-rule" },
+		data: {
+			ruleType: "jellyfin_user_rating",
+			parameters: JSON.stringify({ operator: "greater_than", rating: 9.5 }),
+			retentionMode: true,
+		},
+	});
+	const where = { instanceId_cacheType: { instanceId: id, cacheType: "jellyfin" } };
+	const original = await prisma.cacheRefreshStatus.findUniqueOrThrow({ where });
+	// A deliberately complete control. The provider fixture produces partial watch coverage.
+	const metadata = JSON.parse(original.generationMetadata!);
+	for (const domain of metadata.coverageReceipt.domains) {
+		if (domain.domain === "watch-count" || domain.domain === "watch-attribution") {
+			domain.evidence = "complete";
+			domain.valueSemantics = "exact";
+		}
+	}
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: { generationMetadata: JSON.stringify(metadata) },
+	});
+	let reads = 0;
+	let simulateDrift = false;
+	const counted = prisma.$extends({
+		query: {
+			jellyfinCache: {
+				async findMany({ args, query }) {
+					reads++;
+					const page = await query(args);
+					if (simulateDrift && reads === 2 && page[0]) {
+						page[0].watchCount = (page[0].watchCount ?? 0) + 1;
+					}
+					return page;
+				},
+			},
+		},
+	});
+	const deps = { ...cleanupDeps(f), prisma: counted as unknown as typeof prisma };
+	const check = async (health: "ok" | "failed", expectedReads: number) => {
+		reads = 0;
+		const p = await executeCleanupPreview(deps, userId);
+		expect(p.prefetchHealth?.jellyfin).toBe(health);
+		expect(p.itemsFlagged).toBe(0);
+		expect(p.warnings?.some((w) => w.startsWith("Jellyfin dry-run evidence")) ?? false).toBe(false);
+		expect(reads).toBe(expectedReads);
+	};
+	// Complete receipts must still revalidate the ordinary policy snapshot.
+	await check("ok", 2);
+	simulateDrift = true;
+	await check("failed", 2);
+	simulateDrift = false;
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: { generationMetadata: original.generationMetadata },
+	});
+	const count = await prisma.jellyfinCache.count({ where: { instanceId: id } });
+	await prisma.jellyfinCache.createMany({
+		data: Array.from({ length: 501 - count }, (_, i) => ({
+			instanceId: id,
+			tmdbId: 10000 + i,
+			mediaType: "series",
+			libraryId: "unknown",
+			libraryName: "Fixture",
+			watchedByUsers: "[]",
+			collections: "[]",
+		})),
+	});
+	// The extra page does not match the receipt. Do not scan it twice.
+	await check("failed", 2);
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: { lastAttemptAt: new Date(), lastAttemptResult: "error" },
+	});
+	await check("failed", 0);
+	expect(await prisma.libraryCleanupApproval.count()).toBe(0);
+	expect(f.rejected).toEqual([]);
+}, 60000);

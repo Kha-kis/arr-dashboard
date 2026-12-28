@@ -7515,18 +7515,22 @@ async function evaluateAllItems(
 		purpose === "preview" &&
 		config.dryRunMode &&
 		!persistedEpisodeRules.some((rule) => rule.enabled);
+	// The seeding filter can hide a second copy of the same title.
+	// Never infer which ARR copy the Jellyfin observation belongs to
+	// from a candidate query that omits protected copies.
 	const jellyfinSummary =
 		dryRun &&
+		!useCachedQuiSeedingGate &&
 		!deckOnly &&
 		(activeTypes.has("jellyfin_watched_by") || activeTypes.has("jellyfin_user_rating"))
-			? jellyfinDryRunSummary(seriesRules)
+			? jellyfinDryRunSummary(seriesRules, instances)
 			: undefined;
 	const loadPreview = async () => {
 		const sources = instances.filter(
 			(i) => i.enabled && (i.service === "JELLYFIN" || i.service === "EMBY"),
 		);
 		const source = sources[0];
-		if (sources.length !== 1 || source?.service !== "JELLYFIN") return;
+		if (sources.length !== 1 || source?.service !== "JELLYFIN") return "ordinary" as const;
 		return readCurrentJellyfinPreview({
 			purpose: deckOnly ? "deck" : "observations",
 			prisma: deps.prisma as never,
@@ -7538,22 +7542,20 @@ async function evaluateAllItems(
 			maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
 		});
 	};
-	// A validated partial generation cannot also grant the normal mutation
-	// snapshot. Avoid loading the entire catalog a second time in that case.
-	const partial = dryRun && (deckOnly || jellyfinSummary) ? await loadPreview() : undefined;
+	const preview = dryRun && (deckOnly || jellyfinSummary) ? await loadPreview() : "ordinary";
+	const partial = preview === "ordinary" ? undefined : preview;
 	const dryRunJellyfinOnDeck = deckOnly ? partial?.onDeck : undefined;
 	if (dryRunJellyfinOnDeck)
 		warnings.push(
 			"This dry run uses verified Jellyfin Continue Watching entries only. Live cleanup still requires complete watch evidence.",
 		);
 	const jellyfinSnapshot =
-		hasJellyfinRules && !partial ? await loadJellyfinDataSnapshot(deps, config.userId) : undefined;
+		hasJellyfinRules && preview === "ordinary"
+			? await loadJellyfinDataSnapshot(deps, config.userId)
+			: undefined;
 	const jellyfinMap = jellyfinSnapshot?.value;
 	// Observed positives stay outside evaluation, selection and action authority.
 	const dryRunFacts = partial?.observations;
-	const enabledTargets = dryRunFacts
-		? new Set(instances.filter((i) => i.enabled).map((i) => i.id))
-		: undefined;
 
 	// Prefetch Plex episode data if episode completion rule is active
 	const hasEpisodeCompletionRules = activeTypes.has("plex_episode_completion");
@@ -7746,8 +7748,7 @@ async function evaluateAllItems(
 			if (!instanceService) continue; // Skip orphaned cache items with no matching instance
 
 			const seeding = useCachedQuiSeedingGate && isQuiSeedingState(item.torrentState);
-			if (!seeding && dryRunFacts && enabledTargets?.has(item.instanceId))
-				jellyfinSummary?.observe(item, instanceService, dryRunFacts);
+			if (!seeding && dryRunFacts) jellyfinSummary?.observe(item, instanceService, dryRunFacts);
 			const policy = seeding
 				? { kind: "no_match" as const }
 				: evaluateItemPolicyState(item, seriesRules, instanceService, batchCtx, failedSources);

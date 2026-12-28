@@ -1458,13 +1458,14 @@ export async function readCurrentJellyfinPreview(
 		identityGeneration: number;
 	},
 ): Promise<
+	| "ordinary"
 	| {
 			onDeck: ReadonlyMap<string, boolean>;
 			observations?: ReadonlyMap<string, JellyfinDryRunObservation>;
 	  }
 	| undefined
 > {
-	const materialized = await runSerializable<JellyfinLibraryDisplaySnapshot | null>(
+	const materialized = await runSerializable<JellyfinLibraryDisplaySnapshot | "ordinary" | null>(
 		input.prisma,
 		async (tx) => {
 			// Planning may predate an additional enabled media server. Read the
@@ -1480,6 +1481,16 @@ export async function readCurrentJellyfinPreview(
 				sources[0].service !== "JELLYFIN"
 			)
 				return null;
+			// Route complete receipts through the ordinary policy reader before
+			// fetching any items. Incomplete or refused results never fall back
+			// to a second read of the same retained catalog.
+			const status = await readStatus(tx, input.instanceId, input.userId, "jellyfin");
+			if (status?.lastAttemptResult !== "success" || !status.generationMetadata) return null;
+			const decoded = decodeJellyfinLibraryGenerationMetadata(status.generationMetadata);
+			if (!decoded.ok) return null;
+			const evaluation = evaluateProviderCoverageReceipt(decoded.metadata.coverageReceipt);
+			if (!evaluation.valid) return null;
+			if (evaluation.complete && evaluation.evidence === "complete") return "ordinary";
 			return materializeOwnedJellyfinLibraryDisplayInTransaction(tx, {
 				instanceId: input.instanceId,
 				userId: input.userId,
@@ -1489,6 +1500,7 @@ export async function readCurrentJellyfinPreview(
 		},
 		null,
 	);
+	if (materialized === "ordinary") return materialized;
 	if (!materialized || "observation" in materialized.snapshot) return;
 	const { instance, status } = materialized.snapshot;
 	if (
