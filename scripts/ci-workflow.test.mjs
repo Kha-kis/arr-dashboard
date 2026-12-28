@@ -541,6 +541,7 @@ test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke c
 	const { build, "smoke-sqlite": sqlite, "smoke-postgres": postgres, supervision } = smoke.jobs;
 	assert.deepEqual(Object.keys(smoke.jobs).sort(), [
 		"build",
+		"cache-capacity",
 		"smoke-postgres",
 		"smoke-sqlite",
 		"supervision",
@@ -685,4 +686,67 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 		{ cwd: root, encoding: "utf8" },
 	);
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
+});
+
+test("the draft comparison cannot replace a smoke job or publish an image", () => {
+	const job = smoke.jobs["cache-capacity"];
+	assert(job.name.includes("${{ matrix.journal }}"));
+	assert.deepEqual(job.permissions, { contents: "read" });
+	assert.equal(
+		job.if,
+		[
+			"github.event_name == 'pull_request' && github.event.action == 'opened'",
+			"github.repository == 'Kha-kis/arr-dashboard'",
+			"github.event.pull_request.head.repo.full_name == github.repository",
+			"github.head_ref == 'codex/cache-packaged-comparison'",
+			"github.base_ref == 'main' && github.event.pull_request.draft",
+			"github.run_attempt == '1'",
+		].join(" && "),
+	);
+	assert.equal(job["timeout-minutes"], 285);
+	assert.equal(job["runs-on"], "${{ matrix.platform.runner }}");
+	assert.equal(job.strategy["fail-fast"], false);
+	assert.deepEqual(job.strategy.matrix.journal, ["wal", "delete"]);
+	assert.equal(job.env.TEST_JOURNAL, "${{ matrix.journal }}");
+	assert.deepEqual(job.strategy.matrix.platform, [
+		{ arch: "amd64", runner: "ubuntu-latest" },
+		{ arch: "arm64", runner: "ubuntu-24.04-arm" },
+	]);
+	assert.deepEqual(job.strategy.matrix.source, [
+		{
+			name: "baseline",
+			sha: "76e5c9212676d46dc0e40c8d7f8bac0019f17690",
+			tree: "fd8e4dcb998d3dad1225b99b7edd2f586f5fa5d3",
+		},
+		{
+			name: "candidate",
+			sha: "ca9d3a284c0a36428ec9ba707eb2665856dc0811",
+			tree: "67a6c4a0392e13dfad69365977cd586d8e811437",
+		},
+	]);
+	assert.equal(job.steps.length, 6);
+	const [driver, source, control, builder, image, run] = job.steps;
+	assert.equal(driver.uses, smoke.jobs.build.steps[0].uses);
+	assert.equal(source.uses, driver.uses);
+	assert.deepEqual(driver.with, { "persist-credentials": false });
+	assert.deepEqual(source.with, {
+		ref: "${{ matrix.source.sha }}",
+		path: "capacity-input",
+		"persist-credentials": false,
+	});
+	assert.ok(control.run.includes("HEAD^{tree}"));
+	assert.ok(control.run.includes("node --test scripts/cache-capacity/fixture.test.mjs"));
+	assert.ok(control.run.includes("python3 -I -B scripts/cache-capacity/controls.py"));
+	assert.equal(
+		builder.uses,
+		smoke.jobs.build.steps.find((s) => s.uses?.startsWith("docker/setup-buildx-action@")).uses,
+	);
+	assert.ok(
+		image.run.includes("--load") && image.run.endsWith("arr-dashboard:capacity capacity-input\n"),
+	);
+	assert.equal(run.run, "python3 -I -B scripts/cache-capacity/compare.py");
+	assert.doesNotMatch(
+		JSON.stringify(job),
+		/--push|--output|--cache-to|secrets\.|packages:|upload-artifact|continue-on-error|self-hosted|docker\/login/,
+	);
 });

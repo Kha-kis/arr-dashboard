@@ -1,0 +1,349 @@
+"""Run one journal against one local, revision-bound image on a disposable hosted runner."""
+
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from cold import ms, verify_stopped  # noqa: E402
+
+LIMIT = 3 * 1024**3
+MARK = "arr.capacity"
+HEX = r"[0-9a-f]{64}"
+
+
+def emit(label, **values):
+    print(json.dumps(dict(journal=label, **values), separators=(",", ":")), flush=True)
+
+
+def docker(*args, timeout=90, raw=False):
+    result = subprocess.run(["docker", *args], capture_output=True, timeout=timeout, check=False)
+    if result.returncode:
+        # Never echo arbitrary service responses, argv, or container logs.
+        raise RuntimeError(f"{args[0]} exited {result.returncode}")
+    return result.stdout if raw else result.stdout.decode().strip()
+
+
+def inspect(kind, name):
+    result = json.loads(docker("inspect", "--type", kind, name))
+    assert len(result) == 1
+    return result[0]
+
+
+def identity():
+    if not (__debug__ and sys.flags.isolated and sys.flags.dont_write_bytecode):
+        raise RuntimeError("run in isolated mode with assertions enabled")
+    assert (
+        os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_KIND") == "github-hosted"
+    )
+    assert os.environ.get("GITHUB_REPOSITORY") == "Kha-kis/arr-dashboard"
+    assert os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    assert os.environ.get("GITHUB_HEAD_REF") == "codex/cache-packaged-comparison"
+    assert os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+    assert sys.platform == "linux"
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+    assert arch == os.environ["EXPECTED_ARCH"]
+    rev = os.environ["TEST_REVISION"]
+    assert re.fullmatch("[0-9a-f]{40}", rev)
+    assert not os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT")
+    assert docker("context", "show") == "default"
+    assert (
+        docker("context", "inspect", "default", "--format", "{{.Endpoints.docker.Host}}")
+        == "unix:///var/run/docker.sock"
+    )
+    built = inspect("image", "arr-dashboard:capacity")
+    assert built["Architecture"] == arch and built["Os"] == "linux"
+    assert built["Config"]["Labels"]["org.opencontainers.image.revision"] == rev
+    assert re.fullmatch("sha256:" + HEX, built["Id"])
+    (opts,) = [
+        v.removeprefix("NODE_OPTIONS=") for v in built["Config"]["Env"] if v.startswith("NODE_OPTIONS=")
+    ]
+    assert "--max-old-space-size=768" in opts.split()
+    mode = os.environ["TEST_JOURNAL"]
+    assert mode in ("wal", "delete")
+    return mode, built["Id"], opts, arch, rev
+
+
+def validate_container(info, cid, label, volume, image):
+    assert info["Id"] == cid and info["Image"] == image
+    assert info["Config"]["Labels"][MARK] == label
+    host = info["HostConfig"]
+    assert host["NetworkMode"] == "none" and not host["Privileged"] and not host["PortBindings"]
+    assert not host.get("Binds")
+    assert host["Memory"] == LIMIT and host["MemorySwap"] == LIMIT
+    assert host["RestartPolicy"]["Name"] in ("", "no")
+    (mount,) = info["Mounts"]
+    assert mount["RW"] is True
+    assert mount["Type"] == "volume" and mount["Name"] == volume and mount["Destination"] == "/config"
+    assert info["RestartCount"] == 0
+    return info["State"]
+
+
+def summarize(log):
+    metric = []
+    retention = 0
+    failures = {}
+    ticks = []
+    counts = dict(completed=0, superseded=0, incomplete=0, retryable=0)
+    for line in log.splitlines():
+        if line.startswith("CAPACITY_V1 "):
+            metric.append(json.loads(line.split(" ", 1)[1]))
+        elif line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            category = event.get("category")
+            if category == "native-inventory-retention":
+                retention += int(event["deletedRows"])
+            elif category == "native-inventory-work":
+                stamp = event["time"]
+                stamp = ms(stamp) if isinstance(stamp, str) else stamp
+                assert type(stamp) is int and stamp > 0
+                ticks.append(stamp)
+                # retryable includes ordinary yields when a slice runs out of pages.
+                for name in counts:
+                    value = event[name]
+                    assert type(value) is int and value >= 0
+                    counts[name] += value
+            elif category in (
+                "native-inventory-slice-overdue",
+                "unexpected-execution-error",
+                "native-inventory-admission-failed",
+                "native-inventory-work-failed",
+                "native-inventory-retention-failed",
+                "native-inventory-retention-tick-failed",
+                "native-inventory-scheduler-tick-failed",
+                "native-inventory-tick-failed",
+            ):
+                failures[category] = failures.get(category, 0) + 1
+    assert len(metric) > 0
+    assert len({m["pid"] for m in metric}) == 1
+    assert all(0 < b["t"] - a["t"] < 30000 for a, b in zip(metric, metric[1:]))
+    return dict(
+        samples=len(metric),
+        heap=max(m["heap"] for m in metric),
+        peakRssKiB=max(m["maxRssKiB"] for m in metric),
+        ticks=len(ticks),
+        dispositions=counts,
+        # Count matching lines, never include provider text or query values.
+        # A line count is not the number of distinct refused operations.
+        pressureLines={
+            name: sum(bool(pattern.search(line)) for line in log.splitlines())
+            for name, pattern in {
+                "busy": re.compile(
+                    r"\b(?:SQLITE_BUSY(?:_SNAPSHOT)?|SQLITE_LOCKED|P1008|P2028|P2024)\b|database is locked",
+                    re.I,
+                ),
+                "admission": re.compile(
+                    r"Restore runtime admission is unavailable|RestoreRuntimeAdmissionError", re.I
+                ),
+                "runResult": re.compile(r"run-result-commit"),
+            }.items()
+        },
+        firstTick=ticks[0] if ticks else None,
+        reclaimed=retention,
+        failures=failures,
+        unhandled=bool(
+            re.search(
+                "uncaught exception|unhandled( promise)? rejection|ERR_UNHANDLED_REJECTION", log, re.I
+            )
+        ),
+    )
+
+
+def cold_copy(volume, image):
+    script = (HERE / "stopped.mjs").read_text()
+    return docker(
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--read-only",
+        "--user",
+        "911:911",
+        "--pull",
+        "never",
+        "-e",
+        "CAPACITY_FIXTURE=isolated",
+        "--mount",
+        f"type=volume,src={volume},dst=/config,readonly",
+        "--entrypoint",
+        "node",
+        image,
+        "--input-type=module",
+        "-e",
+        script,
+        raw=True,
+    )
+
+
+def exercise(cid, journal, phase, arch, data):
+    args = [
+        "docker",
+        "exec",
+        "-i",
+        "--user",
+        "911:911",
+        cid,
+        "node",
+        "--no-warnings",
+        "/opt/capacity/exercise.mjs",
+        journal,
+        phase,
+        arch,
+    ]
+    result = None
+    with subprocess.Popen(
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+    ) as proc:
+        proc.stdin.write(json.dumps(data))
+        proc.stdin.close()
+        for line in proc.stdout:
+            event = json.loads(line)
+            assert event["event"] in {
+                "result",
+                "progress",
+                "retention",
+                "restart",
+                "failure",
+                "settled",
+                "http-failure",
+                "read-recovered",
+            }
+            assert data["key"] not in line and data["password"] not in line
+            emit(journal, step=phase, record=event)
+            if event["event"] == "result":
+                assert result is None and event["phase"] == phase and event["arch"] == arch
+                assert event["journal"] == journal
+                result = event
+        assert proc.wait(timeout=15) == 0 and result
+    return result
+
+
+def run(journal, image, opts, arch, rev):
+    label = secrets.token_hex(24)
+    assert journal in ("wal", "delete")
+    volume = docker("volume", "create", "--driver", "local", "--label", f"{MARK}={label}")
+    assert re.fullmatch(HEX, volume)
+
+    def check_volume():
+        meta = inspect("volume", volume)
+        assert meta["Labels"][MARK] == label and meta["Driver"] == "local" and not meta["Options"]
+
+    check_volume()
+    data = {"key": secrets.token_hex(16), "password": "Test-" + secrets.token_hex(16) + "!"}
+    first_activity = None
+    started = time.monotonic()
+    for phase in ("first", "second", "check"):
+        check_volume()
+        cid = docker(
+            "create",
+            "--network",
+            "none",
+            "--label",
+            f"{MARK}={label}",
+            "--pull",
+            "never",
+            "--memory",
+            str(LIMIT),
+            "--memory-swap",
+            str(LIMIT),
+            "--mount",
+            f"type=volume,src={volume},dst=/config",
+            "-e",
+            "TRASH_UPDATE_SCHEDULER_ENABLED=false",
+            "-e",
+            "HEAP_AUTO_SNAPSHOT=0",
+            "-e",
+            "COOKIE_SECURE=false",
+            "-e",
+            "CAPACITY_FIXTURE=isolated",
+            "-e",
+            "SQLITE_JOURNAL_MODE=" + journal,
+            "-e",
+            "NODE_OPTIONS=" + opts + " --require=/opt/capacity/sample.cjs",
+            image,
+        )
+        assert re.fullmatch(HEX, cid)
+
+        def current():
+            return validate_container(inspect("container", cid), cid, label, volume, image)
+
+        assert current()["Status"] == "created"
+        docker("cp", str(HERE), cid + ":/opt/capacity")
+        emit(journal, step=phase, image=image, revision=rev, arch=arch, memory=LIMIT)
+        began = time.monotonic()
+        emit(journal, step=phase, startMs=time.time_ns() // 1_000_000)
+        docker("start", cid)
+        try:
+            probe = "fetch('http://127.0.0.1:3001/health').then(async r=>{if(r.ok && (await r.json()).status==='ok')console.log('ok')}).catch(()=>{})"
+            # The API can be healthy before the packaged web → /live proxy.
+            web_probe = (
+                "require('/app/runtime-health.cjs').checkWebHealth().then(ok=>{if(ok)console.log('ok')})"
+            )
+
+            def ready():
+                return all(
+                    docker("exec", cid, "node", "-e", step, timeout=15) == "ok"
+                    for step in (probe, web_probe)
+                )
+
+            while time.monotonic() - began < 90:
+                assert current()["Running"]
+                if ready():
+                    break
+                time.sleep(1)
+            else:
+                raise TimeoutError("readiness")
+            emit(journal, step=phase, readyMs=round((time.monotonic() - began) * 1000))
+            result = exercise(cid, journal, phase, arch, data)
+            assert current()["Running"] and ready()
+        finally:
+            if current()["Running"]:
+                docker("stop", "--time", "30", cid)
+            state = current()
+            emit(journal, step=phase, taskExit=state["ExitCode"], oom=state["OOMKilled"])
+            assert state["Status"] == "exited" and state["ExitCode"] == 0 and not state["OOMKilled"]
+        # Read both streams locally, publish only the allowlisted numeric summary.
+        log = subprocess.run(
+            ["docker", "logs", cid],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+            check=True,
+        ).stdout.decode(errors="replace")
+        stats = summarize(log)
+        emit(journal, step=phase, stats=stats)
+        assert not stats["unhandled"] and not stats["failures"]
+        if phase != "check":
+            assert stats["ticks"] > 0 and stats["reclaimed"] == 3 * 24025
+        expected = result["terminal"]
+        if phase == "check":
+            assert data["expected"] == expected
+        check_volume()
+        if phase == "first":
+            first_activity = expected["activity"]
+        digest = verify_stopped(
+            cold_copy(volume, image), journal, {**expected, "firstActivity": first_activity}
+        )
+        emit(journal, step=phase, cold=digest, history=expected["history"], snapshots=expected["heads"])
+        data["expected"] = expected
+        assert current()["Status"] == "exited"
+        docker("rm", cid)
+    check_volume()
+    docker("volume", "rm", volume)
+    emit(journal, passed=True, seconds=round(time.monotonic() - started))
+
+
+if __name__ == "__main__":
+    run(*identity())
