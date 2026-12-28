@@ -74,16 +74,18 @@ async function fixture() {
 	const byId = vi.fn(async () => ({ ...full }));
 	const list = vi.fn(async () => [{ id: 8, label: "sync" }]);
 	const source = { id: 60, tmdbId: 42, title: "One", tags: [4] };
+	const sources = [source];
+	const destinations = [full];
 	const factory = {
 		create: ({ id }: { id: string }) =>
 			id === "from"
 				? {
 						tag: { getAll: async () => [{ id: 4, label: "source" }] },
-						series: { getAll: async () => [source] },
+						series: { getAll: async () => sources },
 					}
 				: {
 						tag: { getAll: list, create },
-						series: { getAll: async () => [full], getById: byId, update },
+						series: { getAll: async () => destinations, getById: byId, update },
 					},
 	};
 	const deps = {
@@ -114,7 +116,21 @@ async function fixture() {
 		});
 	const scheduled = (prisma = db, destRule = rule) =>
 		executeLabelSyncRule({ ...deps, prisma, rule: destRule });
-	return { db, connect, trigger, scheduled, gate, byId, list, create, update, full, source };
+	return {
+		db,
+		connect,
+		trigger,
+		scheduled,
+		gate,
+		byId,
+		list,
+		create,
+		update,
+		full,
+		source,
+		sources,
+		destinations,
+	};
 }
 
 it.each(["tag", "item"])("rechecks eligibility after the last %s read", async (which) => {
@@ -211,6 +227,93 @@ it.each(["tag", "item"])(
 		expect(f.update).toHaveBeenCalledTimes(1);
 	},
 );
+it.each(["deleted", "changed-id", "changed-tmdb", "absent-tags", "unsafe-tag", "duplicate-tag"])(
+	"does not create a service-wide tag from a stale list entry (%s)",
+	async (problem) => {
+		const f = await fixture();
+		f.list.mockResolvedValue([]);
+		if (problem === "deleted") f.byId.mockRejectedValue(new Error("Gone"));
+		else
+			f.byId.mockResolvedValue({
+				...f.full,
+				id: problem === "changed-id" ? 71 : f.full.id,
+				tmdbId: problem === "changed-tmdb" ? 43 : f.full.tmdbId,
+				tags:
+					problem === "absent-tags"
+						? null
+						: problem === "duplicate-tag"
+							? [1, 1]
+							: problem === "unsafe-tag"
+								? [Number.MAX_SAFE_INTEGER + 1]
+								: [],
+			} as typeof f.full);
+		const result = await f.trigger();
+		expect(f.create).not.toHaveBeenCalled();
+		expect(f.update).not.toHaveBeenCalled();
+		expect(result.totals.labelsApplied).toBe(0);
+		expect(result.totals.failures).toBeGreaterThan(0);
+		expect(f.byId).toHaveBeenCalled();
+		expect(
+			await f.db.labelSyncMutationAttempt.count({ where: { sendAttemptCount: { gt: 0 } } }),
+		).toBe(0);
+	},
+);
+it.each([
+	{ firstStale: true, existing: false },
+	{ firstStale: false, existing: false },
+	{ firstStale: true, existing: true },
+])(
+	"preserves each independent current match when another one is stale ($firstStale, $existing)",
+	async ({ firstStale, existing }) => {
+		const f = await fixture();
+		f.sources.push({ ...f.source, id: 61, tmdbId: 43 });
+		const other = { ...f.full, id: 71, tmdbId: 43, title: "Two" };
+		f.destinations.push(other);
+		if (!firstStale) f.destinations.reverse();
+		f.byId.mockImplementation(async (...args: unknown[]) => {
+			if (args[0] === f.full.id) throw new Error("Gone");
+			if (args[0] !== other.id) throw new Error("Unexpected item");
+			return { ...other };
+		});
+		f.update.mockImplementation(async (id, item) => {
+			if (id !== other.id) throw new Error("Wrong item");
+			other.tags = item.tags;
+			return other;
+		});
+		if (!existing) {
+			f.list.mockResolvedValue([]);
+			f.create.mockImplementationOnce(async () => {
+				f.list.mockResolvedValue([{ id: 8, label: "sync" }]);
+				return { id: 8, label: "sync" };
+			});
+		}
+		const result = await f.scheduled();
+		expect(f.create).toHaveBeenCalledTimes(existing ? 0 : 1);
+		expect(f.update).toHaveBeenCalledTimes(1);
+		expect(f.update).toHaveBeenCalledWith(other.id, expect.objectContaining({ tags: [8] }));
+		expect(result.totals).toMatchObject({ labelsApplied: 1, failures: 1 });
+		const sent = await f.db.labelSyncMutationAttempt.findMany({
+			where: { sendAttemptCount: { gt: 0 } },
+		});
+		expect(sent).toHaveLength(existing ? 1 : 2);
+		expect(sent.every((row) => row.status === "verified" && row.tmdbId === other.tmdbId)).toBe(
+			true,
+		);
+	},
+);
+
+it("rechecks the exact creation witness after its claim and before sending", async () => {
+	const f = await fixture();
+	f.list.mockResolvedValue([]);
+	f.byId.mockResolvedValueOnce(f.full).mockResolvedValueOnce({ ...f.full, tmdbId: 43 });
+	await f.scheduled();
+	expect(f.create).not.toHaveBeenCalled();
+	expect(f.update).not.toHaveBeenCalled();
+	const attempts = await f.db.labelSyncMutationAttempt.findMany();
+	expect(attempts).toHaveLength(1);
+	expect(attempts[0]).toMatchObject({ sendAttemptCount: 0, status: "blocked", tmdbId: 42 });
+});
+
 it("does not apply a tag id claimed by two distinct names", async () => {
 	const f = await fixture();
 	f.list.mockResolvedValue([

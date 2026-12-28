@@ -1061,11 +1061,20 @@ it.each(["monitor", "stop-after-claim", "source-changed"])(
 		expect(triggerLabelSyncForItem).toHaveBeenCalledTimes(1);
 	},
 );
-it.each(["unknown", "restored-held", "sending"])(
-	"refuses monitoring through a second saved connection during a %s label attempt",
-	async (status) => {
+it.each([
+	{ status: "unknown", foreign: false },
+	{ status: "restored-held", foreign: false },
+	{ status: "sending", foreign: false },
+	{ status: "unknown", foreign: true },
+	{ status: "restored-held", foreign: true },
+	{ status: "sending", foreign: true },
+])(
+	"refuses monitoring through a second saved connection during a $status label attempt (foreign=$foreign)",
+	async ({ status, foreign }) => {
 		const f = await fixture();
-		const userId = f.instance.userId;
+		const userId = foreign
+			? (await f.db.user.create({ data: { id: "other-owner", username: "other-owner" } })).id
+			: f.instance.userId;
 		await f.db.serviceInstance.create({
 			data: {
 				id: "alias",
@@ -1119,8 +1128,36 @@ it.each(["unknown", "restored-held", "sending"])(
 				url: "/library/monitor",
 				payload: { instanceId, service: "sonarr", itemId, monitored: false },
 			});
-		expect((await attempt(1)).statusCode).toBe(409);
-		expect(read).not.toHaveBeenCalled();
+		if (foreign) {
+			const before = await f.db.labelSyncMutationAttempt.findMany();
+			read
+				.mockRejectedValueOnce(new Error("Connection unavailable"))
+				.mockRejectedValueOnce(new Error("Connection unavailable"));
+			const unavailable = await attempt(2);
+			const blocked = await attempt(1);
+			expect(unavailable.statusCode).toBe(502);
+			expect(blocked.statusCode).toBe(unavailable.statusCode);
+			expect(blocked.json()).toEqual(unavailable.json());
+			expect(read).toHaveBeenCalledTimes(2);
+			const reachable = await attempt(1);
+			expect(reachable.statusCode).toBe(unavailable.statusCode);
+			expect(reachable.json()).toEqual(unavailable.json());
+			const badSeason = (itemId: number) =>
+				f.app.inject({
+					method: "POST",
+					url: "/library/monitor",
+					payload: { instanceId, service: "sonarr", itemId, monitored: false, seasonNumbers: [8] },
+				});
+			const invalid = await badSeason(2);
+			const heldInvalid = await badSeason(1);
+			expect(invalid.statusCode).toBe(400);
+			expect(heldInvalid.statusCode).toBe(invalid.statusCode);
+			expect(heldInvalid.json()).toEqual(invalid.json());
+			expect(await f.db.labelSyncMutationAttempt.findMany()).toEqual(before);
+		} else {
+			expect((await attempt(1)).statusCode).toBe(409);
+			expect(read).not.toHaveBeenCalled();
+		}
 		expect(write).not.toHaveBeenCalled();
 		await attempt(2);
 		expect(write).toHaveBeenCalledTimes(1);
@@ -1130,6 +1167,14 @@ it.each(["unknown", "restored-held", "sending"])(
 it.each([
 	"lost-cleanup",
 	"read-timeout",
+	"witness-timeout",
+	"source-timeout",
+	"wildcard-source-timeout",
+	"inventory-timeout",
+	"initial-tag-timeout",
+	"initial-item-timeout",
+	"created-before-timeout",
+	"lost-create",
 	"lost-put",
 	"save-timeout",
 	"reservation-lost-response",
@@ -1140,8 +1185,18 @@ it.each([
 	"reconciles a real destination ledger after %s without inferring permission from fresh absence",
 	async (fault) => {
 		const f = await fixture();
-		const recoverable = !["lost-cleanup", "lost-put"].includes(fault);
+		const recoverable = !["lost-cleanup", "lost-put", "lost-create"].includes(fault);
+		const missingTag = ["witness-timeout", "created-before-timeout", "lost-create"].includes(fault);
+		const early = [
+			"witness-timeout",
+			"source-timeout",
+			"wildcard-source-timeout",
+			"initial-tag-timeout",
+			"initial-item-timeout",
+			"inventory-timeout",
+		].includes(fault);
 		const second = fault === "two-destinations";
+		const wildcard = fault === "wildcard-source-timeout";
 		const other = { id: 15, tmdbId: 100, title: "Other", tags: [] as number[] };
 		const otherPut = vi.fn(async (_id: number, item: typeof other) => {
 			other.tags = item.tags;
@@ -1164,7 +1219,7 @@ it.each([
 				id: "rule",
 				userId,
 				name: "label",
-				sourceInstanceId: instanceId,
+				sourceInstanceId: wildcard ? null : instanceId,
 				sourceService: "sonarr",
 				sourceTagName: "test-tag",
 				destService: "sonarr",
@@ -1172,6 +1227,19 @@ it.each([
 				destTagName: "sync",
 			},
 		});
+		if (wildcard) {
+			await f.db.serviceInstance.create({
+				data: {
+					id: "unrelated-source",
+					userId,
+					service: "SONARR",
+					baseUrl: "https://unrelated.invalid",
+					label: "unrelated",
+					encryptedApiKey: "test",
+					encryptionIv: "iv",
+				},
+			});
+		}
 		if (second) {
 			await f.db.serviceInstance.create({
 				data: {
@@ -1201,8 +1269,28 @@ it.each([
 		const unregister = registerLabelSyncMutationAdmission(f.db, { isOpen: () => true });
 		const live = { id: 11, tmdbId: 100, title: "Target", tags: [] as number[] };
 		let reads = 0;
+		const sourceTags = vi.fn(async () => [{ id: 1, label: "test-tag" }]);
+		const unrelated = { id: 17, tmdbId: 444, title: "Independent", tags: [1] };
+		const inventory = vi.fn(async () =>
+			wildcard ? [structuredClone(live), { ...unrelated, tags: [] }] : [structuredClone(live)],
+		);
+		const tags = vi.fn(async () => (missingTag ? [] : [{ id: 8, label: "sync" }]));
+		const createTag = vi.fn(async () => {
+			if (fault === "lost-create") throw new Error("lost response after tag creation");
+			tags.mockResolvedValue([{ id: 8, label: "sync" }]);
+			return { id: 8, label: "sync" };
+		});
+		if (fault === "source-timeout" || wildcard)
+			sourceTags.mockRejectedValueOnce(new Error("unavailable"));
+		if (fault === "inventory-timeout") inventory.mockRejectedValueOnce(new Error("unavailable"));
+		if (fault === "initial-tag-timeout") tags.mockRejectedValueOnce(new Error("unavailable"));
 		const read = vi.fn(async () => {
-			if (++reads === 2 && fault === "read-timeout") throw new Error("failed before PUT");
+			reads++;
+			if (reads === 1 && ["witness-timeout", "initial-item-timeout"].includes(fault))
+				throw new Error("unavailable before claim");
+			if (reads === 3 && fault === "created-before-timeout")
+				throw new Error("unavailable after verified tag before item claim");
+			if (reads === 2 && fault === "read-timeout") throw new Error("failed before PUT");
 			return structuredClone(live);
 		});
 		const put = vi.fn(async (_id: number, item: typeof live) => {
@@ -1220,28 +1308,33 @@ it.each([
 				...args,
 				arrClientFactory: {
 					create: ({ id }: { id: string }) =>
-						id === "other-dest"
+						id === "unrelated-source"
 							? {
-									tag: { getAll: async () => [{ id: 8, label: "sync" }] },
-									series: {
-										getAll: async () => [structuredClone(other)],
-										getById: async () => structuredClone(other),
-										update: otherPut,
-									},
+									tag: { getAll: async () => [{ id: 1, label: "test-tag" }] },
+									series: { getAll: async () => [unrelated] },
 								}
-							: id === instanceId
+							: id === "other-dest"
 								? {
-										tag: { getAll: async () => [{ id: 1, label: "test-tag" }] },
-										series: { getAll: async () => [f.items[0]] },
-									}
-								: {
 										tag: { getAll: async () => [{ id: 8, label: "sync" }] },
 										series: {
-											getAll: async () => [structuredClone(live)],
-											getById: read,
-											update: put,
+											getAll: async () => [structuredClone(other)],
+											getById: async () => structuredClone(other),
+											update: otherPut,
 										},
-									},
+									}
+								: id === instanceId
+									? {
+											tag: { getAll: sourceTags },
+											series: { getAll: async () => [f.items[0]] },
+										}
+									: {
+											tag: { getAll: tags, create: createTag },
+											series: {
+												getAll: inventory,
+												getById: read,
+												update: put,
+											},
+										},
 				} as never,
 			}),
 		);
@@ -1298,12 +1391,17 @@ it.each([
 			await f.run();
 			patch.mockRestore();
 			const attempts = await f.db.labelSyncMutationAttempt.findMany();
-			expect(attempts).toHaveLength(second ? 2 : 1);
+			expect(attempts).toHaveLength(early ? 0 : second ? 2 : 1);
 			if (second) {
 				expect(otherPut).toHaveBeenCalledOnce();
 				other.tags = [];
 			}
-			if (recoverable) {
+			if (early || fault === "created-before-timeout" || fault === "lost-create") {
+				expect(createTag).toHaveBeenCalledTimes(early ? 0 : 1);
+				expect(put).not.toHaveBeenCalled();
+				if (!early)
+					expect(attempts[0]?.status).toBe(fault === "lost-create" ? "unknown" : "verified");
+			} else if (recoverable) {
 				if (fault === "monitor-conflicts") expect(conflicts).toBe(2);
 				expect(attempts.find((a) => a.ruleId === "rule")?.sendAttemptCount).toBe(0);
 				expect(put).not.toHaveBeenCalled();
@@ -1315,7 +1413,16 @@ it.each([
 			}
 			await f.db.$disconnect();
 			for (let i = 0; i < 2; i++) expect((await f.run())?.success).toBe(true);
-			expect(put).toHaveBeenCalledOnce();
+			expect(put).toHaveBeenCalledTimes(fault === "lost-create" ? 0 : 1);
+			expect(createTag).toHaveBeenCalledTimes(missingTag ? 1 : 0);
+			if (wildcard) {
+				expect(put).toHaveBeenCalledWith(
+					live.id,
+					expect.objectContaining({ tmdbId: live.tmdbId, tags: [8] }),
+				);
+				expect(sourceTags).toHaveBeenCalledTimes(2);
+				expect(read.mock.calls.every((args) => (args as unknown[])[0] === live.id)).toBe(true);
+			}
 			expect(live.tags).toEqual(recoverable ? [8] : []);
 			const cursor = JSON.parse(
 				(await f.db.libraryCache.findUniqueOrThrow({ where: { id: "prior-1" } })).data,

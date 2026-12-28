@@ -157,6 +157,20 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 		if (result.failed) sourceFailures++;
 	}
 
+	// Targeted execution: when a caller (event-driven trigger) only wants to
+	// sync ONE item, filter the candidate list to that tmdbId before writing.
+	// Source reads stay unchanged because the readers don't know about
+	// tmdbId-level filtering — cheap to filter here instead.
+	const candidatesForWriter =
+		opts.targetTmdbId !== undefined
+			? allCandidates.filter((c) => c.tmdbId === opts.targetTmdbId)
+			: allCandidates;
+
+	// An all-sources rule can return unrelated matches while the requested
+	// source is unavailable. Only the filtered list says whether this
+	// invocation has a destination to offer.
+	if (sourceFailures > 0 && candidatesForWriter.length === 0) opts.delivery?.readFailed();
+
 	if (allCandidates.length === 0) {
 		const totals: LabelSyncRunResult["totals"] = {
 			sourceInstancesScanned: sourceInstances.length,
@@ -178,15 +192,6 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 			totals,
 		};
 	}
-
-	// Targeted execution: when a caller (event-driven trigger) only wants to
-	// sync ONE item, filter the candidate list to that tmdbId before writing.
-	// Source reads stay unchanged because the readers don't know about
-	// tmdbId-level filtering — cheap to filter here instead.
-	const candidatesForWriter =
-		opts.targetTmdbId !== undefined
-			? allCandidates.filter((c) => c.tmdbId === opts.targetTmdbId)
-			: allCandidates;
 
 	if (opts.targetTmdbId !== undefined && candidatesForWriter.length === 0) {
 		// The targeted item doesn't have the source tag — rule simply

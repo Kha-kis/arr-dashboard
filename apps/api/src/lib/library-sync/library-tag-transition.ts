@@ -346,8 +346,9 @@ export async function dispatchTags(
 		} catch {
 			// Keep this claim, but leave other tag names independently eligible.
 		}
-		// Only a confirmed, retired pre-send read failure may resume on the
-		// next complete publication. Previously offered targets remain spent.
+		// A read failure may resume after the next full publication only if
+		// no claim was made or it was retired before transport. Previously
+		// offered targets remain spent.
 		entry.phase = retryRead ? "pending" : "held";
 		if (!(await save())) return fired;
 		log.warn(

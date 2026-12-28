@@ -13,7 +13,7 @@ import {
 	isSonarrClient,
 } from "../../lib/arr/client-helpers.js";
 import { acquireArrItemWriteLock } from "../../lib/arr/item-write-lock.js";
-import { arrLabelWritePending } from "../../lib/label-sync/label-target-fence.js";
+import { arrLabelWriteConflict } from "../../lib/label-sync/label-target-fence.js";
 import {
 	areRequestedMonitorRowsConfirmed,
 	isMonitoringResourceForTarget,
@@ -196,7 +196,8 @@ export const registerMonitorRoutes: FastifyPluginCallback = (app, _opts, done) =
 		let releaseTarget: (() => void) | undefined;
 		try {
 			releaseTarget = await acquireArrItemWriteLock(instance, itemId);
-			if (await arrLabelWritePending(app.prisma, instance, itemId))
+			const conflict = await arrLabelWriteConflict(app.prisma, instance, itemId, instance.userId);
+			if (conflict === "own")
 				return reply
 					.status(409)
 					.send({ error: "A label change is still being verified for this item." });
@@ -204,6 +205,7 @@ export const registerMonitorRoutes: FastifyPluginCallback = (app, _opts, done) =
 			let expectedSeasons: ReturnType<typeof monitoringSeasons>;
 			if (isRadarrClient(client)) {
 				const current = await client.movie.getById(itemId);
+				if (conflict) return unconfirmed(reply);
 				if (
 					!isMonitoringResourceForTarget(current, itemId) ||
 					!(await sourceCurrent(app, instance))
@@ -222,6 +224,9 @@ export const registerMonitorRoutes: FastifyPluginCallback = (app, _opts, done) =
 				if (!seasons) return unconfirmed(reply);
 				if (selected?.some((number) => !seasons.some((season) => season.seasonNumber === number)))
 					return reply.status(400).send({ error: "Invalid season selection" });
+				// Keep validation identical for a shared endpoint, even when another
+				// account has an unresolved operation on this physical target.
+				if (conflict) return unconfirmed(reply);
 				expectedSeasons = seasons.map((season) => ({
 					...season,
 					monitored: selected?.length

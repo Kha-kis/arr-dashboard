@@ -10835,7 +10835,7 @@ async function unmonitorInArr(
 			: undefined;
 	try {
 		if (releaseTarget && (await arrLabelWritePending(prisma, instance, arrItemId)))
-			throw new Error("Unresolved label change on the monitoring target");
+			throw new Error("Monitoring update not confirmed");
 		const client = arrClientFactory.create(instance);
 
 		switch (instance.service) {

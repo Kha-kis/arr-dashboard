@@ -16,21 +16,42 @@ export async function arrLabelWritePending(
 	instance: Pick<ServiceInstance, "id" | "service" | "baseUrl">,
 	targetId: string | number,
 ) {
-	if (instance.service !== "SONARR" && instance.service !== "RADARR") return false;
+	return (await arrLabelWriteConflict(db, instance, targetId)) !== null;
+}
+
+/** All aliases veto a conflicting write. Only a claim and a destination owned
+ * by the authenticated caller justify a specific conflict response. */
+export async function arrLabelWriteConflict(
+	db: DB,
+	instance: Pick<ServiceInstance, "id" | "service" | "baseUrl">,
+	targetId: string | number,
+	callerId?: string,
+): Promise<"own" | "blocked" | null> {
+	if (instance.service !== "SONARR" && instance.service !== "RADARR") return null;
 	const rows = await db.labelSyncMutationAttempt.findMany({
 		where: {
 			provider: instance.service.toLowerCase(),
 			targetItemId: String(targetId),
 			status: { in: [...LABEL_SYNC_MUTATION_UNRESOLVED_STATUSES] },
 		},
-		select: { destinationInstanceId: true, destination: { select: { baseUrl: true } } },
+		select: {
+			userId: true,
+			destinationInstanceId: true,
+			destination: { select: { baseUrl: true, userId: true } },
+		},
 	});
 	const endpoint = arrEndpoint(instance.baseUrl);
-	return rows.some(
-		(row) =>
-			row.destinationInstanceId === instance.id ||
-			arrEndpoint(row.destination.baseUrl) === endpoint,
-	);
+	let blocked = false;
+	for (const row of rows) {
+		if (
+			row.destinationInstanceId !== instance.id &&
+			arrEndpoint(row.destination.baseUrl) !== endpoint
+		)
+			continue;
+		if (callerId && row.userId === callerId && row.destination.userId === callerId) return "own";
+		blocked = true;
+	}
+	return blocked ? "blocked" : null;
 }
 
 export async function plexLabelWritePending(

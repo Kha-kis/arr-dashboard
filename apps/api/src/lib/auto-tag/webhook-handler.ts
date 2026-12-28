@@ -159,7 +159,7 @@ export async function processWebhook(opts: {
 		if (err instanceof AutoTagAuthorityChangedError)
 			return {
 				status: "ignored",
-				message: "ARR connection changed; no tags applied.",
+				message: "ARR target could not be confirmed. No tags applied.",
 				tagsApplied: 0,
 				rulesEvaluated: applicable.length,
 			};
@@ -204,7 +204,7 @@ export async function processWebhook(opts: {
 		if (await arrLabelWritePending(deps.prisma, instance, event.arrItemId))
 			return {
 				status: "ignored",
-				message: "A label change is pending for this item.",
+				message: "ARR target could not be confirmed. No tags applied.",
 				tagsApplied: 0,
 				rulesEvaluated: applicable.length,
 			};
@@ -232,7 +232,7 @@ export async function processWebhook(opts: {
 		if (usesWriteEvidence && !(await isCurrentAutoTagTarget(deps.prisma, user.id, instance))) {
 			return {
 				status: "ignored",
-				message: "ARR connection changed; no tags applied.",
+				message: "ARR target could not be confirmed. No tags applied.",
 				tagsApplied: 0,
 				rulesEvaluated: applicable.length,
 			};

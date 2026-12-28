@@ -1,12 +1,10 @@
 /**
  * Destination writer for Sonarr / Radarr instances.
  *
- * Get-or-create the destination tag, fetch matching items by tmdbId, then
- * merge the tag id into each item's `tags` array via `series.update` /
- * `movie.update`.
+ * Confirm a current destination match before creating a missing tag. Merge
+ * the tag into each item's current resource via `series.update` / `movie.update`.
  */
 
-import { ArrError } from "arr-sdk";
 import type { ArrClient } from "../../arr/client-factory.js";
 import { acquireArrItemWriteLock } from "../../arr/item-write-lock.js";
 import type { ServiceType } from "../../prisma.js";
@@ -40,6 +38,41 @@ const RADARR: ArrWriterConfig = {
 export const sonarrDestWriter: DestWriter = createWriter(SONARR);
 export const radarrDestWriter: DestWriter = createWriter(RADARR);
 
+type Listing = { id: number; tmdbId?: number | null };
+
+function positiveId(id: unknown): id is number {
+	return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+}
+
+function currentItem(
+	value: unknown,
+	listing: Listing,
+): value is { id: number; tmdbId: number; tags: number[] } {
+	if (!value || typeof value !== "object") return false;
+	const item = value as Record<string, unknown>;
+	return (
+		positiveId(listing.id) &&
+		positiveId(listing.tmdbId) &&
+		item.id === listing.id &&
+		item.tmdbId === listing.tmdbId &&
+		Array.isArray(item.tags) &&
+		item.tags.every(positiveId) &&
+		new Set(item.tags).size === item.tags.length
+	);
+}
+
+// Reads before a claim cannot have sent this target. Preserve every prior
+// offer and let the next complete publication obtain fresh evidence. Never
+// use this helper for readback after a send or an ambiguous claim.
+async function beforeClaim<T>(opts: DestWriterOpts, read: () => Promise<T>): Promise<T> {
+	try {
+		return await read();
+	} catch (error) {
+		opts.delivery?.readFailed();
+		throw error;
+	}
+}
+
 function createWriter(config: ArrWriterConfig): DestWriter {
 	return {
 		prismaService: config.prismaService,
@@ -66,24 +99,33 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 					service: destInstance.service,
 					label: destInstance.label,
 				});
-			} catch (err) {
-				log.warn({ err }, "Failed to initialize destination *arr client");
+			} catch {
+				log.warn(
+					{ category: "label-destination-client" },
+					"Failed to initialize destination *arr client",
+				);
 				return { matchesFound: 0, labelsApplied: 0, failures: relevant.length };
 			}
 
-			let arrItems: Array<{ id: number; tmdbId?: number | null; tags?: number[] | null }>;
+			let arrItems: Listing[];
+			// biome-ignore lint/suspicious/noExplicitAny: SDK union typing requires runtime accessor
+			const resource = (arrClient as any)[config.itemsAccessor];
 			try {
-				// biome-ignore lint/suspicious/noExplicitAny: SDK union typing requires runtime accessor
-				const resource = (arrClient as any)[config.itemsAccessor];
-				arrItems = (await resource.getAll()) as typeof arrItems;
-			} catch (err) {
-				log.warn({ err }, "Failed to fetch destination *arr items");
+				arrItems = (await beforeClaim(opts, () => resource.getAll())) as Listing[];
+				if (
+					!Array.isArray(arrItems) ||
+					arrItems.some((item) => !positiveId(item?.id)) ||
+					new Set(arrItems.map((item) => item.id)).size !== arrItems.length
+				)
+					throw new Error("Unconfirmed destination inventory");
+			} catch {
+				log.warn({ category: "label-destination-read" }, "Failed to fetch destination *arr items");
 				return { matchesFound: 0, labelsApplied: 0, failures: relevant.length };
 			}
 
 			const wantTmdbIds = new Set(relevant.map((c: MatchCandidate) => c.tmdbId));
 			const matched = arrItems.filter(
-				(item) => typeof item.tmdbId === "number" && wantTmdbIds.has(item.tmdbId),
+				(item) => positiveId(item.tmdbId) && wantTmdbIds.has(item.tmdbId),
 			);
 
 			if (!matched.length) return { matchesFound: 0, labelsApplied: 0, failures: 0 };
@@ -91,7 +133,9 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 			let confirm: Awaited<ReturnType<typeof pendingLabelObservations>>;
 			try {
 				confirm = await pendingLabelObservations(opts);
-				tagId = await ensureTag(arrClient, opts, config.mediaType, matched[0]!.tmdbId!, confirm);
+				tagId = await ensureTag(arrClient, opts, config.mediaType, matched, confirm, async (item) =>
+					currentItem(await resource.getById(item.id), item),
+				);
 			} catch {
 				log.warn({ category: "label-destination-tag" }, "Unable to confirm destination tag");
 				return { matchesFound: matched.length, labelsApplied: 0, failures: matched.length };
@@ -103,25 +147,16 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 				let releaseTarget: (() => void) | undefined;
 				try {
 					releaseTarget = await acquireArrItemWriteLock(destInstance, item.id);
-					// biome-ignore lint/suspicious/noExplicitAny: SDK union typing requires runtime accessor
-					const resource = (arrClient as any)[config.itemsAccessor];
 					// Radarr/Sonarr PUT endpoints require the full resource —
 					// validators reject partial bodies with errors like
 					// "'Quality Profile Id' must be greater than '0'". Fetch the
 					// current item so the update preserves every field the *arr
 					// expects.
-					let fullItem = await resource.getById(item.id);
-					if (
-						!fullItem ||
-						fullItem.id !== item.id ||
-						fullItem.tmdbId !== item.tmdbId ||
-						!Array.isArray(fullItem.tags) ||
-						!fullItem.tags.every(
-							(tag: unknown) => typeof tag === "number" && Number.isInteger(tag) && tag > 0,
-						)
-					) {
+					const first = await beforeClaim(opts, () => resource.getById(item.id));
+					if (!currentItem(first, item)) {
 						throw new Error("Current *arr item identity or tag evidence is inconsistent");
 					}
+					let fullItem = first;
 					let existingTags: number[] = fullItem.tags;
 					const target = {
 						mediaType: config.mediaType,
@@ -132,9 +167,7 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 					const observe = async () => {
 						const latest = await resource.getById(item.id);
 						return (
-							latest?.id === item.id &&
-							latest.tmdbId === item.tmdbId &&
-							Array.isArray(latest.tags) &&
+							currentItem(latest, item) &&
 							latest.tags.includes(tagId) &&
 							(await readTag(arrClient, opts.rule.destTagName))?.id === tagId
 						);
@@ -159,13 +192,7 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 						async () => {
 							const fresh = await resource.getById(item.id);
 							if (
-								!fresh ||
-								fresh.id !== item.id ||
-								fresh.tmdbId !== item.tmdbId ||
-								!Array.isArray(fresh.tags) ||
-								fresh.tags.some(
-									(id: unknown) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0,
-								) ||
+								!currentItem(fresh, item) ||
 								fresh.tags.includes(tagId) ||
 								(await readTag(arrClient, opts.rule.destTagName))?.id !== tagId
 							)
@@ -176,10 +203,9 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 						},
 					);
 					labelsApplied++;
-				} catch (err) {
-					const reason = err instanceof ArrError ? err.message : String(err);
+				} catch {
 					log.warn(
-						{ err: reason, itemId: item.id, tmdbId: item.tmdbId },
+						{ category: "label-destination-write", itemId: item.id, tmdbId: item.tmdbId },
 						"Failed to update *arr item tags",
 					);
 					failures++;
@@ -193,8 +219,10 @@ function createWriter(config: ArrWriterConfig): DestWriter {
 	};
 }
 
-async function readTag(client: ArrClient, label: string) {
-	const tags = (await client.tag.getAll()) as Array<{ id: number; label: string }>;
+async function readTag(client: ArrClient, label: string, before?: DestWriterOpts) {
+	const tags = (
+		before ? await beforeClaim(before, () => client.tag.getAll()) : await client.tag.getAll()
+	) as Array<{ id: number; label: string }>;
 	const ids = new Set<number>();
 	const names = new Set<string>();
 	for (const tag of tags) {
@@ -218,24 +246,47 @@ async function ensureTag(
 	client: ArrClient,
 	opts: DestWriterOpts,
 	mediaType: "series" | "movie",
-	tmdbId: number,
+	matches: readonly Listing[],
 	confirm: Awaited<ReturnType<typeof pendingLabelObservations>>,
+	currentMatch: (item: Listing) => Promise<boolean>,
 ): Promise<number> {
 	const label = opts.rule.destTagName;
 	const read = () => readTag(client, label);
 	const target = {
 		mediaType,
-		tmdbId,
+		tmdbId: matches[0]!.tmdbId!,
 		libraryId: "tags",
 		targetItemId: arrTagTarget(label),
 	};
 	const release = await acquireArrItemWriteLock(opts.destInstance, target.targetItemId);
 	try {
-		const existing = await read();
+		const existing = await readTag(client, label, opts);
 		if (existing) {
 			await confirm(target, async () => (await read())?.id === existing.id);
 			return existing.id;
 		}
+		// A service-wide tag needs one real target. A stale first list entry
+		// must not suppress other matches. Bind the claim to the witness, then
+		// verify that same item once more at the final pre-send boundary.
+		let witness: Listing | undefined;
+		let unavailable = false;
+		for (const item of matches) {
+			if (
+				await currentMatch(item).catch(() => {
+					unavailable = true;
+					return false;
+				})
+			) {
+				witness = item;
+				break;
+			}
+		}
+		if (!witness) {
+			if (unavailable) opts.delivery?.readFailed();
+			throw new Error("No current destination item");
+		}
+		const confirmed = witness;
+		target.tmdbId = confirmed.tmdbId!;
 		const created = await guardedLabelWrite(
 			opts,
 			target,
@@ -248,7 +299,7 @@ async function ensureTag(
 				Number.isSafeInteger(value.id) &&
 				value.id > 0 &&
 				(await read())?.id === value.id,
-			async () => !(await read()),
+			async () => !(await read()) && (await currentMatch(confirmed)),
 		);
 		return created.id;
 	} finally {
