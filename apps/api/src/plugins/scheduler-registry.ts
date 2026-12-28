@@ -1,11 +1,51 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
+import { isRestoreRuntimeContention } from "../lib/backup/restore-runtime-admission.js";
 import {
 	CleanupMaintenanceConflictError,
 	withCleanupOperationGuard,
 } from "../lib/library-cleanup/cleanup-maintenance-gate.js";
 import { KNOWN_JOBS } from "../lib/scheduler-registry/job-definitions.js";
-import { SchedulerRegistry } from "../lib/scheduler-registry/scheduler-registry.js";
+import {
+	SchedulerRegistry,
+	type TickWrapper,
+} from "../lib/scheduler-registry/scheduler-registry.js";
+
+// An inventory tick can outlast a short SQLite writer. A callback or a
+// release failure can follow real work, so only pre-entry refusals may wait.
+async function admitPeriodicTick<T>(
+	admit: TickWrapper,
+	operation: () => Promise<T>,
+	signal: AbortSignal,
+): Promise<T> {
+	let entered = false;
+	const attempt = (refusal?: unknown) =>
+		admit(() => {
+			if (signal.aborted) throw refusal ?? signal.reason;
+			// Cleanup verifies the inherited ticket again. Mark entry only after
+			// both proofs and the maintenance gate, immediately before the job.
+			return withCleanupOperationGuard(() => {
+				if (signal.aborted) throw refusal ?? signal.reason;
+				entered = true;
+				return operation();
+			});
+		});
+	try {
+		return await attempt();
+	} catch (error) {
+		if (entered || signal.aborted || !isRestoreRuntimeContention(error)) throw error;
+		// The first ticket is settled. Hold only the registry reservation while
+		// waiting. Obtain fresh ownership and maintenance checks exactly once.
+		try {
+			await delay(200, undefined, { signal });
+		} catch {
+			throw error;
+		}
+		if (signal.aborted) throw error;
+		return attempt(error);
+	}
+}
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -29,13 +69,14 @@ declare module "fastify" {
  */
 const schedulerRegistryPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const admit: TickWrapper = (operation) =>
+			app.restoreRuntime.runIndependentOperation(operation, "scheduler");
 		const registry = new SchedulerRegistry(
 			undefined,
-			(operation) =>
-				app.restoreRuntime.runIndependentOperation(
-					() => withCleanupOperationGuard(operation),
-					"scheduler",
-				),
+			(operation, signal) =>
+				signal
+					? admitPeriodicTick(admit, operation, signal)
+					: admit(() => withCleanupOperationGuard(operation)),
 			(error) => error instanceof CleanupMaintenanceConflictError,
 		);
 		// Pre-register every known job so the /api/system/jobs surface always

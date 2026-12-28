@@ -160,6 +160,7 @@ const nativeInventorySchedulerPlugin = fastifyPlugin(
 				.track(
 					JOB_ID.nativeInventory,
 					async () => await runNativeInventorySchedulerTick(app, { signal: shutdown.signal }),
+					{ retryBusyAdmission: shutdown.signal },
 				)
 				.catch(() => {
 					// Registry admission can reject before the tick body runs. Timer
@@ -183,8 +184,11 @@ const nativeInventorySchedulerPlugin = fastifyPlugin(
 			)
 				return;
 			retentionRunning = app.schedulerRegistry
-				.track(JOB_ID.nativeInventoryRetention, async () =>
-					runNativeInventoryRetentionTick(app, { signal: shutdown.signal, retentionState }),
+				.track(
+					JOB_ID.nativeInventoryRetention,
+					async () =>
+						runNativeInventoryRetentionTick(app, { signal: shutdown.signal, retentionState }),
+					{ retryBusyAdmission: shutdown.signal },
 				)
 				.catch((error: unknown) => {
 					if (!(error instanceof NativeInventoryRetentionTickError))

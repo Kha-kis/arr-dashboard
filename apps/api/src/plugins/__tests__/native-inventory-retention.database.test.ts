@@ -10,6 +10,7 @@ import Fastify from "fastify";
 import fp from "fastify-plugin";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestPrismaClient } from "../../lib/__tests__/test-prisma.js";
+import * as admission from "../../lib/backup/restore-runtime-admission.js";
 import { openRestoreRuntime } from "../../lib/backup/restore-runtime-admission.js";
 import {
 	createRuntimePrismaClient,
@@ -512,6 +513,74 @@ afterEach(settleFixtures);
 afterAll(() => rmSync(templateDirectory, { recursive: true, force: true }));
 
 describe("independent native retention with real SQLite and registry", () => {
+	it.each(["independent", "inherited"])(
+		"admits both due jobs once after a short DELETE writer blocks the %s proof",
+		async (phase) => {
+			const f = await fixture("delete", 3);
+			f.useRealDeadlines();
+			const peer = new Database(f.path, { fileMustExist: true, timeout: 0 });
+			const tracked = vi.spyOn(f.app.schedulerRegistry, "track");
+			const classify = admission.isRestoreRuntimeContention;
+			let released = false;
+			const releaseOnRefusal = (error: unknown) => {
+				const busy = classify(error);
+				if (busy && peer.inTransaction) {
+					peer.exec("ROLLBACK");
+					released = true;
+				}
+				return busy;
+			};
+			try {
+				if (phase === "independent") {
+					peer.exec("BEGIN EXCLUSIVE");
+					vi.spyOn(admission, "isRestoreRuntimeContention").mockImplementation(releaseOnRefusal);
+				} else {
+					const inherited = admission.withRestoreRuntimeOperation;
+					// Release only on this proof's rejection. A sibling can time out
+					// independently while the inherited ticket is being rechecked.
+					vi.spyOn(admission, "withRestoreRuntimeOperation").mockImplementationOnce(
+						async <T>(run: () => Promise<T>) => {
+							admission.assertRestoreRuntimeTicket(f.runtime);
+							peer.exec("BEGIN EXCLUSIVE");
+							let entered = false;
+							try {
+								return await inherited(() => {
+									entered = true;
+									return run();
+								});
+							} catch (error) {
+								if (!entered) releaseOnRefusal(error);
+								throw error;
+							}
+						},
+					);
+				}
+				f.start(true);
+				await f.idle();
+				expect(released).toBe(true);
+				for (const id of [JOB_ID.nativeInventory, RETENTION_JOB] as const) {
+					const calls = tracked.mock.calls.filter(([job]) => job === id);
+					expect(calls).toHaveLength(1);
+					expect(calls[0]?.[2]?.retryBusyAdmission).toBeInstanceOf(AbortSignal);
+					expect(f.app.schedulerRegistry.getStatus(id)).toMatchObject({
+						state: "idle",
+						totalRuns: 1,
+						totalFailures: 0,
+					});
+				}
+				expect(provider.schedule).toHaveBeenCalledOnce();
+				expect(provider.work).toHaveBeenCalledOnce();
+				expect(
+					f.messages.filter((row) => row.category === "native-inventory-retention"),
+				).toHaveLength(1);
+				await f.checkProtected();
+			} finally {
+				if (peer.inTransaction) peer.exec("ROLLBACK");
+				peer.close();
+			}
+		},
+	);
+
 	it("cleans up the fixture and restores test globals when app close rejects", async () => {
 		const failure = new Error("Synthetic app close failure");
 		const f = await fixture("wal", 3, undefined, undefined, async () => {
