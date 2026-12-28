@@ -37,6 +37,53 @@ describe("PlexClient authoritative inventory completeness", () => {
 		vi.clearAllMocks();
 	});
 
+	it.each([400, 401, 408, 429, 500, 503])(
+		"separates a page HTTP %i from a catalog change",
+		async (status) => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response(null, { status })),
+			);
+			const interrupted = vi.fn();
+			const result = await new PlexClient(
+				"http://plex.test",
+				"token",
+				log,
+			).getLibraryItemsWithCoverage("movies", interrupted);
+			expect(result).toMatchObject({ items: [], reason: "page-failure" });
+			expect(interrupted).toHaveBeenCalledTimes([400, 401].includes(status) ? 0 : 1);
+		},
+	);
+	it.each(["disconnect", "timeout", "malformed"] as const)(
+		"distinguishes a %s after successful headers",
+		async (fault) => {
+			const body =
+				fault === "malformed"
+					? "{bad"
+					: new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(new TextEncoder().encode('{"MediaContainer":'));
+								controller.error(
+									fault === "timeout"
+										? new DOMException("timeout", "TimeoutError")
+										: new TypeError("closed stream"),
+								);
+							},
+						});
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async () => new Response(body, { headers: { "content-type": "application/json" } })),
+			);
+			const interrupted = vi.fn();
+			const result = await new PlexClient(
+				"http://plex.test",
+				"token",
+				log,
+			).getLibraryItemsWithCoverage("movies", interrupted);
+			expect(result).toMatchObject({ items: [], reason: "page-failure" });
+			expect(interrupted).toHaveBeenCalledTimes(fault === "malformed" ? 0 : 1);
+		},
+	);
 	it("paginates every library item before exposing the inventory", async () => {
 		const firstPage = Array.from({ length: 200 }, (_, index) => libraryItem(index + 1));
 		const fetchMock = vi
@@ -203,7 +250,9 @@ describe("PlexClient authoritative inventory completeness", () => {
 		);
 		const client = new PlexClient("http://plex.test", "token", log);
 
-		const result = await client.getLibraryItemsWithCoverage("movies");
+		const interrupted = vi.fn();
+		const result = await client.getLibraryItemsWithCoverage("movies", interrupted);
+		expect(interrupted).not.toHaveBeenCalled();
 
 		expect(result.items).toEqual([]);
 		expect(result.expectedRawCount).toBe(4);

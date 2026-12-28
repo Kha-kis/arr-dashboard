@@ -12,7 +12,10 @@ import {
 	withIndependentCleanupOperationGuard,
 } from "../library-cleanup/cleanup-maintenance-gate.js";
 import { createLogger } from "../logger.js";
-import type { NotificationService } from "../notifications/notification-service.js";
+import type {
+	LibraryNotificationPublication,
+	NotificationService,
+} from "../notifications/notification-service.js";
 import {
 	passthroughTickWrapper,
 	type TickWrapper,
@@ -385,10 +388,11 @@ export class LibrarySyncScheduler {
 					const stuckThreshold = 30 * 60 * 1000; // 30 minutes
 					if (now.getTime() - lastUpdate.getTime() > stuckThreshold) {
 						// Reset stuck sync
-						await this.app.prisma.librarySyncStatus.update({
-							where: { instanceId: instance.id },
+						const reset = await this.app.prisma.librarySyncStatus.updateMany({
+							where: { instanceId: instance.id, syncInProgress: true, updatedAt: lastUpdate },
 							data: { syncInProgress: false },
 						});
+						if (reset.count !== 1) continue;
 						log.warn({ instanceId: instance.id }, "Reset stuck sync status");
 					} else {
 						continue;
@@ -466,9 +470,13 @@ export class LibrarySyncScheduler {
 					"Starting library sync",
 				);
 
+				const notifications = this.app.notificationService;
 				const result = await syncInstance(
 					{
 						prisma: this.app.prisma,
+						dbProvider: this.app.dbProvider,
+						admitDownloads: (changes, publication) =>
+							sendNewDownloadNotification(notifications, changes, instance, publication),
 						arrClientFactory: this.app.arrClientFactory,
 						encryptor: this.app.encryptor,
 						log: this.app.log,
@@ -480,18 +488,6 @@ export class LibrarySyncScheduler {
 					{ instanceId: instance.id, instanceLabel: instance.label, success: result.success },
 					"Library sync completed",
 				);
-
-				// Notify about newly downloaded content detected by the sync executor.
-				if (result.success && result.newDownloads.length > 0) {
-					await sendNewDownloadNotification(this.app.notificationService, result, instance).catch(
-						(err) => {
-							log.warn(
-								{ err, instanceLabel: instance.label },
-								"New content notification dispatch failed",
-							);
-						},
-					);
-				}
 
 				return result;
 			} finally {
@@ -525,6 +521,7 @@ export async function sendNewDownloadNotification(
 	notificationService: Pick<NotificationService, "notify">,
 	result: Pick<SyncResult, "newDownloads">,
 	instance: { label: string; service: string; userId: string },
+	publication?: LibraryNotificationPublication,
 ): Promise<void> {
 	const titles = result.newDownloads.slice(0, 5).map((download) => download.title);
 	const remaining = result.newDownloads.length - titles.length;
@@ -543,6 +540,7 @@ export async function sendNewDownloadNotification(
 			},
 		},
 		{ userId: instance.userId },
+		publication,
 	);
 }
 

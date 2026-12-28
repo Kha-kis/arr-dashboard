@@ -71,9 +71,12 @@ const mockServicesQueryState: {
 };
 
 let fieldOptionsFailed = false;
+let fieldOptionsFetching = false;
 vi.mock("@/hooks/api/useLibraryCleanup", () => ({
 	useCleanupFieldOptions: () => ({
 		data: fieldOptionsFailed ? undefined : mockFieldOptions,
+		isFetching: fieldOptionsFetching,
+		isError: fieldOptionsFailed,
 		isLoading: false,
 	}),
 }));
@@ -187,6 +190,7 @@ describe("CleanupRuleDialog", () => {
 		mockServicesQueryState.isError = false;
 		mockFieldOptions.hasPlex = false;
 		fieldOptionsFailed = false;
+		fieldOptionsFetching = false;
 		mockFieldOptions.hasTautulli = false;
 		mockFieldOptions.hasTautulliPositiveWatchCount = false;
 		mockFieldOptions.hasJellyfin = false;
@@ -213,6 +217,41 @@ describe("CleanupRuleDialog", () => {
 			fireEvent.click(screen.getByRole("button", { name: "Plex Integration" }));
 			fireEvent.click(screen.getByText("Plex: Watched By"));
 		}
+
+		it("keeps the unsaved rule draft and hides stale viewers during an options refetch", async () => {
+			setCurrentPlexViewers();
+			const editRule = makeEditRule({
+				ruleType: "plex_watched_by",
+				parameters: { operator: "includes_any", userNames: ["PlexViewer"] },
+			});
+			const props = { editRule, onOpenChange: vi.fn(), onSave: vi.fn(), isSaving: false };
+			const { rerender } = renderDialog(props);
+			const input = () => screen.getByPlaceholderText("e.g., Old low-rated movies");
+			fireEvent.change(input(), { target: { value: "Unsaved name" } });
+			fireEvent.click(screen.getByRole("checkbox", { name: "OtherViewer" }));
+			fieldOptionsFetching = true;
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(screen.queryByRole("checkbox", { name: "OtherViewer" })).not.toBeInTheDocument();
+			expect(input()).toHaveValue("Unsaved name");
+			fieldOptionsFetching = false;
+			fieldOptionsFailed = true;
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(input()).toHaveValue("Unsaved name");
+			fieldOptionsFailed = false;
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(input()).toHaveValue("Unsaved name");
+			expect(screen.getByRole("checkbox", { name: "OtherViewer" })).toBeChecked();
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			await waitFor(() => expect(props.onSave).toHaveBeenCalledTimes(1));
+			expect(props.onSave.mock.calls[0]?.[0]).toMatchObject({
+				name: "Unsaved name",
+				parameters: { userNames: ["PlexViewer", "OtherViewer"] },
+			});
+			rerender(<CleanupRuleDialog {...props} open={false} />);
+			rerender(<CleanupRuleDialog {...props} open />);
+			expect(input()).toHaveValue(editRule.name);
+			expect(screen.getByRole("checkbox", { name: "OtherViewer" })).not.toBeChecked();
+		});
 
 		it("preserves a saved Tautulli condition without a sync prompt or Plex substitution", async () => {
 			setCurrentPlexViewers();

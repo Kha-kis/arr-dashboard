@@ -193,6 +193,13 @@ export const plexNativeLibraryItemsResponseSchema = z.looseObject({
 	}),
 });
 
+/** Require identity on the single-item mutation check only. */
+export const plexLabelIdentitySchema = z.object({
+	type: z.enum(["movie", "show"]),
+	Guid: z.array(z.object({ id: z.string().min(1) })).min(1),
+	guid: z.string().optional(),
+});
+
 /** /library/metadata/{ids} bounded tag enrichment response. */
 export const plexMetadataTagsResponseSchema = z.looseObject({
 	MediaContainer: z.looseObject({

@@ -3,12 +3,13 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { SqliteSchemaFixture } from "../../__tests__/sqlite-schema-fixture.js";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
 import { Encryptor } from "../../auth/encryption.js";
 import { evidenceFingerprint } from "../../evidence-fingerprint.js";
 import type { PrismaClient, ServiceInstance } from "../../prisma.js";
+import * as inventory from "../../provider-observation/inventory-connection-repository.js";
 import {
 	beginNativeInventoryAttempt,
 	type NativeInventoryRow,
@@ -19,7 +20,10 @@ import {
 	executeJellyfinMutations,
 	reconcileJellyfinMutationAttempts,
 } from "../jellyfin-mutation-executor.js";
-import { JellyfinMutationRepository } from "../jellyfin-mutation-repository.js";
+import {
+	JellyfinMutationRepository,
+	recoverLabelSyncMutationAttempts,
+} from "../jellyfin-mutation-repository.js";
 import { prepareRestoredLabelSyncMutationAttempt } from "../jellyfin-mutation-restore.js";
 import { registerLabelSyncMutationAdmission } from "../mutation-admission.js";
 import { projectLabelSyncRecovery } from "../recovery-projection.js";
@@ -66,6 +70,9 @@ type ProviderState = {
 	releasePending: () => void;
 	requestPaths: string[];
 	readStatus?: number;
+	editBeforeSend?: boolean;
+	dropExistingTags?: boolean;
+	failRead?: number;
 };
 
 function json(response: import("node:http").ServerResponse, status: number, body: unknown) {
@@ -123,9 +130,22 @@ async function provider(state: ProviderState): Promise<{
 			return;
 		}
 		if (parsed.pathname === `/Items/${ITEM_ID}` && request.method === "GET") {
+			if (
+				state.editBeforeSend &&
+				state.postBodies.length === 0 &&
+				state.requestPaths.filter((path) => path === `GET /Items/${ITEM_ID}?userId=${ADMIN_ID}`)
+					.length === 3
+			) {
+				state.item.Tags.push("concurrent-edit");
+				state.item.ImageTags.Primary = "new-image";
+			}
 			json(
 				response,
-				state.readStatus ?? 200,
+				state.failRead ===
+					state.requestPaths.filter((path) => path === `GET /Items/${ITEM_ID}?userId=${ADMIN_ID}`)
+						.length
+					? 503
+					: (state.readStatus ?? 200),
 				state.readStatus ? { error: "fixture unavailable" } : state.item,
 			);
 			return;
@@ -140,7 +160,7 @@ async function provider(state: ProviderState): Promise<{
 				request.socket.destroy();
 				return;
 			}
-			state.item = body;
+			state.item = state.dropExistingTags ? { ...body, Tags: ["managed-tag"] } : body;
 			response.statusCode = 204;
 			response.end();
 			return;
@@ -533,27 +553,127 @@ describe("Jellyfin mutation executor against disposable native publication", {
 		).toMatchObject({ status: "restored-held", reconcileAttemptCount: 0 });
 		expect(fixture.state.requestPaths).toHaveLength(0);
 	});
-	it("round-trips the full DTO and unions the prior tags after provider readback", async () => {
+
+	it.each([
+		"reservation",
+		"binding",
+		"stale-source",
+		"replaced-instance",
+		"late-metadata",
+		"stale-item",
+		"already-added",
+	] as const)(
+		"refreshes Jellyfin delivery evidence across the durable %s boundary",
+		async (boundary) => {
+			const fixture = await createFixture();
+			let allowed = true;
+			let reservedId: string | undefined;
+			let reservedIntent: string | undefined;
+			const removed = vi.fn();
+			const changed = vi.fn();
+			const original = JellyfinMutationRepository.prototype.bindJellyfinTagSet;
+			const bind = vi
+				.spyOn(JellyfinMutationRepository.prototype, "bindJellyfinTagSet")
+				.mockImplementationOnce(async function (this: JellyfinMutationRepository, ...args) {
+					const applied = await original.apply(this, args);
+					if (boundary === "binding") fixture.state.item.Tags.push("external");
+					if (boundary === "stale-item") fixture.state.item.ProviderIds.Tmdb = "4243";
+					if (boundary === "already-added") fixture.state.item.Tags.push("managed-tag");
+					if (boundary === "late-metadata") fixture.state.item.Name = "Updated after binding";
+					if (boundary === "stale-source") allowed = false;
+					return applied;
+				});
+			try {
+				const result = await executeJellyfinMutations({
+					rule: fixture.rule,
+					destInstance: fixture.instance,
+					candidates: [{ tmdbId: TMDB_ID, mediaType: "movie", title: "Fixture Movie" }],
+					prisma: fixture.prisma,
+					encryptor: fixture.encryptor,
+					log: log as never,
+					eligible: async () => allowed,
+					delivery: {
+						reserve: async (_rule, _item, onRetired, id) => {
+							reservedId = id;
+							onRetired(removed);
+							// The app can wait on this local write while somebody edits the server.
+							reservedIntent = (await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow())
+								.intentFingerprint;
+							if (boundary === "reservation") {
+								fixture.state.item.Tags.push("external");
+								fixture.state.item.Name = "Edited during delivery";
+							}
+							if (boundary === "replaced-instance") {
+								await fixture.prisma.serviceInstance.update({
+									where: { id: fixture.instance.id },
+									data: { connectionGeneration: { increment: 1 } },
+								});
+							}
+							return true;
+						},
+						readFailed: changed,
+					},
+				});
+				const row = await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow();
+				if (boundary === "reservation" || boundary === "late-metadata") {
+					expect(fixture.state.postBodies).toEqual([
+						{
+							...initialDto(),
+							Name: boundary === "reservation" ? "Edited during delivery" : "Updated after binding",
+							Tags:
+								boundary === "reservation"
+									? ["prior-tag", "external", "managed-tag"]
+									: ["prior-tag", "managed-tag"],
+						},
+					]);
+					expect(result.labelsApplied).toBe(1);
+					expect(row).toMatchObject({ status: "verified", sendAttemptCount: 1 });
+					expect(changed).not.toHaveBeenCalled();
+					expect(removed).not.toHaveBeenCalled();
+				} else {
+					expect(fixture.state.postBodies).toHaveLength(0);
+					expect(result.failures).toBe(1);
+					expect(row).toMatchObject({
+						status: "blocked",
+						sendAttemptCount: 0,
+						requestStartedAt: null,
+						activeOperationKey: null,
+					});
+					expect(removed).toHaveBeenCalledOnce();
+					expect(changed).toHaveBeenCalledOnce();
+				}
+				expect(reservedId).toBe(row.id);
+				expect(reservedIntent).toMatch(/^union-v1:[0-9a-f]{64}:pending$/);
+			} finally {
+				bind.mockRestore();
+			}
+		},
+	);
+	it("preserves edits made before the final send check and verifies the full tag union", async () => {
 		const fixture = await createFixture();
+		fixture.state.editBeforeSend = true;
+		const expected = {
+			...initialDto(),
+			ImageTags: { Primary: "new-image" },
+			Tags: ["prior-tag", "concurrent-edit", "managed-tag"],
+		};
 		await expect(execute(fixture)).resolves.toEqual({
 			matchesFound: 1,
 			labelsApplied: 1,
 			failures: 0,
 		});
-		expect(fixture.state.postBodies).toEqual([
-			{ ...initialDto(), Tags: ["prior-tag", "managed-tag"] },
-		]);
+		expect(fixture.state.postBodies).toEqual([expected]);
 		expect(
 			fixture.state.requestPaths.filter(
 				(path) => path === `GET /Items/${ITEM_ID}?userId=${ADMIN_ID}`,
 			),
-		).toHaveLength(3);
+		).toHaveLength(5);
 		expect(
 			fixture.state.requestPaths.filter(
 				(path) => path === `GET /Items/${ITEM_ID}/Ancestors?userId=${ADMIN_ID}`,
 			),
-		).toHaveLength(3);
-		expect(fixture.state.item).toEqual({ ...initialDto(), Tags: ["prior-tag", "managed-tag"] });
+		).toHaveLength(5);
+		expect(fixture.state.item).toEqual(expected);
 		expect(await fixture.prisma.labelSyncMutationAttempt.findFirst()).toMatchObject({
 			status: "verified",
 			reasonCode: "applied",
@@ -561,6 +681,153 @@ describe("Jellyfin mutation executor against disposable native publication", {
 		});
 	});
 
+	it.each([false, true])(
+		"holds an incomplete tag union through read-only reconciliation after a restart (restored %s)",
+		async (restored) => {
+			const fixture = await createFixture();
+			fixture.state.dropExistingTags = true;
+			await expect(execute(fixture)).resolves.toMatchObject({ labelsApplied: 0, failures: 1 });
+			expect(fixture.state.item.Tags).toEqual(["managed-tag"]);
+			const row = await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow();
+			expect(row.intentFingerprint).toMatch(/^union-v1:[0-9a-f]{64}:[0-9a-f]{64}$/);
+			if (restored) {
+				const held = prepareRestoredLabelSyncMutationAttempt(row);
+				expect(held.intentFingerprint).toBe(row.intentFingerprint);
+				await fixture.prisma.labelSyncMutationAttempt.update({
+					where: { id: row.id },
+					data: {
+						status: held.status,
+						reasonCode: held.reasonCode,
+						claimToken: null,
+						restoreEvidence: held.restoreEvidence,
+					},
+				});
+			}
+			await fixture.prisma.$disconnect();
+			await expect(reconcile(fixture)).resolves.toMatchObject({
+				examined: 1,
+				unknown: 1,
+				verified: 0,
+			});
+			expect(
+				(await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow()).activeOperationKey,
+			).toBeTruthy();
+			fixture.state.item.Tags.push("prior-tag");
+			await expect(reconcile(fixture)).resolves.toMatchObject({
+				examined: 1,
+				unknown: 0,
+				verified: 1,
+			});
+			expect(fixture.state.postBodies).toHaveLength(1);
+			expect((await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow()).status).toBe(
+				restored ? "reconciled" : "verified",
+			);
+		},
+	);
+
+	it("keeps a failed preclaim catalog read recoverable without a write", async () => {
+		const fixture = await createFixture();
+		const readFailed = vi.fn();
+		const reserve = vi.fn(async () => true);
+		const read = vi
+			.spyOn(inventory, "readCompleteNativeLibrary")
+			.mockRejectedValueOnce(new Error("catalog unavailable"));
+		try {
+			const result = await executeJellyfinMutations({
+				rule: fixture.rule,
+				destInstance: fixture.instance,
+				candidates: [{ tmdbId: TMDB_ID, mediaType: "movie", title: "Fixture Movie" }],
+				prisma: fixture.prisma,
+				encryptor: fixture.encryptor,
+				log: log as never,
+				delivery: { reserve, readFailed },
+			});
+			expect(result.failures).toBe(1);
+			expect(read).toHaveBeenCalledOnce();
+			expect(readFailed).toHaveBeenCalledOnce();
+			expect(reserve).not.toHaveBeenCalled();
+			expect(await fixture.prisma.labelSyncMutationAttempt.count()).toBe(0);
+			expect(fixture.state.postBodies).toHaveLength(0);
+		} finally {
+			read.mockRestore();
+		}
+		expect((await execute(fixture)).labelsApplied).toBe(1);
+		expect(fixture.state.postBodies).toHaveLength(1);
+	});
+	it.each([1, 2, 3, 4])(
+		"retires a proved no-send at read %i for later recovery",
+		async (failRead) => {
+			const fixture = await createFixture();
+			fixture.state.failRead = failRead;
+			let readsFailed = 0;
+			const attempt = () =>
+				executeJellyfinMutations({
+					rule: fixture.rule,
+					destInstance: fixture.instance,
+					candidates: [{ tmdbId: TMDB_ID, mediaType: "movie", title: "Fixture Movie" }],
+					prisma: fixture.prisma,
+					encryptor: fixture.encryptor,
+					log: log as never,
+					delivery: {
+						reserve: async () => true,
+						readFailed: () => {
+							readsFailed++;
+						},
+					},
+				});
+			expect((await attempt()).failures).toBe(1);
+			expect(
+				(await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow()).sendAttemptCount,
+			).toBe(0);
+			expect(fixture.state.postBodies).toHaveLength(0);
+			expect(readsFailed).toBe(1);
+			expect((await attempt()).labelsApplied).toBe(1);
+			expect(fixture.state.postBodies).toHaveLength(1);
+		},
+	);
+	it.each([false, true])(
+		"recovers a stopped Jellyfin worker only before the tag set is bound (bound %s)",
+		async (bound) => {
+			const fixture = await createFixture();
+			const original = JellyfinMutationRepository.prototype.bindJellyfinTagSet;
+			const bind = vi
+				.spyOn(JellyfinMutationRepository.prototype, "bindJellyfinTagSet")
+				.mockImplementationOnce(async function (this: JellyfinMutationRepository, ...args) {
+					// Stop at the durable boundary. Neither path passes the token back
+					// to the sender. Recovery must not rely on knowing that.
+					if (bound) await original.apply(this, args);
+					throw new Error("worker departed");
+				});
+			const retire = vi
+				.spyOn(JellyfinMutationRepository.prototype, "startIfCurrent")
+				.mockImplementationOnce(async function (this: JellyfinMutationRepository, input, check) {
+					if ((await this.markSending(input)).kind !== "applied") return false;
+					await check();
+					return false;
+				});
+			try {
+				await execute(fixture);
+				expect(bind).toHaveBeenCalledOnce();
+			} finally {
+				bind.mockRestore();
+				retire.mockRestore();
+			}
+			expect(fixture.state.postBodies).toHaveLength(0);
+			const pending = await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow();
+			expect(pending.status).toBe("sending");
+			expect(pending.intentFingerprint.endsWith(":pending")).toBe(!bound);
+			await fixture.prisma.$disconnect();
+			expect(await recoverLabelSyncMutationAttempts(fixture.prisma)).toBe(1);
+			expect(await recoverLabelSyncMutationAttempts(fixture.prisma)).toBe(0);
+			const attempt = await fixture.prisma.labelSyncMutationAttempt.findFirstOrThrow();
+			expect(attempt.status).toBe(bound ? "unknown" : "failed");
+			expect(attempt.sendAttemptCount).toBe(bound ? 1 : 0);
+			expect(!!attempt.activeOperationKey).toBe(bound);
+			await execute(fixture);
+			await execute(fixture);
+			expect(fixture.state.postBodies).toHaveLength(bound ? 0 : 1);
+		},
+	);
 	it("blocks a live duplicate introduced after the stored unique catalog", async () => {
 		const fixture = await createFixture();
 		fixture.state.extraItems.push({ ...initialDto(), Id: "new-duplicate" });

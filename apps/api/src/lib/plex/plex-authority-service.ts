@@ -8,6 +8,7 @@ import type {
 import type { FastifyBaseLogger } from "fastify";
 import type { Encryptor } from "../auth/encryption.js";
 import { evidenceFingerprint } from "../evidence-fingerprint.js";
+import { plexLabelWritePending } from "../label-sync/label-target-fence.js";
 import type { PrismaClientInstance, ServiceInstance } from "../prisma.js";
 import {
 	collectPlexCacheLiveEvidence,
@@ -24,7 +25,7 @@ import {
 	type PlexCanonicalObservation,
 	type PlexCanonicalSelection,
 } from "./plex-canonical-projection.js";
-import { createPlexClient, type PlexClient } from "./plex-client.js";
+import { createPlexClient, isPlexReadInterruption, type PlexClient } from "./plex-client.js";
 import {
 	collectPlexEpisodeLiveEvidence,
 	createPositivePlexEpisodeDigest,
@@ -417,6 +418,8 @@ export async function settlePlexAuthorityWindow(input: {
 	}
 }
 
+const writingLabels = new Set<string>();
+
 export type PlexAuthorityPrisma = Pick<
 	PrismaClientInstance,
 	| "serviceInstance"
@@ -424,6 +427,7 @@ export type PlexAuthorityPrisma = Pick<
 	| "plexCache"
 	| "plexEpisodeCache"
 	| "plexGenerationTarget"
+	| "labelSyncMutationAttempt"
 >;
 
 type AvailablePersistedEvidence = AvailablePlexInstanceEvidence | AvailableSelectedPlexEvidence;
@@ -559,6 +563,8 @@ export class PlexAuthorityService {
 			encryptor?: Encryptor;
 			log: FastifyBaseLogger;
 			createClient?: (instance: ServiceInstance) => PlexClient;
+			/** Internal Library cursor signal. Never authorizes a send or a transport retry. */
+			onReadFailure?: () => void;
 		},
 	) {}
 
@@ -580,13 +586,15 @@ export class PlexAuthorityService {
 		let activities: PlexAuthorityProbe["activities"];
 		try {
 			activities = await client.getActivities({ uncached });
-		} catch {
+		} catch (error) {
+			if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
 			throw new PlexAuthorityUnavailableError("plex_activity_unavailable");
 		}
 		let sections: PlexAuthorityProbe["sections"];
 		try {
 			sections = await client.getLibrarySettlementSections({ uncached });
-		} catch {
+		} catch (error) {
+			if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
 			throw new PlexAuthorityUnavailableError("plex_section_state_unavailable");
 		}
 		return { activities, sections };
@@ -595,6 +603,7 @@ export class PlexAuthorityService {
 	private async freshRows(client: PlexClient, instanceId: string) {
 		const result = await collectPlexCacheLiveEvidence(client, instanceId, this.deps.log, {
 			preserveProviderDuplicates: true,
+			onReadFailure: this.deps.onReadFailure,
 		});
 		if (!result.complete || !result.snapshot) {
 			throw new PlexAuthorityUnavailableError("plex_content_digest_changed");
@@ -645,7 +654,14 @@ export class PlexAuthorityService {
 			domains: input.domains,
 			mutation: input.mutation,
 			loadProbe: async ({ uncached }) => await this.probe(client, uncached),
-			loadFreshRows: async () => await this.freshRows(client, input.instanceId),
+			loadFreshRows: async () => {
+				try {
+					return await this.freshRows(client, input.instanceId);
+				} catch (error) {
+					if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
+					throw error;
+				}
+			},
 			rereadPersisted: async () => {
 				const afterEvidence = await input.reread();
 				if (!afterEvidence.available) {
@@ -1598,6 +1614,7 @@ export class PlexAuthorityService {
 
 	/** Uncached selected fixed point followed immediately by Plex tag I/O. */
 	async mutateMetadataTag(input: {
+		writeLabel?: (send: () => Promise<void>, observe: () => Promise<boolean>) => Promise<void>;
 		userId: string;
 		instanceId: string;
 		target: { tmdbId: number; mediaType: "movie" | "series" };
@@ -1686,7 +1703,14 @@ export class PlexAuthorityService {
 			{ instanceId: input.instanceId, generationId: current.generationId },
 			[input.target],
 		);
-		const live = await collectSettledPlexCacheLiveEvidence(client, input.instanceId, this.deps.log);
+		const live = await collectSettledPlexCacheLiveEvidence(
+			client,
+			input.instanceId,
+			this.deps.log,
+			{
+				onReadFailure: this.deps.onReadFailure,
+			},
+		);
 		if (!live.complete || !live.inventoryTargets) {
 			return {
 				ok: false,
@@ -1795,14 +1819,87 @@ export class PlexAuthorityService {
 		// This I/O immediately follows the terminal selected live observation.
 		// Plex has no mutation lock, so a change can begin afterward; the fixed
 		// point eliminates stale/cached authorization but cannot make Plex atomic.
-		await client.updateMetadataTags(
-			ratingKeys[0]!,
-			input.target.mediaType,
-			input.type,
-			input.action,
-			input.name,
-		);
-		return { ok: true };
+		const send = () =>
+			client.updateMetadataTags(
+				ratingKeys[0]!,
+				input.target.mediaType,
+				input.type,
+				input.action,
+				input.name,
+			);
+		const key = JSON.stringify([instance.expectedIdentity, ratingKeys[0]]);
+		const refused = () => ({
+			ok: false as const,
+			evidence: unavailableEvidence(
+				input.instanceId,
+				current.evidence,
+				"mutation_authority_unavailable",
+			).evidence,
+		});
+		// Manual edits and rule-driven labels share this process boundary.
+		// Do not wait on another writer and then reuse the old live snapshot.
+		if (input.type === "label") {
+			if (!instance.expectedIdentity || writingLabels.has(key)) return refused();
+			writingLabels.add(key);
+		}
+		try {
+			if (input.writeLabel) {
+				if (input.type !== "label" || input.action !== "add")
+					throw new Error("Unexpected label operation");
+				// Check the same machine and generation on both sides of the
+				// durable claim. An inconclusive read never means "label absent".
+				const checkOwner = async () => {
+					const owner = await this.ownedInstance(input.userId, input.instanceId);
+					const latest = await loadInstanceSelectedEvidence(this.deps.prisma, {
+						userId: input.userId,
+						instanceId: input.instanceId,
+						selection,
+					});
+					if (
+						!owner ||
+						!latest.available ||
+						latest.generationId !== current.generationId ||
+						!samePlexGenerationBinding(current, latest) ||
+						!samePlexGenerationBinding(current, owner) ||
+						owner.expectedIdentity !== instance.expectedIdentity ||
+						!instance.expectedIdentity ||
+						(await client.getIdentity()).machineIdentifier !== instance.expectedIdentity
+					)
+						throw new Error("Plex label authority changed");
+				};
+				let absent = false;
+				await input.writeLabel(
+					async () => {
+						if (!absent) throw new Error("Plex label authority changed");
+						absent = false;
+						await send();
+					},
+					async () => {
+						absent = false;
+						const present = await client.hasMetadataLabel(ratingKeys[0]!, input.name, input.target);
+						await checkOwner();
+						absent = !present;
+						return present;
+					},
+				);
+			} else {
+				if (
+					input.type === "label" &&
+					(!instance.expectedIdentity ||
+						(await plexLabelWritePending(
+							this.deps.prisma,
+							input.instanceId,
+							instance.expectedIdentity,
+							ratingKeys[0]!,
+						)))
+				)
+					return refused();
+				await send();
+			}
+			return { ok: true };
+		} finally {
+			if (input.type === "label") writingLabels.delete(key);
+		}
 	}
 
 	/** Persisted display only; mutation readers retain live settlement below. */

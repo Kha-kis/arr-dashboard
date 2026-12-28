@@ -360,10 +360,15 @@ export const LibraryHeader: React.FC<LibraryHeaderProps> = ({
 											{" items"}
 											{syncStatus.lastSync && (
 												<span className="text-muted-foreground/70">
-													{" • "}Synced {formatSyncTime(syncStatus.lastSync)}
+													{" • "}
+													{(syncStatus.sources?.length ?? 0) > 1 ? "All synced through" : "Synced"}{" "}
+													{formatSyncTime(syncStatus.lastSync)}
 												</span>
 											)}
 										</span>
+										{syncStatus.sources?.some((source) => source.state === "unavailable") && (
+											<span className="text-warning">Partial library</span>
+										)}
 										{hasSyncError && <span className="text-warning">Sync unavailable</span>}
 									</>
 								)}

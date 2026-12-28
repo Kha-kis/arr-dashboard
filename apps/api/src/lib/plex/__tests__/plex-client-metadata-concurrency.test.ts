@@ -44,7 +44,7 @@ function controlledHydration(failure?: BatchFailure) {
 			}
 			let returnedKeys = keys;
 			if (ordinal === 1) {
-				if (failure === "transport") throw new Error("synthetic-private-provider-failure");
+				if (failure === "transport") throw new TypeError("synthetic-private-provider-failure");
 				if (failure === "http") return new Response(null, { status: 503 });
 				if (failure === "incomplete") returnedKeys = keys.slice(1);
 				if (failure === "duplicate")
@@ -154,9 +154,10 @@ describe("Plex complete metadata hydration concurrency", () => {
 		"stops dispatch after a %s batch and drains the other read before returning no partial rows",
 		async (failure) => {
 			const fixture = controlledHydration(failure);
+			const interrupted = vi.fn();
 			let settled = false;
 			const reading = fixture.client
-				.getLibraryItemsWithCoverage("synthetic-library")
+				.getLibraryItemsWithCoverage("synthetic-library", interrupted)
 				.then((value) => {
 					settled = true;
 					return value;
@@ -171,6 +172,7 @@ describe("Plex complete metadata hydration concurrency", () => {
 				expect(fixture.active()).toBe(1);
 				fixture.release(0);
 				const result = await reading;
+				expect(interrupted).toHaveBeenCalledTimes(["http", "transport"].includes(failure) ? 1 : 0);
 				expect(result).toEqual({
 					items: [],
 					expectedRawCount: 151,

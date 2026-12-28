@@ -235,6 +235,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 	it("previews the same candidates without creating tags or writing ARR resources", async () => {
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -271,9 +272,46 @@ describe("executeAutoTagRule (orchestration)", () => {
 		);
 	});
 
+	it.each(["item", "tag"])(
+		"holds another writer during an unresolved Label Sync %s",
+		async (held) => {
+			const arrClient = makeArrClient();
+			(arrClient.tag.getAll as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+			const prisma = {
+				labelSyncMutationAttempt: {
+					findMany: vi.fn(async ({ where }: { where: { targetItemId: string } }) =>
+						String(where.targetItemId).startsWith("tag:") === (held === "tag")
+							? [{ destinationInstanceId: makeInstance().id }]
+							: [],
+					),
+				},
+				serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
+				libraryCache: {
+					findMany: vi
+						.fn()
+						.mockResolvedValue([makeCacheItem({ id: "li-1", arrItemId: 100, itemType: "movie" })]),
+				},
+			};
+			const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
+
+			const result = await executeAutoTagRule({
+				rule: makeRule(),
+				prisma: prisma as never,
+				arrClientFactory: arrClientFactory as never,
+				encryptor: {} as never,
+				log,
+			});
+
+			expect(result.totals.tagsApplied).toBe(0);
+			expect(arrClient.tag.create).not.toHaveBeenCalled();
+			expect(arrClient.movie.update).not.toHaveBeenCalled();
+			expect(arrClient.series.update).not.toHaveBeenCalled();
+		},
+	);
 	it("happy path: matched item gets the tag applied via series/movie.update", async () => {
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -323,6 +361,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		else latestMovie.monitored = monitored;
 		arrClient.movie.getById.mockResolvedValue(latestMovie);
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -347,6 +386,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		const arrClient = makeArrClient();
 		arrClient.movie.getById.mockResolvedValue(fullMovie(100, [7]));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -375,6 +415,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		const arrClient = makeArrClient();
 		arrClient.movie.getById.mockResolvedValue(fullMovie(100, [3, 5]));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi.fn().mockResolvedValue([
@@ -411,6 +452,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		const arrClient = makeArrClient();
 		arrClient.movie.getById.mockResolvedValue(fullMovie(100, [], { monitored: false }));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -440,6 +482,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 			fullMovie(100, [], { ratings: { tmdb: { value: 8.2 } } }),
 		);
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi.fn().mockResolvedValue([
@@ -470,6 +513,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		const arrClient = makeArrClient();
 		arrClient.movie.getById.mockResolvedValue(fullMovie(100, [3, 5]));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi.fn().mockResolvedValue([
@@ -509,6 +553,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 				itemType === "movie" ? fullMovie(100, [99]) : fullSeries(100, [99]),
 			);
 			const prisma = {
+				labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 				serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance({ service })]) },
 				libraryCache: {
 					findMany: vi.fn().mockResolvedValue([
@@ -550,6 +595,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 					: fullSeries(100, [], { title: "Blocked Series" }),
 			);
 			const prisma = {
+				labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 				serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance({ service })]) },
 				libraryCache: {
 					findMany: vi.fn().mockResolvedValue([
@@ -580,6 +626,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		mockState.evaluateReason = null;
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -620,6 +667,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		);
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -647,6 +695,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 	it("excludeTags filter: items carrying any excluded tag are skipped before evaluation", async () => {
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -675,6 +724,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 	it("composite AND rule: requires every condition to match", async () => {
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -714,6 +764,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 
 	it("no enabled *arr instances → failed without scanning", async () => {
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([]) },
 			libraryCache: { findMany: vi.fn() },
 		};
@@ -735,6 +786,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		arrClient.movie.update.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("API error"));
 
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -764,6 +816,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		mockState.buildContextThrows = true;
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -793,6 +846,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		// Executor must handle this without throwing and report a clear
 		// failure message.
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([]) },
 			libraryCache: { findMany: vi.fn() },
 		};
@@ -819,6 +873,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		// user's instance.
 		const findMany = vi.fn().mockResolvedValue([]); // Prisma WHERE filters out other user's instances
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany },
 			libraryCache: { findMany: vi.fn() },
 		};
@@ -849,6 +904,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		mockState.evaluateReason = null; // empty params → no match
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -882,6 +938,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 			new Error("Tag name exceeds 255 chars"),
 		);
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -912,6 +969,7 @@ describe("executeAutoTagRule (orchestration)", () => {
 		// against other criteria.
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: {
 				findMany: vi
@@ -972,6 +1030,7 @@ describe("executeAutoTagRule (cursor pagination — v2.18.4 OOM fix)", () => {
 		const findManySpy = vi.fn().mockResolvedValueOnce(firstBatch).mockResolvedValueOnce(tail);
 
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: { findMany: findManySpy },
 		};
@@ -1015,6 +1074,7 @@ describe("executeAutoTagRule (cursor pagination — v2.18.4 OOM fix)", () => {
 			.mockResolvedValueOnce([makeCacheItem({ id: "li-1", arrItemId: 100, itemType: "movie" })]);
 
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: { findMany: findManySpy },
 		};
@@ -1038,6 +1098,7 @@ describe("executeAutoTagRule (cursor pagination — v2.18.4 OOM fix)", () => {
 		const findManySpy = vi.fn().mockResolvedValueOnce([]);
 
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findMany: vi.fn().mockResolvedValue([makeInstance()]) },
 			libraryCache: { findMany: findManySpy },
 		};

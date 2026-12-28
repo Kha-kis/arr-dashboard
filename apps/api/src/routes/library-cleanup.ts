@@ -392,11 +392,18 @@ function fingerprintJellyfinAuthority(
 // Routes
 // ============================================================================
 
-// Field options cache: userId → { data, expiresAt }
-const fieldOptionsCache = new Map<
-	string,
-	{ data: CleanupFieldOptionsResponse; expiresAt: number; jellyfinAuthorityFingerprint: string }
->();
+type FieldOptionProjection = {
+	arr?: {
+		version: string;
+		expires: number;
+		values: Pick<
+			CleanupFieldOptionsResponse,
+			"videoCodecs" | "audioCodecs" | "resolutions" | "hdrTypes" | "releaseGroups"
+		>;
+	};
+	jellyfin?: { version: string; expires: number; users: string[]; libraries: string[] };
+};
+const FIELD_OPTIONS_OWNERS = 128;
 const FIELD_OPTIONS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 const CLEANUP_ACTIVITY_EVENTS_PER_TIMELINE = 200;
 const cleanupActivityEventParamsSchema = z.object({
@@ -413,6 +420,9 @@ const cleanupActivityEventQuerySchema = z.object({
 });
 
 export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, done) => {
+	// Keep only rebuildable projections in this app. Replacing the slot before any
+	// await prevents an older scan from refilling it after a later request.
+	const fieldOptionsCache = new Map<string, FieldOptionProjection>();
 	const appendApprovalTransition = async (
 		id: string,
 		userId: string,
@@ -526,10 +536,18 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 
 	/** GET /api/library-cleanup/field-options
 	 *  Extracts distinct values from the user's library cache for multi-select dropdowns.
-	 *  Cached for 5 minutes to avoid expensive JSON blob parsing on each dialog open.
+	 *  Reuse only version-checked projections. Plex policy and live tags are always read afresh.
 	 */
 	app.get("/library-cleanup/field-options", async (request, reply) => {
 		const userId = request.currentUser!.id;
+		const previous = fieldOptionsCache.get(userId);
+		const slot: FieldOptionProjection = { ...previous };
+		fieldOptionsCache.delete(userId);
+		if (fieldOptionsCache.size >= FIELD_OPTIONS_OWNERS) {
+			const oldest = fieldOptionsCache.keys().next().value;
+			if (oldest !== undefined) fieldOptionsCache.delete(oldest);
+		}
+		fieldOptionsCache.set(userId, slot);
 		const readJellyfinAuthoritySnapshot = async () => {
 			const instances = await app.prisma.serviceInstance.findMany({
 				where: { userId, service: { in: ["JELLYFIN", "EMBY"] }, enabled: true },
@@ -578,10 +596,19 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 		const initialJellyfinSnapshot = await readJellyfinAuthoritySnapshot();
 		// Rule availability is configuration, not evidence authorizing execution.
 		// Recheck even on a cache hit so connecting/disabling a provider is reflected immediately.
-		const positiveWatchInstances = await app.prisma.serviceInstance.findMany({
-			where: { userId, enabled: true, service: { in: ["TAUTULLI", "PLEX"] } },
-			select: { service: true },
-		});
+		const readWatchInputs = () =>
+			app.prisma.serviceInstance.findMany({
+				where: { userId, enabled: true, service: { in: ["TAUTULLI", "PLEX"] } },
+				select: {
+					id: true,
+					service: true,
+					identityStatus: true,
+					identityGeneration: true,
+					connectionGeneration: true,
+				},
+				orderBy: { id: "asc" },
+			});
+		const positiveWatchInstances = await readWatchInputs();
 		const hasTautulliPositiveWatchCount =
 			positiveWatchInstances.some((instance) => instance.service === "TAUTULLI") &&
 			positiveWatchInstances.some((instance) => instance.service === "PLEX");
@@ -592,31 +619,67 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 		let jellyfinAuthorityStable = true;
 		let jellyfinInstancesForResult = jellyfinInstances;
 
-		// Check cache
-		const cached = fieldOptionsCache.get(userId);
-		if (
-			cached &&
-			cached.expiresAt > Date.now() &&
-			cached.jellyfinAuthorityFingerprint === initialJellyfinAuthorityFingerprint
-		) {
-			return reply.send({ ...cached.data, hasTautulliPositiveWatchCount });
-		}
-
-		// Get user's Sonarr + Radarr instances (full fields for client creation)
-		const instances = await app.prisma.serviceInstance.findMany({
-			where: { userId, service: { in: ["SONARR", "RADARR"] } },
-			select: {
-				id: true,
-				baseUrl: true,
-				encryptedApiKey: true,
-				encryptionIv: true,
-				encryptedHttpAuthCredentials: true,
-				httpAuthEncryptionIv: true,
-				service: true,
-				label: true,
-			},
-		});
-		const instanceIds = instances.map((i) => i.id);
+		const readArrInputs = async () => {
+			const instances = await app.prisma.serviceInstance.findMany({
+				where: { userId, enabled: true, service: { in: ["SONARR", "RADARR"] } },
+				select: {
+					id: true,
+					updatedAt: true,
+					connectionGeneration: true,
+					identityGeneration: true,
+					identityStatus: true,
+					baseUrl: true,
+					encryptedApiKey: true,
+					encryptionIv: true,
+					encryptedHttpAuthCredentials: true,
+					httpAuthEncryptionIv: true,
+					service: true,
+					label: true,
+					librarySyncStatus: {
+						select: { id: true, lastFullSync: true, updatedAt: true, itemCount: true },
+					},
+				},
+				orderBy: { id: "asc" },
+			});
+			const instanceIds = instances.map((i) => i.id);
+			// Local file edits and deletes can change the projection between publications.
+			const watermarks = instanceIds.length
+				? await app.prisma.libraryCache.groupBy({
+						by: ["instanceId"],
+						where: { instanceId: { in: instanceIds } },
+						orderBy: { instanceId: "asc" },
+						_count: { _all: true },
+						_max: { updatedAt: true },
+					})
+				: [];
+			const version = JSON.stringify([
+				instances.map((i) => [
+					i.id,
+					i.service,
+					i.updatedAt,
+					i.connectionGeneration,
+					i.identityGeneration,
+					i.identityStatus,
+					i.librarySyncStatus,
+				]),
+				watermarks,
+			]);
+			return {
+				instances,
+				instanceIds,
+				version,
+				verified: instances.every((i) => i.librarySyncStatus?.lastFullSync != null),
+			};
+		};
+		const inventory = await readArrInputs();
+		const { instances, instanceIds } = inventory;
+		const arrHit =
+			slot.arr &&
+			inventory.verified &&
+			slot.arr.expires > Date.now() &&
+			slot.arr.version === inventory.version
+				? slot.arr
+				: undefined;
 
 		// Extract distinct file metadata from library cache.
 		//
@@ -627,17 +690,17 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 		// 768 MB container cap (issue #427 follow-up). Same pattern PR #435
 		// applied to prefetchPlexData / prefetchJellyfinData / prefetchTautulliData.
 		const FIELD_OPTIONS_BATCH_SIZE = 500;
-		const videoCodecs = new Set<string>();
-		const audioCodecs = new Set<string>();
-		const resolutions = new Set<string>();
-		const hdrTypes = new Set<string>();
-		const releaseGroups = new Set<string>();
+		const videoCodecs = new Set<string>(arrHit?.values.videoCodecs);
+		const audioCodecs = new Set<string>(arrHit?.values.audioCodecs);
+		const resolutions = new Set<string>(arrHit?.values.resolutions);
+		const hdrTypes = new Set<string>(arrHit?.values.hdrTypes);
+		const releaseGroups = new Set<string>(arrHit?.values.releaseGroups);
 
-		if (instanceIds.length > 0) {
+		if (!arrHit && instanceIds.length > 0) {
 			let cursor: string | undefined;
 			while (true) {
 				const batch = await app.prisma.libraryCache.findMany({
-					where: { instanceId: { in: instanceIds } },
+					where: { instanceId: { in: instanceIds }, instance: { userId, enabled: true } },
 					select: { id: true, data: true },
 					take: FIELD_OPTIONS_BATCH_SIZE,
 					...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
@@ -673,6 +736,28 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 				if (batch.length < FIELD_OPTIONS_BATCH_SIZE) break;
 			}
 		}
+
+		// Fetch ARR tags from all Sonarr/Radarr instances
+		const arrTags: Array<{ id: number; label: string }> = [];
+		const seenTagIds = new Set<number>();
+		for (const inst of instances) {
+			try {
+				const client = app.arrClientFactory.createAnyClient(inst);
+				const tagsData = await client.tag.getAll();
+				for (const tag of tagsData as Array<{ id?: number; label?: string | null }>) {
+					if (tag.id && tag.id > 0 && tag.label && !seenTagIds.has(tag.id)) {
+						arrTags.push({ id: tag.id, label: tag.label });
+						seenTagIds.add(tag.id);
+					}
+				}
+			} catch (err) {
+				request.log.debug(
+					{ err, instanceId: inst.id },
+					"Failed to fetch tags from instance, skipping",
+				);
+			}
+		}
+		arrTags.sort((a, b) => a.label.localeCompare(b.label));
 
 		// All cache-table scans below cursor-paginate (issue #427 follow-up).
 		// Watch-cache rows are small per-row but a 50k+ Plex/Jellyfin library
@@ -741,10 +826,16 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 						]
 					: [];
 			});
-			const candidateJellyfinUsers = new Set<string>();
-			const candidateJellyfinLibraries = new Set<string>();
+			const hit =
+				slot.jellyfin &&
+				slot.jellyfin.expires > Date.now() &&
+				slot.jellyfin.version === initialJellyfinAuthorityFingerprint
+					? slot.jellyfin
+					: undefined;
+			const candidateJellyfinUsers = new Set<string>(hit?.users);
+			const candidateJellyfinLibraries = new Set<string>(hit?.libraries);
 			let cursor: string | undefined;
-			while (jellyfinAuthorities.length > 0) {
+			while (!hit && jellyfinAuthorities.length > 0) {
 				const batch = await app.prisma.jellyfinCache.findMany({
 					where: {
 						instance: { userId },
@@ -787,30 +878,16 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 			) {
 				for (const value of candidateJellyfinUsers) jellyfinUsers.add(value);
 				for (const value of candidateJellyfinLibraries) jellyfinLibraries.add(value);
+				slot.jellyfin = hit ?? {
+					version: jellyfinAuthorityFingerprint,
+					expires: Date.now() + FIELD_OPTIONS_CACHE_TTL,
+					users: [...jellyfinUsers],
+					libraries: [...jellyfinLibraries],
+				};
+			} else {
+				delete slot.jellyfin;
 			}
 		}
-
-		// Fetch ARR tags from all Sonarr/Radarr instances
-		const arrTags: Array<{ id: number; label: string }> = [];
-		const seenTagIds = new Set<number>();
-		for (const inst of instances) {
-			try {
-				const client = app.arrClientFactory.createAnyClient(inst);
-				const tagsData = await client.tag.getAll();
-				for (const tag of tagsData as Array<{ id?: number; label?: string | null }>) {
-					if (tag.id && tag.id > 0 && tag.label && !seenTagIds.has(tag.id)) {
-						arrTags.push({ id: tag.id, label: tag.label });
-						seenTagIds.add(tag.id);
-					}
-				}
-			} catch (err) {
-				request.log.debug(
-					{ err, instanceId: inst.id },
-					"Failed to fetch tags from instance, skipping",
-				);
-			}
-		}
-		arrTags.sort((a, b) => a.label.localeCompare(b.label));
 
 		const sorted = (s: Set<string>) => [...s].sort((a, b) => a.localeCompare(b));
 
@@ -835,17 +912,29 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 			...(plexEvidence.length > 0 ? { plexEvidence: summarizePlexEvidence(plexEvidence) } : {}),
 		};
 
-		// Store in cache
-		if (jellyfinAuthorityStable) {
-			fieldOptionsCache.set(userId, {
-				data: result,
-				expiresAt: Date.now() + FIELD_OPTIONS_CACHE_TTL,
-				jellyfinAuthorityFingerprint,
-			});
-		} else {
-			fieldOptionsCache.delete(userId);
+		// If a publication crossed pagination or a configuration changed during
+		// I/O, never return that mixed answer or retain it under the new key.
+		if (
+			(await readArrInputs()).version !== inventory.version ||
+			JSON.stringify(await readWatchInputs()) !== JSON.stringify(positiveWatchInstances)
+		) {
+			return reply
+				.code(503)
+				.send({ error: "Field options changed during the read. Refresh to load current options." });
 		}
-
+		if (inventory.verified && !arrHit) {
+			slot.arr = {
+				version: inventory.version,
+				expires: Date.now() + FIELD_OPTIONS_CACHE_TTL,
+				values: {
+					videoCodecs: result.videoCodecs,
+					audioCodecs: result.audioCodecs,
+					resolutions: result.resolutions,
+					hdrTypes: result.hdrTypes,
+					releaseGroups: result.releaseGroups,
+				},
+			};
+		}
 		return reply.send(result);
 	});
 

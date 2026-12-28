@@ -23,15 +23,16 @@ import { ArrError } from "arr-sdk";
 import type { FastifyBaseLogger } from "fastify";
 import type { ArrClient, ArrClientFactory } from "../arr/client-factory.js";
 import type { Encryptor } from "../auth/encryption.js";
+import { arrLabelWritePending } from "../label-sync/label-target-fence.js";
 import { buildEvalContextWithHealth } from "../library-cleanup/cleanup-executor.js";
+import type { RuleEvaluationState } from "../library-cleanup/rule-evaluators.js";
+import type { CacheItemForEval } from "../library-cleanup/types.js";
+import type { AutoTagRule, PrismaClient, ServiceInstance, User } from "../prisma.js";
 import {
 	collectNativePresenceInstances,
 	loadNativePresenceContext,
 	type NativePresenceContext,
 } from "../provider-observation/native-presence-evidence.js";
-import type { RuleEvaluationState } from "../library-cleanup/rule-evaluators.js";
-import type { CacheItemForEval } from "../library-cleanup/types.js";
-import type { AutoTagRule, PrismaClient, ServiceInstance, User } from "../prisma.js";
 import { safeJsonParse } from "../utils/json.js";
 import { loadCompleteListEvidence } from "./list-evidence-loader.js";
 import {
@@ -39,8 +40,8 @@ import {
 	evaluateAutoTagConditionState,
 	loadLiveArrItemForAutoTag,
 } from "./live-file-evidence.js";
-import { acquireAutoTagTargetLock } from "./target-lock.js";
 import { AutoTagAuthorityChangedError, isCurrentAutoTagTarget } from "./target-authorization.js";
+import { acquireAutoTagTargetLock, ensureAutoTag } from "./target-lock.js";
 
 export interface WebhookHandlerDeps {
 	prisma: PrismaClient;
@@ -158,7 +159,7 @@ export async function processWebhook(opts: {
 		if (err instanceof AutoTagAuthorityChangedError)
 			return {
 				status: "ignored",
-				message: "ARR connection changed; no tags applied.",
+				message: "ARR target is unresolved. No tags applied.",
 				tagsApplied: 0,
 				rulesEvaluated: applicable.length,
 			};
@@ -200,6 +201,13 @@ export async function processWebhook(opts: {
 	const releaseTarget = await acquireAutoTagTargetLock(instance, event.arrItemId);
 
 	try {
+		if (await arrLabelWritePending(deps.prisma, instance, event.arrItemId))
+			return {
+				status: "ignored",
+				message: "ARR target is unresolved. No tags applied.",
+				tagsApplied: 0,
+				rulesEvaluated: applicable.length,
+			};
 		const accessor = event.mediaType === "series" ? "series" : "movie";
 		// biome-ignore lint/suspicious/noExplicitAny: SDK union typing requires runtime accessor
 		const resource = (arrClient as any)[accessor];
@@ -224,7 +232,7 @@ export async function processWebhook(opts: {
 		if (usesWriteEvidence && !(await isCurrentAutoTagTarget(deps.prisma, user.id, instance))) {
 			return {
 				status: "ignored",
-				message: "ARR connection changed; no tags applied.",
+				message: "ARR target is unresolved. No tags applied.",
 				tagsApplied: 0,
 				rulesEvaluated: applicable.length,
 			};
@@ -268,7 +276,13 @@ export async function processWebhook(opts: {
 			try {
 				tagIds.set(
 					tagName,
-					await ensureTag(arrClient, tagName, usesWriteEvidence ? assertTagAuthority : undefined),
+					await ensureAutoTag(
+						deps.prisma,
+						instance,
+						arrClient,
+						tagName,
+						usesWriteEvidence ? assertTagAuthority : undefined,
+					),
 				);
 			} catch (error) {
 				if (error instanceof AutoTagAuthorityChangedError) unresolved++;
@@ -597,20 +611,6 @@ function collectRawListIdentifiers(
 // ============================================================================
 // Helpers
 // ============================================================================
-
-async function ensureTag(
-	client: ArrClient,
-	label: string,
-	beforeCreate?: () => Promise<void>,
-): Promise<number> {
-	const tags = (await client.tag.getAll()) as Array<{ id: number; label: string }>;
-	const existing = tags.find((t) => t.label === label);
-	if (existing) return existing.id;
-	await beforeCreate?.();
-	// biome-ignore lint/suspicious/noExplicitAny: SDK Tag union typing requires the cast
-	const created = (await (client.tag as any).create({ label })) as { id: number; label: string };
-	return created.id;
-}
 
 function parseObject(value: string | null): Record<string, unknown> {
 	if (!value) return {};

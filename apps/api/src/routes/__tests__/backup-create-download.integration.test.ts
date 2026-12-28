@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestPrismaClient } from "../../lib/__tests__/test-prisma.js";
 import { decryptBackupData, type EncryptedBackupEnvelope } from "../../lib/backup/backup-crypto.js";
-import { BACKUP_VERSION, validateBackup } from "../../lib/backup/backup-validation.js";
+import { validateBackup } from "../../lib/backup/backup-validation.js";
 import type { PrismaClient } from "../../lib/prisma.js";
 import { registerBackupRoutes } from "../backup.js";
 import { registerTestErrorHandler } from "./test-helpers.js";
@@ -142,7 +142,9 @@ async function buildApp(prisma: PrismaClient, databaseUrl: string): Promise<Fast
 		const envelope = JSON.parse(downloaded.rawPayload.toString("utf8")) as EncryptedBackupEnvelope;
 		const payload = JSON.parse(await decryptBackupData(envelope, TEST_PASSWORD)) as unknown;
 		validateBackup(payload);
-		expect(payload.version).toBe(BACKUP_VERSION);
+		// An installation without native label attempts must remain readable by 1.6.
+		expect(payload.data.labelSyncMutationAttempts).toEqual([]);
+		expect(payload.version).toBe("1.6");
 		expect(payload.data.users).toHaveLength(1);
 
 		await expect(decryptBackupData(envelope, "incorrect-synthetic-password")).rejects.toThrow(

@@ -26,8 +26,12 @@ import type { LibraryItemType, PrismaClient, ServiceType } from "../prisma.js";
 import { getLabelSyncDestinationMutationCapability } from "./destination-capability.js";
 import { executeLabelSyncRule, type LabelSyncRunResult } from "./execute-rule.js";
 import { isLabelSyncMutationAdmitted } from "./mutation-admission.js";
+import type { LibraryLabelDelivery } from "./strategy-types.js";
 
 export interface TriggerLabelSyncForItemArgs {
+	/** Optional published-item fence, checked after reading rules and before each invocation. */
+	eligible?: () => Promise<boolean>;
+	delivery?: LibraryLabelDelivery;
 	userId: string;
 	/** *arr ServiceInstance row this item lives in (uppercase service enum). */
 	sourceInstanceId: string;
@@ -153,6 +157,8 @@ export async function triggerLabelSyncForItem(
 		entry: (typeof indexedRules)[number],
 		targetTmdbId: number | undefined,
 	): Promise<void> => {
+		if (args.eligible && !(await args.eligible()))
+			throw new Error("Library label transition superseded");
 		const { rule, index } = entry;
 		try {
 			const outcome = await executeLabelSyncRule({
@@ -170,6 +176,8 @@ export async function triggerLabelSyncForItem(
 				arrClientFactory: args.arrClientFactory,
 				encryptor: args.encryptor,
 				log: childLog,
+				eligible: args.eligible,
+				delivery: args.delivery,
 				targetTmdbId,
 			});
 			labelsApplied += outcome.totals.labelsApplied;
@@ -234,6 +242,8 @@ export async function triggerLabelSyncForItem(
 		));
 
 	if (tmdbId === null) {
+		// A durable caller must not acknowledge unresolved matching rules.
+		if (args.eligible) throw new Error("Library label change has no verified target");
 		childLog.debug(
 			"Skipping Label Sync trigger: tmdbId unresolvable (item not in cache or missing tmdbId)",
 		);

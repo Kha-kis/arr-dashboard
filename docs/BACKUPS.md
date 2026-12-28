@@ -35,12 +35,27 @@ the latest confirmed committed attempt. A matching `restoreId` is positive
 commit evidence; a missing or different ID does not prove rollback. A lost
 response without an attempt ID cannot be reconciled by guessing one.
 
-Arr Dashboard backup format **1.6** emits complete, explicit coverage for the
+Arr Dashboard writes **1.7** when the backup contains any Sonarr, Radarr or
+Plex Label Sync attempt, including a completed attempt. Otherwise it writes
+**1.6**. The version belongs to the authenticated payload inside the encrypted
+file. The outer envelope still says `1.0`. An older reader rejects a 1.7
+payload before replacing any data.
+
+Before upgrading, keep a separate backup that your previous release can read.
+For a rollback, stop the newer installation and preserve its data and backups.
+Use a separate, isolated destination for the previous release, with provider
+access blocked. Restore only a compatible pre-upgrade backup using that
+release's supported procedure. Reconcile later changes and outstanding actions
+before reconnecting or enabling automation. A rollback cannot undo a provider
+write. Never edit the version, strip attempts, or run an older build against
+the upgraded database to bypass a refusal.
+
+Both formats include the
 durable configuration and authentication state needed to recreate an
 installation. Every collection is represented as an array, including an empty
 array. Encrypted values are copied with their ciphertext and IV unchanged.
 
-## What format 1.6 contains
+## What formats 1.6 and 1.7 contain
 
 The payload contains all of these arrays:
 
@@ -84,7 +99,7 @@ The payload contains all of these arrays:
 
 The shared TypeScript shape keeps later-added properties optional so 1.0 and
 1.1 files remain representable. Runtime `validateBackup` is authoritative:
-formats 1.2–1.6 reject any missing array in their respective complete contracts, including an
+formats 1.2–1.7 reject any missing array in their respective complete contracts, including an
 array that would otherwise be safely interpreted as empty. The
 `oidcProviders`, `systemSettings`, `backupSettings`, and `vapidKeys` arrays may
 each contain at most one record; an ambiguous payload is rejected before
@@ -116,8 +131,8 @@ Its internal commit helper uses a complete-snapshot compare-and-set. Public
 Restore additionally requires the provider-native runtime owner, exclusive
 admission, joined publication and restart reconciliation; the journal helper
 alone does not establish those guarantees.
-The following table describes the major model groups. “Included” means copied by format
-1.6; “conditional” means only the bounded coordination rows described above
+The following table describes the major model groups. “Included” means copied by both
+1.6 and 1.7. “Conditional” means only the bounded coordination rows described above
 are copied.
 
 | Model | Classification | Backup status |
@@ -246,7 +261,7 @@ does not query a provider or authorize retry, rollback, or new upstream work.
 
 The public controller reaches `restorePreparedDatabase` through the exclusive
 `publishPreparedRestore` operation. The helper accepts only genuinely prepared
-format 1.3–1.6 values for the same
+format 1.3–1.7 values for the same
 destination installation, with complete safety coverage and no publication
 blocker. It repeats compatibility and conservation checks inside the same
 serializable transaction before deletion. Every current import operation,
@@ -292,9 +307,9 @@ older formats remain `legacy-incomplete` for Grab, even when additive rows are
 present. A historical backup cannot replace existing Grab evidence it omits.
 Formats 1.0–1.2 remain incomplete for the older safety contract as well.
 
-Format 1.6 independently requires both notification outbox arrays, including
+Formats 1.6 and 1.7 independently require both notification outbox arrays, including
 explicit empty arrays. Preparation reports `notificationOutboxCoverage` as
-`complete` only for 1.6; historical formats remain `legacy-incomplete` even when
+`complete` for both formats. Earlier formats remain `legacy-incomplete` even when
 additive outbox fields are present. This does not downgrade their historical
 import, qUI, label or format-1.5 Grab coverage. Missing historical notification
 coverage cannot erase unfinished or unconfirmed destination work.

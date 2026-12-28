@@ -93,7 +93,9 @@ export const BACKUP_MODEL_DISPOSITIONS = {
 	HuntConfig: portable("huntConfigs", "Hunting policy"),
 	HuntLog: portable("huntLogs", "Optional bounded operational history"),
 	HuntSearchHistory: portable("huntSearchHistory", "Optional bounded search history"),
-	LibraryCache: disposable("Provider library inventory must be refreshed"),
+	LibraryCache: disposable(
+		"Refresh inventory after Restore without replaying local label transitions. Provider outcome holds live in LabelSyncMutationAttempt.",
+	),
 	EpisodeFileCache: disposable("Provider file evidence must be refreshed"),
 	LibrarySyncStatus: portable(
 		"librarySyncSettings",

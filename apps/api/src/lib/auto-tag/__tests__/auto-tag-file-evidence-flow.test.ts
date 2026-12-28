@@ -90,6 +90,7 @@ function setup() {
 		{ instanceId: instance.id, arrItemId: 100, itemType: "movie" },
 	);
 	const prisma = {
+		labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 		serviceInstance: {
 			findMany: vi.fn(async () => [instance]),
 			findFirst: vi.fn(async () => ({ id: instance.id })),
@@ -143,6 +144,11 @@ describe.each(["scheduled", "webhook"] as const)("%s uses actual file evidence",
 		await f.run(kind);
 		expect(f.client.movie.update).toHaveBeenCalledWith(100, { ...movie(), tags: [7] });
 		expect(f.client.movieFile.getById).toHaveBeenCalledWith(77);
+		expect(f.prisma.labelSyncMutationAttempt.findMany).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: expect.objectContaining({ provider: "radarr", targetItemId: "100" }),
+			}),
+		);
 		expect(f.client.movie.update).toHaveBeenCalledTimes(1);
 	});
 	it.each([

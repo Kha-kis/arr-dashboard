@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import Fastify, { type FastifyInstance } from "fastify";
 import fp from "fastify-plugin";
@@ -252,42 +253,46 @@ async function boot(
 		await pause("lookup");
 		return unique({ ...args, include: { librarySyncStatus: true } });
 	});
-	const reset = prisma.librarySyncStatus.update.bind(prisma.librarySyncStatus);
-	const statusWrites: { update: AwaitOnly<typeof prisma.librarySyncStatus.update> } =
+	const reset = prisma.librarySyncStatus.updateMany.bind(prisma.librarySyncStatus);
+	const statusWrites: { updateMany: AwaitOnly<typeof prisma.librarySyncStatus.updateMany> } =
 		prisma.librarySyncStatus;
-	vi.spyOn(statusWrites, "update").mockImplementation(async (args) => {
+	vi.spyOn(statusWrites, "updateMany").mockImplementation(async (args) => {
+		const id = instanceId("synthetic-a");
+		const previous = await prisma.librarySyncStatus.findUniqueOrThrow({
+			where: { instanceId: id },
+		});
 		expect(args).toEqual({
-			where: { instanceId: instanceId("synthetic-a") },
+			where: { instanceId: id, syncInProgress: true, updatedAt: previous.updatedAt },
 			data: { syncInProgress: false },
 		});
 		await pause("reset");
-		const row = await reset(args);
-		expect(row.syncInProgress).toBe(false);
-		return row;
-	});
-	const subscriptionRead = prisma.notificationSubscription.findMany.bind(
-		prisma.notificationSubscription,
-	);
-	const subscriptionReads: {
-		findMany: AwaitOnly<typeof prisma.notificationSubscription.findMany>;
-	} = prisma.notificationSubscription;
-	vi.spyOn(subscriptionReads, "findMany").mockImplementation(async (args) => {
-		expect(args?.where?.eventType).toBe("LIBRARY_NEW_CONTENT");
-		expect(args?.include).toEqual({ channel: true });
-		const owner = ownerRows.find(
-			(row) => row.userId === (args?.where?.channel as { userId?: string } | undefined)?.userId,
-		);
-		expect(owner).toBeDefined();
-		expect(owners).toContain(aliasFor(owner!.userId));
-		await pause("subscription");
-		const rows = await subscriptionRead({ ...args, include: { channel: true } });
-		expect(rows).toHaveLength(1);
-		expect(rows[0]?.channel).toMatchObject({ id: owner!.channelId, userId: owner!.userId });
-		return rows;
+		const update = await reset(args);
+		expect(update.count).toBe(1);
+		return update;
 	});
 	const transaction = prisma.$transaction.bind(prisma);
 	vi.spyOn(prisma, "$transaction").mockImplementation(async (operation, transactionOptions) =>
 		transaction(async (tx) => {
+			const subscriptionRead = tx.notificationSubscription.findMany.bind(
+				tx.notificationSubscription,
+			);
+			const subscriptionReads: {
+				findMany: AwaitOnly<typeof tx.notificationSubscription.findMany>;
+			} = tx.notificationSubscription;
+			vi.spyOn(subscriptionReads, "findMany").mockImplementation(async (args) => {
+				expect(args?.where?.eventType).toBe("LIBRARY_NEW_CONTENT");
+				expect(args?.include).toEqual({ channel: true });
+				const owner = ownerRows.find(
+					(row) => row.userId === (args?.where?.channel as { userId?: string } | undefined)?.userId,
+				);
+				expect(owner).toBeDefined();
+				expect(owners).toContain(aliasFor(owner!.userId));
+				await pause("subscription");
+				const rows = await subscriptionRead({ ...args, include: { channel: true } });
+				expect(rows).toHaveLength(1);
+				expect(rows[0]?.channel).toMatchObject({ id: owner!.channelId, userId: owner!.userId });
+				return rows;
+			});
 			const historyWrite = tx.notificationLog.create.bind(tx.notificationLog);
 			const history: { create: AwaitOnly<typeof tx.notificationLog.create> } = tx.notificationLog;
 			vi.spyOn(history, "create").mockImplementation(async (args) => {
@@ -330,7 +335,7 @@ async function boot(
 		executionEntries.push(aliasFor(instance.userId));
 		await pause("execute");
 		executions.push(aliasFor(instance.userId));
-		return {
+		const result: Awaited<ReturnType<typeof executor.syncInstance>> = {
 			instanceId: instance.id,
 			instanceName: "Synthetic library",
 			success: options.mode !== "failed",
@@ -350,6 +355,28 @@ async function boot(
 			],
 			...(options.mode === "failed" ? { error: "Synthetic cache scan failed" } : {}),
 		};
+		// The executor admits outbox rows in the publishing transaction. A
+		// scheduler return alone no longer represents a committed transition.
+		if (result.success) {
+			const admit = deps.admitDownloads;
+			if (!admit) throw new Error("Missing publication handoff");
+			let wake: (() => Promise<void>) | undefined;
+			await prisma.$transaction(
+				async (tx) => {
+					await admit(result, {
+						tx,
+						publicationId: randomUUID(),
+						afterCommit: (action) => {
+							wake = action;
+						},
+					});
+				},
+				{ isolationLevel: "Serializable" },
+			);
+			if (!wake) throw new Error("Missing post-commit wake");
+			await wake();
+		}
+		return result;
 	});
 	vi.spyOn(NotificationDispatcher.prototype, "send").mockImplementation(
 		async (type, config, payload) => {

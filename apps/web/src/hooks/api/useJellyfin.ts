@@ -66,6 +66,7 @@ import {
 import { POLLING_BACKGROUND, POLLING_REALTIME } from "../../lib/polling-intervals";
 import { jellyfinKeys } from "../../lib/query-keys";
 import { useEnrichableItems } from "../useEnrichableItems";
+import { readCacheHealth } from "./library-publications";
 
 // ============================================================================
 // Server Identity
@@ -187,7 +188,7 @@ export const useJellyfinAccounts = (enabled = true) => {
 export const useJellyfinCacheHealth = (enabled = true) => {
 	return useQuery<CacheHealthResponse>({
 		queryKey: jellyfinKeys.cacheHealth(),
-		queryFn: fetchJellyfinCacheHealth,
+		queryFn: (context) => readCacheHealth(context, fetchJellyfinCacheHealth),
 		staleTime: 5 * 60_000,
 		refetchInterval: POLLING_BACKGROUND,
 		enabled,

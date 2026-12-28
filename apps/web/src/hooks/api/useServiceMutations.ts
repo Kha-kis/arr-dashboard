@@ -23,8 +23,10 @@ import {
 	trashCacheKeys,
 } from "../../lib/query-keys";
 
+import { resetLibrarySources } from "./library-publications";
+
 const SERVICES_QUERY_KEY = serviceKeys.all;
-const FIELD_OPTIONS_KEY = libraryCleanupKeys.fieldOptions;
+
 const NO_DASHBOARD_STATISTICS: DashboardStatisticsEnvelope = {
 	availability: "unavailable",
 	observedAt: null,
@@ -43,6 +45,7 @@ type IdentityVariables = ServiceIdentityConfirmation & { id: string };
 type ReplaceIdentityVariables = IdentityVariables & { payload: UpdateServicePayload };
 
 function invalidateServiceDependencies(queryClient: ReturnType<typeof useQueryClient>) {
+	resetLibrarySources(queryClient);
 	queryClient.invalidateQueries({ queryKey: SERVICES_QUERY_KEY });
 	queryClient.setQueryData(dashboardKeys.statistics, NO_DASHBOARD_STATISTICS);
 	queryClient.invalidateQueries({ queryKey: dashboardKeys.statistics });
@@ -77,7 +80,7 @@ export const useCreateServiceMutation = () => {
 			queryClient.setQueryData(dashboardKeys.statistics, NO_DASHBOARD_STATISTICS);
 			queryClient.invalidateQueries({ queryKey: dashboardKeys.statistics });
 			queryClient.invalidateQueries({ queryKey: quiKeys.all });
-			queryClient.invalidateQueries({ queryKey: FIELD_OPTIONS_KEY });
+			resetLibrarySources(queryClient);
 		},
 	});
 };
@@ -103,7 +106,6 @@ export const useUpdateServiceMutation = () => {
 					return service;
 				});
 			});
-			queryClient.invalidateQueries({ queryKey: FIELD_OPTIONS_KEY });
 		},
 	});
 };
@@ -123,7 +125,7 @@ export const useDeleteServiceMutation = () => {
 				}
 				return prev.filter((service) => service.id !== id);
 			});
-			queryClient.invalidateQueries({ queryKey: FIELD_OPTIONS_KEY });
+			resetLibrarySources(queryClient);
 		},
 	});
 };

@@ -240,6 +240,17 @@ async function settle(
 }
 
 async function mutateWithLedgerEvidence(input: {
+	readFault?:
+		| "probe"
+		| "rows"
+		| "mismatch"
+		| "settlement"
+		| "inner-sections"
+		| "inner-inventory"
+		| "inner-timeout"
+		| "inner-incomplete";
+	onReadFailure?: () => void;
+	pendingLabel?: boolean;
 	version?: 5 | 6;
 	metadata?: PlexPersistedSelectionObservation["metadata"];
 	reread?: Partial<{
@@ -248,6 +259,9 @@ async function mutateWithLedgerEvidence(input: {
 	}>;
 	ledgerRows?: unknown[];
 	withBinding?: boolean;
+	writeLabel?: Parameters<PlexAuthorityService["mutateMetadataTag"]>[0]["writeLabel"];
+	identity?: string;
+	applied?: boolean;
 	realRepositoryRace?: {
 		boundary: "settlement" | "final mutation";
 		lastAttemptResult: string;
@@ -387,7 +401,19 @@ async function mutateWithLedgerEvidence(input: {
 		complete: true,
 		inventoryTargets: [ledgerTarget],
 	});
+	if (input.readFault === "settlement" || input.readFault?.startsWith("inner-")) {
+		const actual = await vi.importActual<typeof import("../plex-cache-refresher.js")>(
+			"../plex-cache-refresher.js",
+		);
+		refresherMocks.collectSettledPlexCacheLiveEvidence.mockImplementationOnce(
+			actual.collectSettledPlexCacheLiveEvidence,
+		);
+	}
+	let sectionReads = 0;
+	let pageReads = 0;
+	let probeCount = 0;
 	const service = new PlexAuthorityService({
+		onReadFailure: input.onReadFailure,
 		prisma: {
 			serviceInstance: {
 				findFirst: vi.fn().mockResolvedValue({
@@ -420,18 +446,62 @@ async function mutateWithLedgerEvidence(input: {
 					];
 				}),
 			},
+			labelSyncMutationAttempt: { count: vi.fn(async () => (input.pendingLabel ? 1 : 0)) },
 			plexGenerationTarget,
 			plexCache,
 		} as never,
-		log: {} as never,
+		log: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() } as never,
 		createClient: () =>
 			({
-				getActivities: vi.fn().mockResolvedValue([]),
+				getActivities: vi.fn(async () => {
+					probeCount++;
+					if (input.readFault === "probe" || (input.readFault === "settlement" && probeCount === 4))
+						throw new DOMException("unavailable", "TimeoutError");
+					return [];
+				}),
 				getLibrarySettlementSections: vi.fn().mockResolvedValue([section, musicSection]),
 				getAccounts: vi.fn().mockResolvedValue([{ id: 1, name: "admin" }]),
-				getLibrarySections: vi
-					.fn()
-					.mockResolvedValue([{ key: "movies", title: "Movies", type: "movie" }]),
+				getLibrarySections: vi.fn(async () => {
+					sectionReads++;
+					return [
+						{
+							key: "movies",
+							title:
+								input.readFault === "inner-sections" && sectionReads === 2 ? "Edited" : "Movies",
+							type: "movie",
+						},
+					];
+				}),
+				getLibraryItemsWithCoverage: vi.fn(async () => {
+					pageReads++;
+					if (input.readFault === "inner-timeout" && pageReads === 2)
+						throw new DOMException("timeout", "TimeoutError");
+					if (input.readFault === "inner-incomplete" && pageReads === 2)
+						return {
+							items: [],
+							expectedRawCount: 1,
+							rawObserved: 0,
+							pagesAttempted: 1,
+							pagesCompleted: 0,
+							reason: "page-failure",
+						};
+					return {
+						items: [
+							{
+								ratingKey: input.readFault === "inner-inventory" && pageReads === 2 ? "102" : "101",
+								title: "A",
+								type: "movie",
+								viewCount: 0,
+								Guid: [{ id: "tmdb://1" }],
+							},
+						],
+						expectedRawCount: 1,
+						rawObserved: 1,
+						pagesAttempted: 1,
+						pagesCompleted: 1,
+						reason: null,
+					};
+				}),
 				getLibraryItems: vi.fn().mockResolvedValue([
 					{
 						ratingKey: "101",
@@ -443,14 +513,24 @@ async function mutateWithLedgerEvidence(input: {
 				getHistory: vi.fn().mockResolvedValue([]),
 				verifyHistorySnapshot: vi.fn().mockResolvedValue(undefined),
 				getOnDeck: vi.fn().mockResolvedValue([]),
+				getIdentity: vi
+					.fn()
+					.mockResolvedValue({ machineIdentifier: input.identity ?? "plex-machine-a" }),
+				hasMetadataLabel: vi.fn().mockResolvedValue(input.applied ?? false),
 				updateMetadataTags,
 			}) as never,
 	});
-	vi.spyOn(
-		service as unknown as { freshRows: () => Promise<readonly PlexCanonicalObservation[]> },
-		"freshRows",
-	).mockResolvedValue([targetRow]);
+	const fresh = vi
+		.spyOn(
+			service as unknown as { freshRows: () => Promise<readonly PlexCanonicalObservation[]> },
+			"freshRows",
+		)
+		.mockResolvedValue([targetRow]);
+	if (input.readFault === "rows")
+		fresh.mockRejectedValueOnce(new DOMException("read timeout", "TimeoutError"));
+	if (input.readFault === "mismatch") fresh.mockResolvedValueOnce([]);
 	const result = await service.mutateMetadataTag({
+		writeLabel: input.writeLabel,
 		userId: "user-1",
 		instanceId: "plex-1",
 		target: { mediaType: "movie", tmdbId: 1 },
@@ -459,7 +539,15 @@ async function mutateWithLedgerEvidence(input: {
 		action: "add",
 		name: "Keep",
 	});
-	return { result, updateMetadataTags, plexGenerationTarget, plexCache };
+	return {
+		result,
+		updateMetadataTags,
+		plexGenerationTarget,
+		plexCache,
+		probeCount,
+		sectionReads,
+		pageReads,
+	};
 }
 
 describe("PlexAuthorityService settlement window", () => {
@@ -2518,6 +2606,42 @@ describe("PlexAuthorityService settlement window", () => {
 		expect(withheld).toEqual([]);
 	});
 
+	it.each([
+		"probe",
+		"rows",
+		"mismatch",
+		"settlement",
+		"inner-sections",
+		"inner-inventory",
+		"inner-timeout",
+		"inner-incomplete",
+	] as const)(
+		"tells the Library about an interrupted Plex read without weakening selection (%s)",
+		async (readFault) => {
+			const onReadFailure = vi.fn();
+			const writeLabel = vi.fn(async () => {});
+			const { result, updateMetadataTags, probeCount, sectionReads, pageReads } =
+				await mutateWithLedgerEvidence({
+					readFault,
+					onReadFailure,
+					writeLabel,
+					withBinding: true,
+				});
+			expect(result.ok).toBe(false);
+			expect(writeLabel).not.toHaveBeenCalled();
+			expect(updateMetadataTags).not.toHaveBeenCalled();
+			if (readFault === "settlement") expect(probeCount).toBe(4);
+			if (readFault.startsWith("inner-")) {
+				expect(sectionReads).toBe(2);
+				expect(pageReads).toBe(readFault === "inner-sections" ? 1 : 2);
+			}
+			expect(onReadFailure).toHaveBeenCalledTimes(
+				["mismatch", "inner-sections", "inner-inventory", "inner-incomplete"].includes(readFault)
+					? 0
+					: 1,
+			);
+		},
+	);
 	it("24. ledger-dependent mutation denies connection generation that changes during verification", async () => {
 		const { result, updateMetadataTags, plexGenerationTarget } = await mutateWithLedgerEvidence({
 			reread: { connectionGeneration: 5 },
@@ -2559,6 +2683,38 @@ describe("PlexAuthorityService settlement window", () => {
 		});
 		expect(updateMetadataTags).not.toHaveBeenCalled();
 	});
+
+	it.each(["present", "absent", "wrong-machine"] as const)(
+		"uses fresh Plex label evidence for %s",
+		async (variant) => {
+			const events: string[] = [];
+			const { result, updateMetadataTags } = await mutateWithLedgerEvidence({
+				version: 6,
+				withBinding: true,
+				identity: variant === "wrong-machine" ? "different" : "plex-machine-a",
+				applied: variant === "present",
+				writeLabel: async (send, observe) => {
+					if (variant === "wrong-machine") {
+						await expect(observe()).rejects.toThrow("authority changed");
+						await expect(send()).rejects.toThrow("authority changed");
+						events.push("refused");
+						return;
+					}
+					if (await observe()) {
+						events.push("present");
+						return;
+					}
+					events.push("write");
+					await send();
+				},
+			});
+			expect(result).toMatchObject({ ok: true });
+			expect(events).toEqual([
+				variant === "present" ? "present" : variant === "absent" ? "write" : "refused",
+			]);
+			expect(updateMetadataTags).toHaveBeenCalledTimes(variant === "absent" ? 1 : 0);
+		},
+	);
 
 	it("verifies the selected target ledger before allowing a complete V6 mutation", async () => {
 		const { result, updateMetadataTags, plexGenerationTarget } = await mutateWithLedgerEvidence({
@@ -2625,4 +2781,14 @@ describe("PlexAuthorityService settlement window", () => {
 			vi.useRealTimers();
 		}
 	});
+});
+
+it("refuses a manual label edit while Label Sync has an unresolved delivery", async () => {
+	const { result, updateMetadataTags } = await mutateWithLedgerEvidence({
+		version: 6,
+		withBinding: true,
+		pendingLabel: true,
+	});
+	expect(result.ok).toBe(false);
+	expect(updateMetadataTags).not.toHaveBeenCalled();
 });

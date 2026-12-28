@@ -126,6 +126,61 @@ async function physicalFixture(prisma: Awaited<ReturnType<typeof database>>, oth
 }
 
 describe("JellyfinMutationRepository SQLite lifecycle", () => {
+	it.each(["committed", "rolled-back", "different-row", "different-outcome"] as const)(
+		"returns a Library offer after a lost retirement reply only with its exact zero-send proof (%s)",
+		async (outcome) => {
+			const prisma = await database();
+			const claim = await new JellyfinMutationRepository(prisma).claim(baseInput);
+			if (claim.kind !== "acquired") throw new Error("expected claim");
+			let loseReply = false;
+			const repo = new JellyfinMutationRepository({
+				$transaction: async (work) => {
+					if (!loseReply) return prisma.$transaction(work);
+					loseReply = false;
+					if (outcome !== "rolled-back") {
+						await prisma.$transaction(work);
+						if (outcome === "different-row") {
+							await prisma.labelSyncMutationAttempt.update({
+								where: { id: claim.id },
+								data: { id: "unrelated" },
+							});
+						}
+						if (outcome === "different-outcome") {
+							await prisma.labelSyncMutationAttempt.update({
+								where: { id: claim.id },
+								data: { reasonCode: "generation_changed" },
+							});
+						}
+					}
+					throw new Error("reply lost");
+				},
+			});
+			const retired: boolean[] = [];
+			const allowed = await repo
+				.startIfCurrent(
+					{
+						id: claim.id,
+						userId: baseInput.userId,
+						ruleId: baseInput.ruleId,
+						destinationInstanceId: baseInput.destinationInstanceId,
+						claimToken: claim.claimToken,
+						activeOperationKey: claim.activeOperationKey,
+						sendAttemptCount: 0,
+					},
+					async () => {
+						loseReply = true;
+						return false;
+					},
+					(readFailed) => retired.push(readFailed),
+				)
+				.catch(() => false);
+			expect(loseReply).toBe(false);
+			expect(allowed).toBe(false);
+			expect(retired).toEqual(outcome === "committed" ? [false] : []);
+			const record = await prisma.labelSyncMutationAttempt.findFirstOrThrow();
+			expect(record.sendAttemptCount).toBe(outcome === "rolled-back" ? 1 : 0);
+		},
+	);
 	it("guards a caller-owned destination transaction and cleans terminal attempts only during deletion", async () => {
 		const prisma = await database();
 		const repo = new JellyfinMutationRepository(prisma);

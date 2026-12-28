@@ -5,6 +5,7 @@ import pino from "pino";
 import { describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "../../prisma.js";
 import { evaluateProviderCoverageReceipt } from "../../provider-observation/coverage-receipt.js";
+import { UpstreamValidationError } from "../../validation/parse-upstream.js";
 import {
 	canPublishPositivePlexObservation,
 	collectPlexCacheLiveEvidence,
@@ -153,6 +154,50 @@ async function refreshPlexCache(
 	return await collectPlexCacheLiveEvidence(client, instanceId, log);
 }
 
+describe("publication probe read failures", () => {
+	it.each(["schema first", "timeout first", "two timeouts", "one timeout"] as const)(
+		"joins both checks before reporting %s",
+		async (scenario) => {
+			let done = false;
+			const interrupted = vi.fn();
+			let release!: () => void;
+			const delayed = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const timeout = () => new DOMException("interrupted", "TimeoutError");
+			const invalid = () => new UpstreamValidationError("invalid", "plex", "fixture", []);
+			const client = {
+				getActivities: vi.fn(async () => {
+					throw scenario === "schema first" ? invalid() : timeout();
+				}),
+				getLibrarySettlementSections: vi.fn(async () => {
+					await delayed;
+					if (scenario === "one timeout") return [];
+					throw scenario === "timeout first" ? invalid() : timeout();
+				}),
+			};
+			const pending = collectSettledPlexCacheLiveEvidence(
+				client as unknown as PlexClient,
+				"synthetic",
+				silentLog,
+				{ onReadFailure: interrupted },
+			).then((result) => {
+				done = true;
+				return result;
+			});
+			try {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(done).toBe(false);
+				expect(interrupted).not.toHaveBeenCalled();
+			} finally {
+				release();
+				await pending;
+			}
+			expect((await pending).kind).toBe("unpublished");
+			expect(interrupted).toHaveBeenCalledTimes(scenario.endsWith("first") ? 0 : 1);
+		},
+	);
+});
 describe("collectPlexCacheLiveEvidence", () => {
 	function positiveObservationClient(input: {
 		accounts?: Array<{ id: number; name: string }>;

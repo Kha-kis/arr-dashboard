@@ -13,6 +13,7 @@ import { openRestoreRuntime } from "../../lib/backup/restore-runtime-admission.j
 import { createRuntimePrismaClient } from "../../lib/backup/restore-runtime-client.js";
 import { synchronizeRuntimeSchema } from "../../lib/backup/runtime-schema-startup.js";
 import { registerLabelSyncRoutes } from "../label-sync.js";
+import { registerNativeLabelSyncRecovery } from "./label-sync-native-recovery.js";
 import {
 	createInjectAuthenticated,
 	registerTestErrorHandler,
@@ -150,20 +151,21 @@ describe("Label Sync ARR native route and installed SDK HTTP", () => {
 		await synchronizeRuntimeSchema(`file:${database}`);
 		runtime = await openRestoreRuntime({ databaseUrl: `file:${database}` });
 		await runtime.bindDestination("synthetic-label-sync-arr");
-		await runtime.activate();
 		native = createRuntimePrismaClient(runtime);
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 		const address = server.address();
 		assert(address && typeof address !== "string");
 		baseUrl = `http://127.0.0.1:${address.port}`;
-		app.decorate("prisma", native.prisma);
 		app.decorate("restoreRuntime", runtime);
+		registerNativeLabelSyncRecovery(app, native.prisma);
 		app.decorate("encryptor", encryptor);
 		app.decorate("arrClientFactory", new ArrClientFactory(encryptor));
 		setupAuthInjection(app, { id: "owner" });
 		registerTestErrorHandler(app);
 		await app.register(registerLabelSyncRoutes, { prefix: "/api/label-sync" });
 		await app.ready();
+		expect(app.labelSyncMutationAdmission.isOpen()).toBe(true);
+		await runtime.activate();
 		await run(async () => {
 			await native.prisma.user.createMany({
 				data: [
@@ -342,6 +344,19 @@ describe("Label Sync ARR native route and installed SDK HTTP", () => {
 				.json()
 				.rules.find((r: { id: string }) => r.id === id).lastRunStatus,
 		).toBe("failed");
+		expect(
+			await run(() =>
+				native.prisma.labelSyncMutationAttempt.findMany({
+					where: { ruleId: id },
+					select: { status: true, sendAttemptCount: true },
+				}),
+			),
+		).toEqual([{ status: "unknown", sendAttemptCount: 1 }]);
+		const held = await request("POST", `/api/label-sync/rules/${id}/run`, {});
+		expect(held.statusCode).toBe(200);
+		expect(held.json().rule.lastRunStatus).toBe("failed");
+		expect(events.slice(start).filter((e) => e.method === "PUT")).toHaveLength(1);
+		expect(resources.get("refused")?.tags).toEqual([3, 8]);
 		observations.push({ case: "422", rule: result.json().rule, wire: events.slice(start) });
 	});
 	it("A4 refuses foreign/disabled destinations and rechecks a destination disabled after rule creation without HTTP", async () => {

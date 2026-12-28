@@ -10,6 +10,13 @@ import type { DestWriterOpts } from "../../label-sync/strategy-types.js";
 import type { PrismaClient, ServiceInstance } from "../../prisma.js";
 import { acquireArrItemWriteLock } from "../item-write-lock.js";
 
+// Exercise the live resource merge and process lock in isolation.
+// library-label-write.database tests persistent admission and lost replies.
+vi.mock("../../label-sync/guarded-label-write.js", () => ({
+	pendingLabelObservations: async () => async () => {},
+	guardedLabelWrite: (_opts: unknown, _target: unknown, send: () => Promise<unknown>) => send(),
+}));
+
 const chain = vi.hoisted(() => ({
 	run: undefined as undefined | ((args: { arrItemId: number }) => Promise<unknown>),
 }));
@@ -124,6 +131,7 @@ function fixture(baseUrl: string) {
 				tagName: "auto",
 			} as AutoTagRuleInput,
 			prisma: {
+				labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 				serviceInstance: { findMany: async () => [selected], findFirst: async () => selected },
 				libraryCache: {
 					findMany: async () => [
@@ -194,12 +202,15 @@ describe("shared ARR item write lock", () => {
 			held();
 		}
 	});
-	it("releases a failed Label Sync write so a later real writer can progress", async () => {
+	it("releases the in-process lock even when a Label Sync request fails", async () => {
 		const f = fixture("http://lock-failure.invalid");
 		f.client.movie.update.mockRejectedValueOnce(new Error("Synthetic upstream failure"));
 		expect(await f.label(1)).toMatchObject({ failures: 1, labelsApplied: 0 });
-		expect(await f.label(1)).toMatchObject({ failures: 0, labelsApplied: 1 });
-		expect(f.rows.get(1)?.tags).toEqual([1, 3]);
+		const release = await acquireArrItemWriteLock(f.selected, 1);
+		release();
+		expect(f.client.movie.update).toHaveBeenCalledTimes(1);
+		expect(await f.label(2)).toMatchObject({ failures: 0, labelsApplied: 1 });
+		expect(f.rows.get(2)?.tags).toEqual([1, 3]);
 	});
 	it("releases Auto-Tagger before chaining into the same real Label Sync target", async () => {
 		const f = fixture("http://same-target-chain.invalid");
@@ -241,10 +252,11 @@ describe("shared ARR item write lock", () => {
 			return snapshot;
 		});
 		app.decorate("prisma", {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			serviceInstance: { findFirst: async () => f.selected },
 			libraryCache: {
 				findFirst: async () => ({ id: "cache", monitored: true, data: JSON.stringify(movie(1)) }),
-				update: async () => ({}),
+				updateMany: async () => ({ count: 1 }),
 			},
 		} as unknown as PrismaClient);
 		app.decorate("arrClientFactory", f.factory);

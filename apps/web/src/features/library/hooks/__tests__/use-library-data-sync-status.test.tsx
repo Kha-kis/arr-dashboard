@@ -77,6 +77,34 @@ describe("Library sync status projection", () => {
 		expect(result.current.hasSyncError).toBe(false);
 	});
 
+	it("keeps an unrelated active or failed source out of the selected view", () => {
+		syncStatusQuery.mockReturnValue({
+			data: {
+				instances: [
+					{
+						instanceId: "A",
+						service: "sonarr",
+						syncStatus: { syncInProgress: false, lastError: null },
+					},
+					{
+						instanceId: "B",
+						service: "radarr",
+						syncStatus: { syncInProgress: true, lastError: "private" },
+					},
+				],
+			},
+			dataUpdatedAt: 201,
+			isError: false,
+		});
+		for (const selection of [{ instanceFilter: "A" }, { serviceFilter: "sonarr" as const }]) {
+			const { result, unmount } = renderHook(() => useLibraryData({ ...params, ...selection }));
+			expect(result.current).toMatchObject({ isSyncing: false, hasSyncError: false });
+			unmount();
+		}
+		const { result } = renderHook(() => useLibraryData(params));
+		expect(result.current).toMatchObject({ isSyncing: true, hasSyncError: true });
+	});
+
 	it("honors a newer active library response over an older idle status response", () => {
 		libraryQuery.mockReturnValue({
 			data: {

@@ -37,6 +37,9 @@ vi.mock("../jellyfin-mutation-repository.js", () => ({
 	createJellyfinMutationRepository: () => ({
 		claimPhysicalTarget: fakes.claim,
 		markSending: fakes.markSending,
+		bindJellyfinTagSet: async () => true,
+		startIfCurrent: async (input: unknown, check: () => Promise<boolean | "target_changed">) =>
+			(await fakes.markSending(input)).kind === "applied" && (await check()) === true,
 		completePreSend: fakes.completePreSend,
 		completeSend: fakes.completeSend,
 		acquireReconciliation: fakes.acquireReconciliation,
@@ -141,6 +144,8 @@ beforeEach(() => {
 	fakes.readTarget
 		.mockResolvedValueOnce(snapshot([]))
 		.mockResolvedValueOnce(snapshot([]))
+		.mockResolvedValueOnce(snapshot([]))
+		.mockResolvedValueOnce(snapshot([]))
 		.mockResolvedValueOnce(snapshot(["destination"]));
 	fakes.addTargetTag.mockResolvedValue("sent");
 	fakes.claim.mockResolvedValue({
@@ -178,7 +183,7 @@ describe("executeJellyfinMutations", () => {
 			expect.objectContaining({ itemId: "item-1" }),
 			"destination",
 		);
-		expect(fakes.readTarget).toHaveBeenCalledTimes(3);
+		expect(fakes.readTarget).toHaveBeenCalledTimes(5);
 		expect(fakes.completeSend).toHaveBeenCalledWith(
 			expect.objectContaining({ status: "verified" }),
 		);
@@ -226,7 +231,7 @@ describe("executeJellyfinMutations", () => {
 
 	it("keeps a send unknown when an immediate readback does not yet show the tag", async () => {
 		fakes.readTarget.mockReset();
-		fakes.readTarget.mockResolvedValueOnce(snapshot([])).mockResolvedValueOnce(snapshot([]));
+		fakes.readTarget.mockResolvedValue(snapshot([]));
 		const result = await executeJellyfinMutations({
 			rule,
 			destInstance: authority as never,
@@ -260,6 +265,7 @@ describe("reconcileJellyfinMutationAttempts", () => {
 				identityGeneration: 4,
 				targetItemId: "item-1",
 				libraryId: "library-1",
+				intentFingerprint: "legacy-intent",
 				ruleFingerprint,
 				destinationTag: "destination",
 			},
@@ -282,6 +288,7 @@ describe("reconcileJellyfinMutationAttempts", () => {
 				identityGeneration: 4,
 				targetItemId: "item-1",
 				libraryId: "library-1",
+				intentFingerprint: "legacy-intent",
 				ruleFingerprint,
 				destinationTag: "destination",
 			},
@@ -373,6 +380,45 @@ describe("Jellyfin mutation failure boundaries", () => {
 			expect.objectContaining({ status: "blocked", reasonCode: "generation_changed" }),
 		);
 	});
+
+	it("does not send if the source changes during the final destination lookup", async () => {
+		let current = true;
+		prisma.serviceInstance.findFirst.mockImplementation(async () => {
+			if (fakes.readTarget.mock.calls.length === 4) current = false;
+			return authority;
+		});
+		const result = await executeJellyfinMutations({
+			rule,
+			eligible: async () => current,
+			destInstance: authority as never,
+			candidates: [{ tmdbId: 42, mediaType: "movie", title: "opaque" }],
+			prisma: prisma as never,
+			encryptor,
+			log,
+		});
+		expect(current).toBe(false);
+		expect(result.failures).toBe(1);
+		expect(fakes.addTargetTag).not.toHaveBeenCalled();
+	});
+	it("rechecks the trigger after the sending transition", async () => {
+		const eligible = vi.fn(async () => true);
+		fakes.markSending.mockImplementationOnce(async () => {
+			eligible.mockResolvedValue(false);
+			return { kind: "applied", status: "sending", sendAttemptCount: 1 };
+		});
+		const result = await executeJellyfinMutations({
+			rule,
+			eligible,
+			destInstance: authority as never,
+			candidates: [{ tmdbId: 42, mediaType: "movie", title: "opaque" }],
+			prisma: prisma as never,
+			encryptor,
+			log,
+		});
+		expect(result.failures).toBe(1);
+		expect(fakes.markSending).toHaveBeenCalledTimes(1);
+		expect(fakes.addTargetTag).not.toHaveBeenCalled();
+	});
 	it("does not send after losing the sending CAS", async () => {
 		fakes.markSending.mockResolvedValue({ kind: "superseded" });
 		expect((await execute()).labelsApplied).toBe(0);
@@ -413,4 +459,30 @@ it("blocks an incomplete live uniqueness scan", async () => {
 	fakes.readLiveInventory.mockResolvedValue({ complete: false, reason: "coverage-incomplete" });
 	expect((await execute()).failures).toBe(1);
 	expect(fakes.addTargetTag).not.toHaveBeenCalled();
+});
+
+it("merges from the last Jellyfin handle after the send marker and verifies the retained user tag", async () => {
+	fakes.readTarget.mockReset().mockResolvedValue(snapshot([]));
+	fakes.markSending.mockImplementationOnce(async () => {
+		fakes.readTarget
+			.mockResolvedValueOnce(snapshot(["user-tag"]))
+			.mockResolvedValueOnce(snapshot(["user-tag"]))
+			.mockResolvedValue(snapshot(["user-tag", "destination"]));
+		return { kind: "applied", status: "sending", sendAttemptCount: 1 };
+	});
+	const result = await execute();
+	expect(fakes.addTargetTag).toHaveBeenCalledWith(
+		expect.objectContaining({ tags: ["user-tag"] }),
+		"destination",
+	);
+	expect(result.labelsApplied).toBe(1);
+});
+it("does not accept an addition that lost an intervening user tag", async () => {
+	fakes.readTarget.mockReset().mockResolvedValue(snapshot(["user-tag"]));
+	fakes.addTargetTag.mockImplementationOnce(async () => {
+		fakes.readTarget.mockResolvedValue(snapshot(["destination"]));
+		return "sent";
+	});
+	expect((await execute()).labelsApplied).toBe(0);
+	expect(fakes.completeSend).toHaveBeenCalledWith(expect.objectContaining({ status: "unknown" }));
 });

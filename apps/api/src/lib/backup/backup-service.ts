@@ -50,7 +50,7 @@ import {
 	type RestoreDestinationContext,
 	RestorePreparationError,
 } from "./backup-restore-preparation.js";
-import { BACKUP_VERSION } from "./backup-validation.js";
+import { backupVersionFor } from "./backup-validation.js";
 
 const log = loggers.backup;
 
@@ -554,7 +554,7 @@ export class BackupService {
 		let encryptedEnvelope: Awaited<ReturnType<typeof encryptBackupData>>;
 		{
 			const backup: BackupData = {
-				version: BACKUP_VERSION,
+				version: backupVersionFor(data),
 				appVersion,
 				timestamp,
 				data,

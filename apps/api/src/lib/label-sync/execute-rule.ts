@@ -19,12 +19,13 @@
 import type { LabelSyncService } from "@arr/shared";
 import type { FastifyBaseLogger } from "fastify";
 import type { ArrClientFactory } from "../arr/client-factory.js";
+import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import type { Encryptor } from "../auth/encryption.js";
 import type { PrismaClient } from "../prisma.js";
 import { getLabelSyncDestinationMutationCapability } from "./destination-capability.js";
 import { isLabelSyncMutationAdmitted } from "./mutation-admission.js";
 import { DEST_WRITERS, SOURCE_READERS } from "./strategy-registry.js";
-import type { MatchCandidate } from "./strategy-types.js";
+import type { LibraryLabelDelivery, MatchCandidate } from "./strategy-types.js";
 
 export interface LabelSyncRuleInput {
 	id: string;
@@ -50,6 +51,8 @@ export interface LabelSyncRunResult {
 }
 
 interface ExecuteOpts {
+	eligible?: () => Promise<boolean>;
+	delivery?: LibraryLabelDelivery;
 	rule: LabelSyncRuleInput;
 	prisma: PrismaClient;
 	arrClientFactory: ArrClientFactory;
@@ -154,6 +157,20 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 		if (result.failed) sourceFailures++;
 	}
 
+	// Targeted execution: when a caller (event-driven trigger) only wants to
+	// sync ONE item, filter the candidate list to that tmdbId before writing.
+	// Source reads stay unchanged because the readers don't know about
+	// tmdbId-level filtering — cheap to filter here instead.
+	const candidatesForWriter =
+		opts.targetTmdbId !== undefined
+			? allCandidates.filter((c) => c.tmdbId === opts.targetTmdbId)
+			: allCandidates;
+
+	// An all-sources rule can return unrelated matches while the requested
+	// source is unavailable. Only the filtered list says whether this
+	// invocation has a destination to offer.
+	if (sourceFailures > 0 && candidatesForWriter.length === 0) opts.delivery?.readFailed();
+
 	if (allCandidates.length === 0) {
 		const totals: LabelSyncRunResult["totals"] = {
 			sourceInstancesScanned: sourceInstances.length,
@@ -176,15 +193,6 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 		};
 	}
 
-	// Targeted execution: when a caller (event-driven trigger) only wants to
-	// sync ONE item, filter the candidate list to that tmdbId before writing.
-	// Source reads stay unchanged because the readers don't know about
-	// tmdbId-level filtering — cheap to filter here instead.
-	const candidatesForWriter =
-		opts.targetTmdbId !== undefined
-			? allCandidates.filter((c) => c.tmdbId === opts.targetTmdbId)
-			: allCandidates;
-
 	if (opts.targetTmdbId !== undefined && candidatesForWriter.length === 0) {
 		// The targeted item doesn't have the source tag — rule simply
 		// doesn't apply to this item. Not an error; not a success worth
@@ -202,8 +210,33 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 		};
 	}
 
+	// Search results belong to the connections that produced them. A manual
+	// or scheduled run has no Library cursor, but still needs the same check.
+	const sources = new Map(sourceInstances.map((instance) => [instance.id, instance]));
+	const eligible = async () => {
+		const current = await prisma.serviceInstance.findMany({ where: sourceInstanceWhere });
+		if (
+			current.length !== sources.size ||
+			!current.every((instance) => {
+				const before = sources.get(instance.id);
+				return (
+					before &&
+					before.connectionGeneration === instance.connectionGeneration &&
+					before.identityGeneration === instance.identityGeneration &&
+					before.expectedIdentity === instance.expectedIdentity &&
+					before.identityStatus === instance.identityStatus &&
+					createArrServiceFingerprint(before) === createArrServiceFingerprint(instance)
+				);
+			})
+		)
+			return false;
+		return !opts.eligible || (await opts.eligible());
+	};
+
 	// Pass 2: destination-side writes
 	const writeResult = await destWriter.applyLabels({
+		delivery: opts.delivery,
+		eligible,
 		rule,
 		destInstance,
 		candidates: candidatesForWriter,

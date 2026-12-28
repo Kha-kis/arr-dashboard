@@ -12,6 +12,7 @@ import type { FastifyPluginCallback } from "fastify";
 import { z } from "zod";
 import { requireInstance } from "../../lib/arr/instance-helpers.js";
 import { withIsolatedRuntimePrismaReadClient } from "../../lib/backup/restore-runtime-client.js";
+import { ConflictError } from "../../lib/errors.js";
 import { getLibrarySyncScheduler } from "../../lib/library-sync/index.js";
 import { validateRequest } from "../../lib/utils/validate.js";
 
@@ -137,28 +138,42 @@ export const registerSyncRoutes: FastifyPluginCallback = (app, _opts, done) => {
 
 		await requireInstance(app, userId, params.instanceId);
 
-		// Upsert sync status with updated settings
-		const updated = await app.prisma.librarySyncStatus.upsert({
+		// A settings edit must not take ownership of a running scan.
+		const current = await app.prisma.librarySyncStatus.upsert({
 			where: { instanceId: params.instanceId },
 			create: {
 				instanceId: params.instanceId,
 				pollingEnabled: body.pollingEnabled ?? true,
 				pollingIntervalMins: body.pollingIntervalMins ?? 15,
 			},
-			update: {
-				...(body.pollingEnabled !== undefined && { pollingEnabled: body.pollingEnabled }),
-				...(body.pollingIntervalMins !== undefined && {
-					pollingIntervalMins: body.pollingIntervalMins,
-				}),
-			},
+			update: {},
 		});
+		const settings = {
+			pollingEnabled: body.pollingEnabled ?? current.pollingEnabled,
+			pollingIntervalMins: body.pollingIntervalMins ?? current.pollingIntervalMins,
+		};
+		if (
+			settings.pollingEnabled !== current.pollingEnabled ||
+			settings.pollingIntervalMins !== current.pollingIntervalMins
+		) {
+			const result = await app.prisma.librarySyncStatus.updateMany({
+				where: {
+					instanceId: params.instanceId,
+					id: current.id,
+					updatedAt: current.updatedAt,
+					syncInProgress: current.syncInProgress,
+					pollingEnabled: current.pollingEnabled,
+					pollingIntervalMins: current.pollingIntervalMins,
+				},
+				data: { ...settings, ...(current.syncInProgress ? { updatedAt: current.updatedAt } : {}) },
+			});
+			if (result.count !== 1)
+				throw new ConflictError("Library sync changed. Refresh the settings and try again.");
+		}
 
 		return {
 			success: true,
-			settings: {
-				pollingEnabled: updated.pollingEnabled,
-				pollingIntervalMins: updated.pollingIntervalMins,
-			},
+			settings,
 		};
 	});
 

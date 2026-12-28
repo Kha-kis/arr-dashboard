@@ -16,7 +16,7 @@ import {
 	withCleanupOperationGuard,
 	withIndependentCleanupOperationGuard,
 } from "../library-cleanup/cleanup-maintenance-gate.js";
-import type { PrismaClientInstance } from "../prisma.js";
+import type { Prisma, PrismaClientInstance } from "../prisma.js";
 import type {
 	AggregationBuffer,
 	AggregationConfig,
@@ -39,6 +39,14 @@ import {
 	type NotificationLogger,
 	type NotificationPayload,
 } from "./types.js";
+
+/** Only the Library publisher supplies this context, within an admitted producer. */
+export interface LibraryNotificationPublication {
+	tx: Prisma.TransactionClient;
+	publicationId: string;
+	afterCommit: (wake: () => Promise<void>) => void;
+	disposition?: "no-recipients" | "suppressed" | "throttled" | "accepted" | "duplicate";
+}
 
 /**
  * Orchestrator for the notification system.
@@ -263,11 +271,19 @@ export class NotificationService {
 			fallbackEventTypes?: NotificationEventType[];
 			recipientChannelIds?: string[];
 		},
+		publication?: LibraryNotificationPublication,
 	): Promise<void> {
 		if (this.admissionClosed && this.producerContext.getStore()?.active !== true) {
 			throw new Error("Notification service is shutting down");
 		}
 		if (!this.outboxRuntime) throw new NotificationOutboxError("binding-unavailable");
+		if (publication) {
+			if (payload.eventType !== "LIBRARY_NEW_CONTENT" || !options?.userId)
+				throw new NotificationOutboxError("payload-unavailable");
+			return this.trackNotification(() =>
+				this.outboxRuntime!.runOperation(() => this.notifyGuarded(payload, options, publication)),
+			);
+		}
 		return this.trackNotification(() =>
 			this.outboxRuntime!.runOperation(() =>
 				withIndependentCleanupOperationGuard(() => this.notifyGuarded(payload, options)),
@@ -283,12 +299,13 @@ export class NotificationService {
 			fallbackEventTypes?: NotificationEventType[];
 			recipientChannelIds?: string[];
 		},
+		publication?: LibraryNotificationPublication,
 	): Promise<void> {
 		const subscriptionEventTypes = [
 			payload.eventType,
 			...new Set(options?.fallbackEventTypes ?? []),
 		];
-		const subscriptions = await this.prisma.notificationSubscription.findMany({
+		const subscriptions = await (publication?.tx ?? this.prisma).notificationSubscription.findMany({
 			where: {
 				eventType:
 					subscriptionEventTypes.length === 1 ? payload.eventType : { in: subscriptionEventTypes },
@@ -300,6 +317,7 @@ export class NotificationService {
 			},
 		});
 		if (subscriptions.length === 0) {
+			if (publication) publication.disposition = "no-recipients";
 			this.logger.debug(
 				{ eventType: payload.eventType },
 				"No channels subscribed to event, skipping notification",
@@ -317,7 +335,7 @@ export class NotificationService {
 		}
 
 		for (const [userId, ownerSubscriptions] of subscriptionsByOwner) {
-			await this.notifyOwner(payload, options ?? {}, userId, ownerSubscriptions);
+			await this.notifyOwner(payload, options ?? {}, userId, ownerSubscriptions, publication);
 		}
 	}
 
@@ -342,7 +360,9 @@ export class NotificationService {
 				configIv: string;
 			};
 		}>,
+		publication?: LibraryNotificationPublication,
 	): Promise<void> {
+		const db = publication?.tx ?? this.prisma;
 		const enabledByChannel = new Map<string, (typeof subscriptions)[number]>();
 		for (const subscription of subscriptions
 			.filter(
@@ -361,6 +381,7 @@ export class NotificationService {
 		}
 		let enabledSubs = [...enabledByChannel.values()];
 		if (enabledSubs.length === 0) {
+			if (publication) publication.disposition = "no-recipients";
 			this.logger.debug(
 				{ eventType: payload.eventType, userId },
 				"No channels subscribed to event, skipping notification",
@@ -370,10 +391,11 @@ export class NotificationService {
 
 		let policy: NotificationOutboxPolicy = { stage: "ready" };
 		if (this.ruleEngine && !options.skipRules) {
-			const rules = await this.loadRules(userId);
+			const rules = await this.loadRules(userId, db);
 			const ruleResult = this.ruleEngine.evaluate(payload, rules);
 			if (ruleResult) {
 				if (ruleResult.action === "suppress") {
+					if (publication) publication.disposition = "suppressed";
 					this.logger.info(
 						{ eventType: payload.eventType, ruleId: ruleResult.ruleId, userId },
 						"Notification suppressed by rule",
@@ -384,11 +406,12 @@ export class NotificationService {
 					policy = { stage: "deferred", dueAt: new Date(ruleResult.deferUntil) };
 				}
 				if (ruleResult.action === "throttle" && ruleResult.throttleMinutes) {
-					const lastSent = await this.getLastSentTime(payload.eventType, userId);
+					const lastSent = await this.getLastSentTime(payload.eventType, userId, db);
 					if (
 						lastSent &&
 						this.clock().getTime() - lastSent.getTime() < ruleResult.throttleMinutes * 60_000
 					) {
+						if (publication) publication.disposition = "throttled";
 						this.logger.debug(
 							{ eventType: payload.eventType, ruleId: ruleResult.ruleId, userId },
 							"Notification throttled by rule",
@@ -399,7 +422,10 @@ export class NotificationService {
 				if (ruleResult.action === "route") {
 					const targetSet = new Set(ruleResult.targetChannelIds ?? []);
 					enabledSubs = enabledSubs.filter((sub) => targetSet.has(sub.channelId));
-					if (enabledSubs.length === 0) return;
+					if (enabledSubs.length === 0) {
+						if (publication) publication.disposition = "no-recipients";
+						return;
+					}
 				}
 			}
 		}
@@ -409,7 +435,7 @@ export class NotificationService {
 			!options.fallbackEventTypes?.length &&
 			payload.metadata?.aggregated !== true
 		) {
-			const config = (await this.loadAggregationConfigs(userId)).find(
+			const config = (await this.loadAggregationConfigs(userId, db)).find(
 				(config) => config.eventType === payload.eventType,
 			);
 			if (config)
@@ -420,16 +446,28 @@ export class NotificationService {
 				};
 		}
 		if (payload.url) payload = { ...payload, url: resolveUrl(payload.url, this.baseUrl) };
-		await this.repository(userId).admit({
-			payload,
-			fallbackEventTypes: options.fallbackEventTypes,
-			policy,
-			recipients: enabledSubs.map((sub) => ({
-				channelId: sub.channelId,
-				channelType: sub.channel.type as NotificationChannelType,
-				subscriptionEventType: sub.eventType as NotificationEventType,
-			})),
-		});
+		const admitted = await this.repository(userId).admit(
+			{
+				payload,
+				fallbackEventTypes: options.fallbackEventTypes,
+				policy,
+				recipients: enabledSubs.map((sub) => ({
+					channelId: sub.channelId,
+					channelType: sub.channel.type as NotificationChannelType,
+					subscriptionEventType: sub.eventType as NotificationEventType,
+				})),
+			},
+			publication,
+		);
+		if (publication) {
+			publication.disposition = admitted.created ? "accepted" : "duplicate";
+			publication.afterCommit(() => this.wakeWorker(userId));
+			return;
+		}
+		await this.wakeWorker(userId);
+	}
+
+	private async wakeWorker(userId: string): Promise<void> {
 		// A producer already admitted before close may hand off work, but cannot
 		// create a new physical send during shutdown. The next startup resumes it.
 		if (this.admissionClosed) return;
@@ -583,8 +621,11 @@ export class NotificationService {
 
 	// ── Rule & Aggregation Helpers ─────────────────────────────────────
 
-	private async loadRules(userId: string): Promise<NotificationRule[]> {
-		const dbRules = await this.prisma.notificationRule.findMany({
+	private async loadRules(
+		userId: string,
+		db: Prisma.TransactionClient = this.prisma,
+	): Promise<NotificationRule[]> {
+		const dbRules = await db.notificationRule.findMany({
 			where: { userId, enabled: true },
 			orderBy: { priority: "asc" },
 		});
@@ -613,8 +654,11 @@ export class NotificationService {
 		return rules;
 	}
 
-	private async loadAggregationConfigs(userId: string): Promise<AggregationConfig[]> {
-		const configs = await this.prisma.notificationAggregationConfig.findMany({
+	private async loadAggregationConfigs(
+		userId: string,
+		db: Prisma.TransactionClient = this.prisma,
+	): Promise<AggregationConfig[]> {
+		const configs = await db.notificationAggregationConfig.findMany({
 			where: { userId, enabled: true },
 		});
 		return configs.map((c) => ({
@@ -624,9 +668,13 @@ export class NotificationService {
 		}));
 	}
 
-	private async getLastSentTime(eventType: string, userId: string): Promise<Date | null> {
+	private async getLastSentTime(
+		eventType: string,
+		userId: string,
+		db: Prisma.TransactionClient = this.prisma,
+	): Promise<Date | null> {
 		const userChannelIds = (
-			await this.prisma.notificationChannel.findMany({
+			await db.notificationChannel.findMany({
 				where: { userId },
 				select: { id: true },
 			})
@@ -634,7 +682,7 @@ export class NotificationService {
 
 		if (userChannelIds.length === 0) return null;
 
-		const lastLog = await this.prisma.notificationLog.findFirst({
+		const lastLog = await db.notificationLog.findFirst({
 			where: {
 				channelId: { in: userChannelIds },
 				eventType,

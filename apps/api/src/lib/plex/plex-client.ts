@@ -25,6 +25,7 @@ import {
 	plexEpisodesResponseSchema,
 	plexHistoryResponseSchema,
 	plexIdentityResponseSchema,
+	plexLabelIdentitySchema,
 	plexLibraryGuidItemsResponseSchema,
 	plexLibraryItemsResponseSchema,
 	plexLibraryMediaItemsResponseSchema,
@@ -363,6 +364,8 @@ function readPhase(path: string): PlexReadPhase {
 	return "other";
 }
 
+class PlexReadInterruptedError extends Error {}
+
 class PlexResponseError extends Error {
 	constructor(
 		readonly status: number,
@@ -370,6 +373,16 @@ class PlexResponseError extends Error {
 	) {
 		super(`Plex API error: HTTP ${status} ${statusText}`);
 	}
+}
+
+/** Consult only at a failed provider read, never on a mutation or a comparison. */
+export function isPlexReadInterruption(error: unknown): boolean {
+	return (
+		error instanceof PlexReadInterruptedError ||
+		(error instanceof DOMException && error.name === "TimeoutError") ||
+		(error instanceof PlexResponseError &&
+			(error.status === 408 || error.status === 429 || error.status >= 500))
+	);
 }
 
 export class PlexClient {
@@ -523,11 +536,13 @@ export class PlexClient {
 	 */
 	async getLibraryItemsWithCoverage(
 		sectionId: string,
+		onReadFailure?: () => void,
 	): Promise<PlexCompletePageResult<PlexLibraryItem>> {
 		const pageResult = await this.getCompleteSafetyMetadataWithCoverage(
 			`/library/sections/${sectionId}/all?includeGuids=1&includeCollections=1&includeLabels=1`,
 			plexLibraryItemsResponseSchema,
 			(item) => item.ratingKey,
+			onReadFailure,
 		);
 		if (pageResult.reason !== null) {
 			return {
@@ -542,7 +557,11 @@ export class PlexClient {
 		const items = pageResult.items;
 		let tags: Awaited<ReturnType<PlexClient["getAuthoritativeMetadataTags"]>>;
 		try {
-			tags = await this.getAuthoritativeMetadataTags(items.map((item) => item.ratingKey));
+			tags = await this.getAuthoritativeMetadataTags(
+				items.map((item) => item.ratingKey),
+				undefined,
+				onReadFailure,
+			);
 		} catch {
 			return {
 				items: [],
@@ -809,13 +828,27 @@ export class PlexClient {
 		}
 	}
 
-	private async getAuthoritativeMetadataTags(ratingKeys: readonly string[]) {
+	async hasMetadataLabel(
+		ratingKey: string,
+		label: string,
+		target: { mediaType: "movie" | "series"; tmdbId: number },
+	) {
+		const tags = await this.getAuthoritativeMetadataTags([ratingKey], target);
+		return tags.get(ratingKey)?.Label?.some((entry) => entry.tag === label) === true;
+	}
+
+	private async getAuthoritativeMetadataTags(
+		ratingKeys: readonly string[],
+		target?: { mediaType: "movie" | "series"; tmdbId: number },
+		onReadFailure?: () => void,
+	) {
 		const tags = new Map<
 			string,
 			{ Collection?: Array<{ tag: string }>; Label?: Array<{ tag: string }> }
 		>();
 		let nextOffset = 0;
 		let failed = false;
+		let onlyInterruptedReads = true;
 		const hydrate = async () => {
 			while (!failed && nextOffset < ratingKeys.length) {
 				// Claim synchronously before yielding so workers cannot share a batch.
@@ -823,7 +856,7 @@ export class PlexClient {
 				nextOffset += METADATA_TAG_BATCH_SIZE;
 				try {
 					const chunk = ratingKeys.slice(offset, offset + METADATA_TAG_BATCH_SIZE);
-					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1`;
+					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1${target ? "&includeGuids=1" : ""}`;
 					const data = await this.request(path, { schema: plexMetadataTagsResponseSchema });
 					const metadata = data.MediaContainer.Metadata ?? [];
 					if (data.MediaContainer.size !== metadata.length || metadata.length !== chunk.length) {
@@ -836,6 +869,23 @@ export class PlexClient {
 								"Plex metadata tag inventory returned an unexpected or duplicate item",
 							);
 						}
+						if (target) {
+							const identity = plexLabelIdentitySchema.parse(item);
+							const expectedType = target.mediaType === "movie" ? "movie" : "show";
+							const tmdb = identity.Guid.map((g) => g.id.trim().toLowerCase()).filter((g) =>
+								g.startsWith("tmdb:"),
+							);
+							const primary = identity.guid?.trim().toLowerCase();
+							const desired = `tmdb://${target.tmdbId}`;
+							if (
+								identity.type !== expectedType ||
+								tmdb.length !== 1 ||
+								tmdb[0] !== desired ||
+								(primary?.startsWith("tmdb:") && primary !== desired)
+							) {
+								throw new Error("Plex label target changed");
+							}
+						}
 						tags.set(item.ratingKey, {
 							...(item.Collection
 								? { Collection: item.Collection.map(({ tag }) => ({ tag })) }
@@ -843,14 +893,16 @@ export class PlexClient {
 							...(item.Label ? { Label: item.Label.map(({ tag }) => ({ tag })) } : {}),
 						});
 					}
-				} catch {
+				} catch (error) {
 					failed = true;
+					onlyInterruptedReads &&= isPlexReadInterruption(error);
 				}
 			}
 		};
 		// Two bounded GET workers; drain both even when one rejects its batch.
 		await Promise.all([hydrate(), hydrate()]);
 		if (failed) {
+			if (onlyInterruptedReads) onReadFailure?.();
 			throw new Error("Plex metadata tag inventory could not be verified");
 		}
 		if (tags.size !== ratingKeys.length) {
@@ -889,6 +941,7 @@ export class PlexClient {
 			};
 		}>,
 		keyOf: (item: T) => string,
+		onReadFailure?: () => void,
 	): Promise<PlexCompletePageResultInternal<T>> {
 		const allItems: T[] = [];
 		const seenKeys = new Set<string>();
@@ -915,7 +968,8 @@ export class PlexClient {
 				page = (await this.request(`${pageUrl.pathname}${pageUrl.search}`, {
 					schema,
 				})) as typeof page;
-			} catch {
+			} catch (error) {
+				if (isPlexReadInterruption(error)) onReadFailure?.();
 				failureMessage = "Plex safety pagination page request failed";
 				break;
 			}
@@ -1554,7 +1608,19 @@ export class PlexClient {
 			}
 		};
 		reportReadPhase("fetch");
-		const response = await fetch(url.toString(), fetchOptions);
+		let response: Response;
+		try {
+			response = await fetch(url.toString(), fetchOptions);
+		} catch (error) {
+			if (
+				fetchOptions.method === "GET" &&
+				error instanceof TypeError &&
+				!this.readContext?.signal.aborted
+			) {
+				throw new PlexReadInterruptedError("Plex read interrupted");
+			}
+			throw error;
+		}
 
 		if (!response.ok) {
 			this.log.warn({ status: response.status, path }, "Plex API non-OK response");
@@ -1567,7 +1633,14 @@ export class PlexClient {
 			try {
 				reportReadPhase("body");
 				raw = await response.json();
-			} catch {
+			} catch (error) {
+				if (
+					fetchOptions.method === "GET" &&
+					!this.readContext?.signal.aborted &&
+					(error instanceof TypeError || isPlexReadInterruption(error))
+				) {
+					throw new PlexReadInterruptedError("Plex response body interrupted");
+				}
 				throw new Error(
 					`Plex API: invalid JSON response (path: ${path}, status: ${response.status})`,
 				);

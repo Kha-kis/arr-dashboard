@@ -21,7 +21,6 @@ import type {
 	PaginatedLibraryResponse,
 } from "@arr/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-
 import {
 	type FetchAlbumsParams,
 	type FetchBooksParams,
@@ -53,6 +52,7 @@ import {
 } from "../../lib/api-client/library";
 import { POLLING_BACKGROUND, POLLING_STANDARD } from "../../lib/polling-intervals";
 import { discoverKeys, libraryKeys, QUEUE_QUERY_KEY } from "../../lib/query-keys";
+import { readLibraryStatus } from "./library-publications";
 
 // ============================================================================
 // Library Query Hook (with pagination, search, filters)
@@ -70,6 +70,7 @@ export const useLibraryQuery = (options: UseLibraryQueryOptions = {}) => {
 		queryFn: () => fetchLibrary(queryParams),
 		enabled: enabled ?? true,
 		staleTime: 60 * 1000,
+		refetchOnMount: "always",
 		gcTime: 3 * 60 * 1000, // 3 minutes - cleanup old filter/page combinations
 		refetchInterval: POLLING_BACKGROUND,
 	});
@@ -82,7 +83,7 @@ export const useLibraryQuery = (options: UseLibraryQueryOptions = {}) => {
 export const useLibrarySyncStatus = (options: { enabled?: boolean } = {}) =>
 	useQuery<LibrarySyncStatusResponse>({
 		queryKey: ["library", "sync", "status"],
-		queryFn: fetchLibrarySyncStatus,
+		queryFn: (context) => readLibraryStatus(context, fetchLibrarySyncStatus),
 		enabled: options.enabled ?? true,
 		staleTime: 30 * 1000,
 		refetchInterval: POLLING_STANDARD,
@@ -94,10 +95,6 @@ export const useTriggerLibrarySyncMutation = () => {
 		mutationFn: triggerLibrarySync,
 		onSuccess: () => {
 			void queryClient.invalidateQueries({ queryKey: ["library", "sync", "status"] });
-			// Invalidate library queries after a short delay to allow sync to start
-			setTimeout(() => {
-				void queryClient.invalidateQueries({ queryKey: ["library"] });
-			}, 2000);
 		},
 	});
 };

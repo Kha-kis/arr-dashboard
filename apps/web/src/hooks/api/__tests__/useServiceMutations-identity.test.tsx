@@ -7,7 +7,9 @@ import {
 	dashboardKeys,
 	jellyfinKeys,
 	libraryCleanupKeys,
+	libraryKeys,
 	plexKeys,
+	pulseKeys,
 	quiKeys,
 	serviceKeys,
 	tautulliKeys,
@@ -57,6 +59,40 @@ function wrapper(client: QueryClient) {
 }
 
 describe("service identity mutations", () => {
+	it("discards a delayed initial options response after a provider is disabled", async () => {
+		const client = new QueryClient({
+			defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+		});
+		let complete!: (users: string[]) => void;
+		const pending = new Promise<string[]>((resolve) => {
+			complete = resolve;
+		});
+		const get = vi.fn<() => Promise<string[]>>().mockReturnValueOnce(pending).mockResolvedValue([]);
+		const options = renderHook(
+			() => useQuery({ queryKey: libraryCleanupKeys.fieldOptions, queryFn: get }),
+			{ wrapper: wrapper(client) },
+		);
+		await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+		client.setQueryData(libraryKeys.list({ service: "sonarr" }), { items: ["old"] });
+		client.setQueryData(pulseKeys.all, { signals: ["old"] });
+		vi.mocked(servicesApi.updateService).mockResolvedValue({
+			...unverifiedService,
+			enabled: false,
+		});
+		const update = renderHook(() => useUpdateServiceMutation(), { wrapper: wrapper(client) });
+		await update.result.current.mutateAsync({ id: "plex-1", payload: { enabled: false } });
+		await waitFor(() => expect(options.result.current.data).toEqual([]));
+		expect(get).toHaveBeenCalledTimes(2);
+		complete(["stale"]);
+		await pending;
+		expect(client.getQueryData(libraryCleanupKeys.fieldOptions)).toEqual([]);
+		expect(client.getQueryData(libraryKeys.list({ service: "sonarr" }))).toBeUndefined();
+		expect(client.getQueryData(pulseKeys.all)).toBeUndefined();
+		options.unmount();
+		update.unmount();
+		client.clear();
+	});
+
 	it("invalidates qUI Library summaries after service creation and deletion", async () => {
 		const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
 		const invalidateQueries = vi.spyOn(client, "invalidateQueries");

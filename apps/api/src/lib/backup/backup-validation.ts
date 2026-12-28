@@ -7,6 +7,7 @@
 
 import type { BackupData } from "@arr/shared";
 import {
+	LABEL_SYNC_MUTATION_TERMINAL_STATUSES,
 	type LabelSyncMutationAttemptRecord,
 	parseLabelSyncMutationAttempt,
 } from "../label-sync/jellyfin-mutation-state.js";
@@ -22,7 +23,21 @@ import {
 import { GRAB_SAFETY_PAYLOAD_FIELDS, validatePortableGrabSafety } from "./backup-search-grab.js";
 
 export const NOTIFICATION_OUTBOX_BACKUP_VERSION = "1.6";
-export const BACKUP_VERSION = NOTIFICATION_OUTBOX_BACKUP_VERSION;
+export const BACKUP_VERSION = "1.7";
+
+function requiresNativeLabelReader(row: unknown): boolean {
+	if (!row || typeof row !== "object" || !("provider" in row)) return false;
+	return row.provider === "sonarr" || row.provider === "radarr" || row.provider === "plex";
+}
+
+/** A completed attempt still needs a reader that understands its provider.
+ * Keep older readers usable for installations without these records. */
+export function backupVersionFor(data: Pick<BackupData["data"], "labelSyncMutationAttempts">) {
+	return data.labelSyncMutationAttempts?.some(requiresNativeLabelReader)
+		? BACKUP_VERSION
+		: NOTIFICATION_OUTBOX_BACKUP_VERSION;
+}
+
 export const GRAB_SAFETY_BACKUP_VERSION = "1.5";
 export const HELD_EVIDENCE_BACKUP_VERSION = "1.4";
 export const SAFETY_BACKUP_VERSION = "1.3";
@@ -37,6 +52,7 @@ const SUPPORTED_BACKUP_VERSIONS = new Set([
 	SAFETY_BACKUP_VERSION,
 	HELD_EVIDENCE_BACKUP_VERSION,
 	GRAB_SAFETY_BACKUP_VERSION,
+	NOTIFICATION_OUTBOX_BACKUP_VERSION,
 	BACKUP_VERSION,
 ]);
 
@@ -50,11 +66,11 @@ export function hasCompleteSafetyCoverage(version: string): boolean {
 }
 
 export function hasCompleteGrabCoverage(version: string): boolean {
-	return version === GRAB_SAFETY_BACKUP_VERSION || version === NOTIFICATION_OUTBOX_BACKUP_VERSION;
+	return version === GRAB_SAFETY_BACKUP_VERSION || hasCompleteNotificationOutboxCoverage(version);
 }
 
 export function hasCompleteNotificationOutboxCoverage(version: string): boolean {
-	return version === NOTIFICATION_OUTBOX_BACKUP_VERSION;
+	return version === NOTIFICATION_OUTBOX_BACKUP_VERSION || version === BACKUP_VERSION;
 }
 
 /** Durable configuration collections added to the v1.2 backup contract. */
@@ -157,15 +173,22 @@ export function validateLabelSyncMutationAttempts(
 		attemptIds.add(parsed.id);
 		const rule = rulesById.get(parsed.ruleId);
 		const instance = instancesById.get(parsed.destinationInstanceId);
+		// Terminal native evidence describes a past action. Keep both original
+		// same-owner FKs even if the rule or the service type has changed.
+		// Only an active attempt could still grant authority against a target.
+		const historical =
+			requiresNativeLabelReader(parsed) &&
+			LABEL_SYNC_MUTATION_TERMINAL_STATUSES.some((status) => status === parsed.status);
 		if (
 			!userIds.has(parsed.userId) ||
 			!rule ||
 			!instance ||
 			rule.userId !== parsed.userId ||
 			instance.userId !== parsed.userId ||
-			rule.destInstanceId !== parsed.destinationInstanceId ||
-			rule.destService !== parsed.provider ||
-			instance.service !== parsed.provider.toUpperCase()
+			(!historical &&
+				(rule.destInstanceId !== parsed.destinationInstanceId ||
+					rule.destService !== parsed.provider ||
+					instance.service !== parsed.provider.toUpperCase()))
 		) {
 			throw new Error("Invalid label sync mutation attempt backup references");
 		}
@@ -663,6 +686,8 @@ export function validateBackup(backup: unknown): asserts backup is BackupData {
 			dataRecord.serviceInstances,
 		);
 		for (const [index, attempt] of attempts.entries()) {
+			if (requiresNativeLabelReader(attempt) && b.version !== BACKUP_VERSION)
+				throw new Error("Native label attempts require backup format 1.7");
 			if (
 				hasCompleteGrabCoverage(b.version) || b.version === HELD_EVIDENCE_BACKUP_VERSION
 					? (dataRecord.labelSyncMutationAttempts as CoordinationRecord[])[index]!
