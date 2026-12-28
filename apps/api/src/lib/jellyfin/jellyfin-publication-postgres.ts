@@ -44,14 +44,15 @@ export function canUsePostgresPublication(
 
 /** Yield inside the existing transaction. No timer races, detached work or new deadline. */
 export function createPostgresPublicationCheckpoint(checkCancellation?: () => void) {
-	let deadline = performance.now() + 8;
+	// Each foreground admission needs multiple round trips on this same loop.
+	let deadline = performance.now() + 1;
 	let work = 0;
 	return (force = false) => {
 		if (!force && (++work % 128 !== 0 || performance.now() < deadline)) return;
 		checkCancellation?.();
 		return turn().then(() => {
 			checkCancellation?.();
-			deadline = performance.now() + 8;
+			deadline = performance.now() + 1;
 		});
 	};
 }

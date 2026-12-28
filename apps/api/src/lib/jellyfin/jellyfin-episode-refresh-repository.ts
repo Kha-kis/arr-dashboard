@@ -27,6 +27,7 @@ import {
 import { withSqliteTransactionWriteIntent } from "../sqlite-transaction-intent.js";
 import { JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE } from "./jellyfin-cache-refresher.js";
 import type { JellyfinEpisodeCollectedPage } from "./jellyfin-client.js";
+import { sortJellyfinDisplayRows } from "./jellyfin-display-work.js";
 import {
 	buildJellyfinEpisodeCatalogProvenance,
 	decodeJellyfinEpisodeCatalogProvenance,
@@ -77,12 +78,16 @@ import {
 } from "./jellyfin-native-watch-diagnostics.js";
 import {
 	deriveNativeWatchCandidates,
+	deriveNativeWatchCandidatesCooperatively,
 	emptyNativeWatchProjectionDiagnostics,
+	fingerprintNativeWatchScope,
 	type NativeWatchProjectionDiagnostics,
 	type NativeWatchScopedProjectionDiagnostics,
+	type NativeWatchStageRow,
 } from "./jellyfin-native-watch-projection.js";
 import {
 	type NativeWatchPublicationInput,
+	type NativeWatchScopeReceipt,
 	publishNativeWatchGeneration,
 	publishPreparedNativeWatchGeneration,
 } from "./jellyfin-native-watch-repository.js";
@@ -1278,7 +1283,7 @@ function canonicalStageRows(
 		.sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
 }
 
-function hasV3StableCoordinateSuperset(
+async function hasV3StableCoordinateSuperset(
 	collect: readonly {
 		userKeyDigest: string;
 		jellyfinId: string;
@@ -1293,9 +1298,12 @@ function hasV3StableCoordinateSuperset(
 		seasonNumber: number;
 		episodeNumber: number;
 	}[],
-): boolean {
+	checkpoint: ReturnType<typeof createPostgresPublicationCheckpoint> | undefined,
+): Promise<boolean> {
 	const byItem = new Map<string, string>();
 	for (const row of verify) {
+		const pause = checkpoint?.();
+		if (pause) await pause;
 		const itemKey = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
 		const coordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 		const prior = byItem.get(itemKey);
@@ -1304,6 +1312,8 @@ function hasV3StableCoordinateSuperset(
 	}
 	const seenCollected = new Set<string>();
 	for (const row of collect) {
+		const pause = checkpoint?.();
+		if (pause) await pause;
 		const itemKey = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
 		const coordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 		if (seenCollected.has(itemKey) || byItem.get(itemKey) !== coordinate) return false;
@@ -1340,16 +1350,19 @@ function hasV3ExactPassEquality(
 	);
 }
 
-function hasV3ExactNativeIdentityConsistency(
+async function hasV3ExactNativeIdentityConsistency(
 	rows: readonly {
 		jellyfinId: string;
 		seriesId: string;
 		seasonNumber: number;
 		episodeNumber: number;
 	}[],
-): boolean {
+	checkpoint: ReturnType<typeof createPostgresPublicationCheckpoint> | undefined,
+): Promise<boolean> {
 	const coordinatesByItemId = new Map<string, string>();
 	for (const row of rows) {
+		const pause = checkpoint?.();
+		if (pause) await pause;
 		const coordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 		const prior = coordinatesByItemId.get(row.jellyfinId);
 		if (prior !== undefined && prior !== coordinate) return false;
@@ -1822,23 +1835,38 @@ async function evaluateJellyfinEpisodeRun(
 		}
 		// V3 publishes partial observations: raw page positions can exceed unique
 		// staged identities after overlap. Neither count grants absence authority.
-		const invalidStageCardinality = evidenceUnits.some((unit) => {
-			const stageCount = new Set([
-				...(stagesByUnit.get(unit.id) ?? []).map((row) => row.jellyfinId),
-				...(exclusionsByUnit.get(unit.id) ?? []),
-			]).size;
-			return isV3Run
-				? stageCount > unit.observedRawCount || (unit.observedRawCount > 0 && stageCount === 0)
-				: (stagesByUnit.get(unit.id)?.length ?? 0) !== unit.observedRawCount;
-		});
-		if (
-			stages.some((stage) => {
-				const scope = scopesByUnitId.get(stage.unitId);
-				return !scope || stage.pass !== scope.phase || stage.userKeyDigest !== scope.userKeyDigest;
-			}) ||
-			invalidStageCardinality
-		)
-			return await invalidate("staged-evidence");
+		// Count the same stage and exclusion keys once. Reuse the counts for
+		// coverage and exactness, keeping raw stage and combined counts distinct.
+		const stageCounts = new Map<string, { distinct: number; combined: number }>();
+		for (const unit of evidenceUnits) {
+			const rows = stagesByUnit.get(unit.id) ?? [];
+			const ids = new Set<string>();
+			for (const row of rows) {
+				ids.add(row.jellyfinId);
+				const pause = checkpoint?.();
+				if (pause) await pause;
+			}
+			const distinct = ids.size;
+			for (const id of exclusionsByUnit.get(unit.id) ?? []) {
+				ids.add(id);
+				const pause = checkpoint?.();
+				if (pause) await pause;
+			}
+			stageCounts.set(unit.id, { distinct, combined: ids.size });
+			if (
+				isV3Run
+					? ids.size > unit.observedRawCount || (unit.observedRawCount > 0 && ids.size === 0)
+					: rows.length !== unit.observedRawCount
+			)
+				return await invalidate("staged-evidence");
+		}
+		for (const stage of stages) {
+			const scope = scopesByUnitId.get(stage.unitId);
+			if (!scope || stage.pass !== scope.phase || stage.userKeyDigest !== scope.userKeyDigest)
+				return await invalidate("staged-evidence");
+			const pause = checkpoint?.();
+			if (pause) await pause;
+		}
 		const parentRows = await tx.jellyfinCache.findMany({
 			where: {
 				instanceId: instance.id,
@@ -1993,7 +2021,7 @@ async function evaluateJellyfinEpisodeRun(
 		if (checkpoint) await checkpoint(true);
 		if (
 			isV3Run
-				? !hasV3StableCoordinateSuperset(positivePublicationCandidates, verify)
+				? !(await hasV3StableCoordinateSuperset(positivePublicationCandidates, verify, checkpoint))
 				: collect.length !== verify.length ||
 					JSON.stringify(canonicalStageRows(collect, false)) !==
 						JSON.stringify(canonicalStageRows(verify, false))
@@ -2018,10 +2046,8 @@ async function evaluateJellyfinEpisodeRun(
 		>();
 		for (const unit of evidenceUnits) {
 			const canonicalCoordinates = new Set<string>();
-			const stagedIds = new Set((stagesByUnit.get(unit.id) ?? []).map((row) => row.jellyfinId));
-			let missingMappings = [...(exclusionsByUnit.get(unit.id) ?? [])].filter(
-				(id) => !stagedIds.has(id),
-			).length;
+			const { distinct, combined } = stageCounts.get(unit.id)!;
+			let missingMappings = combined - distinct;
 			let sourceBindings = 0;
 			for (const row of stagesByUnit.get(unit.id) ?? []) {
 				const pause = checkpoint?.();
@@ -2094,12 +2120,12 @@ async function evaluateJellyfinEpisodeRun(
 			excludedIds.size === 0 &&
 			evidenceUnits.every((unit) => {
 				const unitStages = stagesByUnit.get(unit.id) ?? [];
-				const stageIds = new Set(unitStages.map((row) => row.jellyfinId));
+				const distinct = stageCounts.get(unit.id)!.distinct;
 				const scope = scopesByUnitId.get(unit.id);
 				return (
 					unit.expectedRawCount === unit.observedRawCount &&
 					unitStages.length === unit.observedRawCount &&
-					stageIds.size === unit.observedRawCount &&
+					distinct === unit.observedRawCount &&
 					!!scope &&
 					unitStages.every((row) => row.userKeyDigest === scope.userKeyDigest)
 				);
@@ -2108,7 +2134,7 @@ async function evaluateJellyfinEpisodeRun(
 		const exactV3Passes =
 			exactV3Cardinality &&
 			exactV3Mapping &&
-			hasV3ExactNativeIdentityConsistency([...collect, ...verify]) &&
+			(await hasV3ExactNativeIdentityConsistency([...collect, ...verify], checkpoint)) &&
 			evidenceUnits.every(
 				(unit) =>
 					coverageByUnit.get(unit.id)?.missingMappings === 0 &&
@@ -2179,28 +2205,32 @@ async function evaluateJellyfinEpisodeRun(
 			aggregates.set(key, aggregate);
 		}
 		if (checkpoint) await checkpoint(true);
-		const rows = [...aggregates.values()]
-			.sort(
-				(a, b) =>
-					a.showTmdbId - b.showTmdbId ||
-					a.seasonNumber - b.seasonNumber ||
-					a.episodeNumber - b.episodeNumber,
-			)
-			.map((row) => ({ ...row, watchedByUsers: JSON.stringify([...row.names].sort()) }));
-		const publishedRows = exactV3Publication || !isV3Run ? rows : rows.filter((row) => row.watched);
-		const publishedCoordinates = new Set(
-			publishedRows.map((row) => `${row.showTmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`),
-		);
+		const aggregateRows = [...aggregates.values()];
+		type Aggregate = (typeof aggregateRows)[number];
+		const compare = (a: Aggregate, b: Aggregate) =>
+			a.showTmdbId - b.showTmdbId ||
+			a.seasonNumber - b.seasonNumber ||
+			a.episodeNumber - b.episodeNumber;
+		const ordered = checkpoint
+			? await sortJellyfinDisplayRows(aggregateRows, compare, checkpoint)
+			: aggregateRows.sort(compare);
+		const publishedRows: (Aggregate & { watchedByUsers: string })[] = [];
+		const publishedCoordinates = new Set<string>();
+		for (const row of ordered) {
+			const pause = checkpoint?.();
+			if (pause) await pause;
+			if (!exactV3Publication && isV3Run && !row.watched) continue;
+			publishedRows.push({ ...row, watchedByUsers: JSON.stringify([...row.names].sort()) });
+			publishedCoordinates.add(`${row.showTmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`);
+		}
 		if (checkpoint) await checkpoint(true);
 		const hasMissingMappings = [...coverageByUnit.values()].some(
 			(coverage) => coverage.missingMappings > 0,
 		);
-		const coverageUnits = evidenceUnits.map((unit) => {
+		const coverageUnits = [];
+		for (const unit of evidenceUnits) {
 			const coverage = coverageByUnit.get(unit.id)!;
-			const stageCount = new Set([
-				...(stagesByUnit.get(unit.id) ?? []).map((row) => row.jellyfinId),
-				...(exclusionsByUnit.get(unit.id) ?? []),
-			]).size;
+			const stageCount = stageCounts.get(unit.id)!.combined;
 			const duplicateSourceObservations = isV3Run ? unit.observedRawCount - stageCount : 0;
 			const pages =
 				pageSize === 2_000 || replaySelection.has(unit.id)
@@ -2211,6 +2241,8 @@ async function evaluateJellyfinEpisodeRun(
 			const admittedCoordinates = new Set<string>();
 			if (isV3Run)
 				for (const row of stagesByUnit.get(unit.id) ?? []) {
+					const pause = checkpoint?.();
+					if (pause) await pause;
 					if (excludedIds.has(row.jellyfinId)) continue;
 					const tmdbId = mapped.get(
 						`${scopesByUnitId.get(unit.id)?.libraryId ?? ""}\0${row.seriesId}`,
@@ -2218,7 +2250,7 @@ async function evaluateJellyfinEpisodeRun(
 					const coordinate = `${tmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`;
 					if (publishedCoordinates.has(coordinate)) admittedCoordinates.add(coordinate);
 				}
-			return {
+			coverageUnits.push({
 				scopeKey: unit.scopeKey,
 				expectedRawCount: unit.expectedRawCount,
 				pagesAttempted: pages,
@@ -2240,8 +2272,8 @@ async function evaluateJellyfinEpisodeRun(
 						: []),
 				],
 				fatalCount: 0,
-			};
-		});
+			});
+		}
 		const positiveOnly = !exactV3Publication && (isV3Run || hasMissingMappings);
 		const receipt = positiveOnly
 			? {
@@ -2322,30 +2354,49 @@ async function evaluateJellyfinEpisodeRun(
 		const mappedScopes: JellyfinMappedSeriesScope[] | null =
 			mode === "prepare" && positiveOnly && instance.service === "JELLYFIN" ? [] : null;
 		if (isV3Run && instance.identityStatus === "VERIFIED" && instance.expectedIdentity?.trim()) {
-			const scopedRows = (rows: typeof stages) =>
-				rows.map((row) => ({
-					userKeyDigest: row.userKeyDigest,
-					libraryId: scopesByUnitId.get(row.unitId)?.libraryId ?? "",
-					jellyfinId: row.jellyfinId,
-					seriesId: row.seriesId,
-					seasonNumber: row.seasonNumber,
-					episodeNumber: row.episodeNumber,
-					played: row.played,
-					playCount: row.playCount,
-					lastPlayedAt: row.lastPlayedAt,
-				}));
-			const candidates = deriveNativeWatchCandidates(
-				scopedRows(collect),
-				scopedRows(verify),
-				(diagnostics) => {
-					nativeWatchDiagnostics = diagnostics;
-				},
-				(scopes) => {
-					scopedNativeWatchDiagnostics = scopes;
-				},
-			);
+			const scopedRow = (row: JellyfinEpisodeObservationStage): NativeWatchStageRow => ({
+				userKeyDigest: row.userKeyDigest,
+				libraryId: scopesByUnitId.get(row.unitId)?.libraryId ?? "",
+				jellyfinId: row.jellyfinId,
+				seriesId: row.seriesId,
+				seasonNumber: row.seasonNumber,
+				episodeNumber: row.episodeNumber,
+				played: row.played,
+				playCount: row.playCount,
+				lastPlayedAt: row.lastPlayedAt,
+			});
+			const scopePass = async (rows: typeof stages) => {
+				const result: NativeWatchStageRow[] = [];
+				for (const row of rows) {
+					result.push(scopedRow(row));
+					const pause = checkpoint?.();
+					if (pause) await pause;
+				}
+				return result;
+			};
+			const report = (diagnostics: NativeWatchProjectionDiagnostics) => {
+				nativeWatchDiagnostics = diagnostics;
+			};
+			const reportScopes = (scopes: readonly NativeWatchScopedProjectionDiagnostics[]) => {
+				scopedNativeWatchDiagnostics = scopes;
+			};
+			const candidates = checkpoint
+				? await deriveNativeWatchCandidatesCooperatively(
+						await scopePass(collect),
+						await scopePass(verify),
+						checkpoint,
+						report,
+						reportScopes,
+					)
+				: deriveNativeWatchCandidates(
+						collect.map(scopedRow),
+						verify.map(scopedRow),
+						report,
+						reportScopes,
+					);
 			if (checkpoint) await checkpoint(true);
-			const receipts = input.scopes.map((scope) => {
+			const receipts: NativeWatchScopeReceipt[] = [];
+			for (const scope of input.scopes) {
 				const userKeyDigest = digest(["jellyfin-user", scope.userId]);
 				const matchingUnits = evidenceUnits.filter((unit) => {
 					const persisted = scopesByUnitId.get(unit.id);
@@ -2399,9 +2450,13 @@ async function evaluateJellyfinEpisodeRun(
 						verify: verifyRows,
 					});
 				}
-				const scopeCandidates = candidates.filter(
-					(row) => row.userKeyDigest === userKeyDigest && row.libraryId === scope.libraryId,
-				);
+				const scopeCandidates: NativeWatchStageRow[] = [];
+				for (const row of candidates) {
+					if (row.userKeyDigest === userKeyDigest && row.libraryId === scope.libraryId)
+						scopeCandidates.push(row);
+					const pause = checkpoint?.();
+					if (pause) await pause;
+				}
 				const projection = scopedNativeWatchDiagnostics.find(
 					(entry) => entry.userKeyDigest === userKeyDigest && entry.libraryId === scope.libraryId,
 				);
@@ -2424,7 +2479,7 @@ async function evaluateJellyfinEpisodeRun(
 					collectRows.length === scopeCandidates.length &&
 					verifyRows.length === scopeCandidates.length &&
 					!matchingUnits.some((unit) => (exclusionsByUnit.get(unit.id)?.size ?? 0) > 0);
-				return {
+				receipts.push({
 					userKeyDigest,
 					libraryId: scope.libraryId,
 					expectedRawCount: collectUnit?.observedRawCount ?? 0,
@@ -2446,19 +2501,21 @@ async function evaluateJellyfinEpisodeRun(
 							0,
 						),
 					}),
-					contentFingerprint: digest(
-						scopeCandidates.map((row) => [
-							row.jellyfinId,
-							row.seriesId,
-							row.seasonNumber,
-							row.episodeNumber,
-							row.played,
-							row.playCount,
-							row.lastPlayedAt?.toISOString() ?? null,
-						]),
-					),
-				};
-			});
+					contentFingerprint: checkpoint
+						? await fingerprintNativeWatchScope(scopeCandidates, checkpoint)
+						: digest(
+								scopeCandidates.map((row) => [
+									row.jellyfinId,
+									row.seriesId,
+									row.seasonNumber,
+									row.episodeNumber,
+									row.played,
+									row.playCount,
+									row.lastPlayedAt?.toISOString() ?? null,
+								]),
+							),
+				});
+			}
 			nativePublication = {
 				instanceId: instance.id,
 				runId: run.id,
