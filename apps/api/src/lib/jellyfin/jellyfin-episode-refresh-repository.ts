@@ -27,7 +27,6 @@ import {
 import { withSqliteTransactionWriteIntent } from "../sqlite-transaction-intent.js";
 import { JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE } from "./jellyfin-cache-refresher.js";
 import type { JellyfinEpisodeCollectedPage } from "./jellyfin-client.js";
-import type { JellyfinEpisodeEvidenceConflict } from "./jellyfin-episode-finalizer-worker-transport.js";
 import {
 	buildJellyfinEpisodeCatalogProvenance,
 	decodeJellyfinEpisodeCatalogProvenance,
@@ -37,6 +36,7 @@ import {
 	jellyfinEpisodeCatalogGenerationKey,
 	jellyfinEpisodeCatalogScopesFromReceipt,
 } from "./jellyfin-episode-catalog-provenance.js";
+import type { JellyfinEpisodeEvidenceConflict } from "./jellyfin-episode-finalizer-worker-transport.js";
 import {
 	fingerprintJellyfinEpisodeParentDependency,
 	JELLYFIN_EPISODE_PARENT_KEY_PREFIX,
@@ -86,6 +86,10 @@ import {
 	publishNativeWatchGeneration,
 	publishPreparedNativeWatchGeneration,
 } from "./jellyfin-native-watch-repository.js";
+import {
+	canUsePostgresPublication,
+	writePostgresEpisodes,
+} from "./jellyfin-publication-postgres.js";
 
 export interface JellyfinEpisodeScope {
 	userId: string;
@@ -332,7 +336,38 @@ export type JellyfinEpisodeFinalizationTiming = {
 	nativeWatchDiagnostics?: NativeWatchProjectionDiagnostics;
 };
 
+/** Captured before the first replacement write, even if the commit reply is lost. */
+export type InlineEpisodeProposal = {
+	identityFingerprint: string;
+	successAt: number;
+	receiptFingerprint: string;
+	generationId: string;
+	metadata: string;
+	watchCount: number;
+	scopeCount: number;
+};
+
+function inlineReceiptFingerprint(receipts: NativeWatchPublicationInput["receipts"]) {
+	return digest(
+		receipts
+			.map((row) =>
+				JSON.stringify([
+					row.userKeyDigest,
+					row.libraryId,
+					row.expectedRawCount,
+					row.observedRawCount,
+					row.exact,
+					row.contentFingerprint,
+				]),
+			)
+			.sort(),
+	);
+}
+
 export interface FinalizeJellyfinEpisodeRunInput {
+	/** Supplied only by the application on the guarded inline path. */
+	databaseUrl?: string;
+	onInlineProposal?: (proposal: InlineEpisodeProposal) => void;
 	prisma: PrismaClient;
 	/** Existing provider-authority transaction; omitted for direct repository callers. */
 	transaction?: Prisma.TransactionClient;
@@ -2476,29 +2511,57 @@ async function evaluateJellyfinEpisodeRun(
 				return { published: false, itemCount: 0, replayReserved: true as const };
 		}
 		const computeFinishedAt = performance.now();
+		const verifiedInline = instance.service === "JELLYFIN" && nativePublication !== null;
+		const postgres =
+			verifiedInline &&
+			input.transaction !== undefined &&
+			canUsePostgresPublication(tx, input.databaseUrl, process.env.DATABASE_URL);
+		const recordObservation = postgres && exactV3Publication;
+		if (verifiedInline && nativePublication)
+			input.onInlineProposal?.({
+				identityFingerprint: digest(instance.expectedIdentity),
+				successAt: (recordObservation ? now : input.attempt.attemptedAt).getTime(),
+				receiptFingerprint: inlineReceiptFingerprint(nativePublication.receipts),
+				generationId: cacheGenerationId,
+				metadata,
+				watchCount: nativePublication.candidates.length,
+				scopeCount: nativePublication.expectedScopeCount,
+			});
 		await input.testHooks?.beforePublish?.(tx);
 		await tx.jellyfinEpisodeCache.deleteMany({ where: { instanceId: instance.id } });
-		for (
-			let start = 0;
-			start < publishedRows.length;
-			start += JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE
-		) {
-			const chunk = publishedRows.slice(start, start + JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE);
-			await tx.jellyfinEpisodeCache.createMany({
-				data: chunk.map((row) => ({
+		if (postgres) {
+			await writePostgresEpisodes(
+				tx,
+				{
 					instanceId: instance.id,
-					showTmdbId: row.showTmdbId,
-					seasonNumber: row.seasonNumber,
-					episodeNumber: row.episodeNumber,
-					jellyfinId: row.jellyfinId,
-					title: row.title,
-					watched: row.watched,
-					watchedByUsers: row.watchedByUsers,
-					lastWatchedAt: row.lastWatchedAt,
 					connectionGeneration: run.connectionGeneration,
 					identityGeneration: run.identityGeneration,
-				})),
-			});
+				},
+				publishedRows,
+			);
+		} else {
+			for (
+				let start = 0;
+				start < publishedRows.length;
+				start += JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE
+			) {
+				const chunk = publishedRows.slice(start, start + JELLYFIN_CACHE_PUBLICATION_CHUNK_SIZE);
+				await tx.jellyfinEpisodeCache.createMany({
+					data: chunk.map((row) => ({
+						instanceId: instance.id,
+						showTmdbId: row.showTmdbId,
+						seasonNumber: row.seasonNumber,
+						episodeNumber: row.episodeNumber,
+						jellyfinId: row.jellyfinId,
+						title: row.title,
+						watched: row.watched,
+						watchedByUsers: row.watchedByUsers,
+						lastWatchedAt: row.lastWatchedAt,
+						connectionGeneration: run.connectionGeneration,
+						identityGeneration: run.identityGeneration,
+					})),
+				});
+			}
 		}
 		const statusUpdated = await tx.cacheRefreshStatus.updateMany({
 			where: {
@@ -2511,6 +2574,9 @@ async function evaluateJellyfinEpisodeRun(
 				identityGeneration: run.identityGeneration,
 			},
 			data: {
+				// The claim still compares the original start and marker. A successful
+				// generation reports the observation time, with its start in the receipt.
+				...(recordObservation && { lastAttemptAt: now }),
 				lastRefreshedAt: now,
 				lastResult: "success",
 				lastErrorMessage: null,
@@ -2547,7 +2613,7 @@ async function evaluateJellyfinEpisodeRun(
 		let nativeWriteFinishedAt: number | null = null;
 		if (nativePublication) {
 			nativeWriteStartedAt = performance.now();
-			await publishNativeWatchGeneration(tx, nativePublication);
+			await publishNativeWatchGeneration(tx, nativePublication, postgres);
 			nativeWriteFinishedAt = performance.now();
 		}
 		const nativeWatchWrittenAt = performance.now();
@@ -2594,7 +2660,8 @@ export async function prepareJellyfinEpisodeRun(
 	return (await evaluateJellyfinEpisodeRun(input, "prepare")) as PreparedJellyfinEpisodeRun;
 }
 
-/** An exact persisted acknowledgement for a worker that lost its reply after commit. */
+/** A historical read recognizes the winning publication. Attributing a lost
+ * inline reply to this writer additionally requires its unique proposal. */
 export async function readCompletedJellyfinEpisodePublication(
 	prisma: PrismaClient,
 	input: {
@@ -2603,95 +2670,212 @@ export async function readCompletedJellyfinEpisodePublication(
 		runId: string;
 		attempt: ProviderCacheRefreshAttempt;
 		inlineV3?: true;
+		proposal?: InlineEpisodeProposal;
 	},
 ): Promise<number | null> {
 	if (!input.userId.trim() || !input.instanceId.trim() || !input.runId.trim()) return null;
-	return await withIsolatedRuntimePrismaReadTransaction(prisma, async (tx) => {
-		const instance = await tx.serviceInstance.findFirst({
-			where: {
-				id: input.instanceId,
-				userId: input.userId,
-				enabled: true,
-				service: { in: ["JELLYFIN", "EMBY"] },
-				identityStatus: "VERIFIED",
-			},
-			select: { expectedIdentity: true, connectionGeneration: true, identityGeneration: true },
-		});
-		if (!instance?.expectedIdentity?.trim()) return null;
-		const run = await tx.providerObservationRun.findFirst({
-			where: {
-				id: input.runId,
-				instanceId: input.instanceId,
-				provider: "jellyfin_episode",
-				cacheType: "jellyfin_episode",
-				state: "complete",
-				connectionGeneration: instance.connectionGeneration,
-				identityGeneration: instance.identityGeneration,
-			},
-			select: { id: true },
-		});
-		if (!run) return null;
-		const status = await tx.cacheRefreshStatus.findUnique({
-			where: {
-				instanceId_cacheType: {
-					instanceId: input.instanceId,
-					cacheType: "jellyfin_episode",
+	return await withIsolatedRuntimePrismaReadTransaction(
+		prisma,
+		async (tx) => {
+			const instance = await tx.serviceInstance.findFirst({
+				where: {
+					id: input.instanceId,
+					userId: input.userId,
+					enabled: true,
+					service: { in: ["JELLYFIN", "EMBY"] },
+					identityStatus: "VERIFIED",
 				},
-			},
-			select: {
-				generationId: true,
-				generationMetadata: true,
-				lastResult: true,
-				lastAttemptResult: true,
-				lastAttemptAt: true,
-				itemCount: true,
-				connectionGeneration: true,
-				identityGeneration: true,
-			},
-		});
-		const pointer = await tx.jellyfinNativeWatchPublication.findUnique({
-			where: { instanceId: input.instanceId },
-			select: { activeRunId: true, activeCacheGenerationId: true },
-		});
-		const decoded = decodeJellyfinEpisodeGenerationMetadata(status?.generationMetadata);
-		if (
-			!status ||
-			!decoded.ok ||
-			status.lastResult !== "success" ||
-			status.lastAttemptResult !== "success" ||
-			status.lastAttemptAt?.getTime() !== input.attempt.attemptedAt.getTime() ||
-			status.connectionGeneration !== instance.connectionGeneration ||
-			status.identityGeneration !== instance.identityGeneration
-		)
-			return null;
-		if (input.inlineV3)
-			return (decoded.metadata.version === 2 || decoded.metadata.version === 3) &&
-				status.generationId &&
-				pointer?.activeRunId === input.runId &&
-				pointer.activeCacheGenerationId === status.generationId
+				select: {
+					service: true,
+					expectedIdentity: true,
+					connectionGeneration: true,
+					identityGeneration: true,
+				},
+			});
+			if (!instance?.expectedIdentity?.trim()) return null;
+			const run = await tx.providerObservationRun.findFirst({
+				where: {
+					id: input.runId,
+					instanceId: input.instanceId,
+					provider: "jellyfin_episode",
+					cacheType: "jellyfin_episode",
+					state: "complete",
+					connectionGeneration: instance.connectionGeneration,
+					identityGeneration: instance.identityGeneration,
+				},
+				select: {
+					id: true,
+					activeSlotKey: true,
+					targetCount: true,
+					completedAt: true,
+					totalUnits: true,
+					completedUnits: true,
+					totalWork: true,
+					completedWork: true,
+				},
+			});
+			if (!run) return null;
+			const status = await tx.cacheRefreshStatus.findUnique({
+				where: {
+					instanceId_cacheType: {
+						instanceId: input.instanceId,
+						cacheType: "jellyfin_episode",
+					},
+				},
+				select: {
+					generationId: true,
+					generationMetadata: true,
+					lastResult: true,
+					lastAttemptResult: true,
+					lastAttemptAt: true,
+					lastRefreshedAt: true,
+					lastErrorMessage: true,
+					lastAttemptErrorMessage: true,
+					itemCount: true,
+					connectionGeneration: true,
+					identityGeneration: true,
+				},
+			});
+			const pointer = await tx.jellyfinNativeWatchPublication.findUnique({
+				where: { instanceId: input.instanceId },
+				select: {
+					activeRunId: true,
+					activeCacheGenerationId: true,
+					activeExpectedScopeCount: true,
+					activeObservedAt: true,
+					connectionGeneration: true,
+					identityGeneration: true,
+				},
+			});
+			const decoded = decodeJellyfinEpisodeGenerationMetadata(status?.generationMetadata);
+			if (
+				!status ||
+				!decoded.ok ||
+				status.lastResult !== "success" ||
+				status.lastAttemptResult !== "success" ||
+				status.connectionGeneration !== instance.connectionGeneration ||
+				status.identityGeneration !== instance.identityGeneration
+			)
+				return null;
+			const started = input.attempt.attemptedAt.getTime();
+			if (input.inlineV3) {
+				const metadata = decoded.metadata;
+				const observed = status.lastRefreshedAt.getTime();
+				const proposal = input.proposal;
+				if (
+					(metadata.version !== 2 && metadata.version !== 3) ||
+					metadata.provider !== (instance.service === "JELLYFIN" ? "jellyfin" : "emby") ||
+					!status.generationId?.trim() ||
+					status.lastErrorMessage !== null ||
+					status.lastAttemptErrorMessage !== null ||
+					run.activeSlotKey !== null ||
+					run.completedAt?.getTime() !== observed ||
+					run.completedUnits !== run.totalUnits ||
+					run.completedWork !== run.totalWork ||
+					!Number.isFinite(started) ||
+					!Number.isFinite(observed) ||
+					started > observed ||
+					metadata.coverageReceipt.attemptStartedAt !== input.attempt.attemptedAt.toISOString() ||
+					metadata.coverageReceipt.observedAt !== status.lastRefreshedAt.toISOString() ||
+					metadata.itemCount !== status.itemCount ||
+					metadata.connectionGeneration !== instance.connectionGeneration ||
+					metadata.identityGeneration !== instance.identityGeneration ||
+					pointer?.activeRunId !== run.id ||
+					pointer.activeCacheGenerationId !== status.generationId ||
+					pointer.connectionGeneration !== instance.connectionGeneration ||
+					pointer.identityGeneration !== instance.identityGeneration ||
+					pointer.activeObservedAt.getTime() !== observed ||
+					pointer.activeExpectedScopeCount * 2 !== run.totalUnits ||
+					pointer.activeExpectedScopeCount !== run.targetCount ||
+					run.totalWork !== run.targetCount ||
+					metadata.coverageReceipt.units.length !== run.totalUnits ||
+					(proposal &&
+						(proposal.identityFingerprint !== digest(instance.expectedIdentity) ||
+							proposal.successAt !== status.lastAttemptAt?.getTime() ||
+							proposal.generationId !== status.generationId ||
+							proposal.metadata !== status.generationMetadata ||
+							proposal.scopeCount !== pointer.activeExpectedScopeCount))
+				)
+					return null;
+				// Older successful statuses kept the start. Both shapes are bound above to
+				// the same decoded receipt, completed run and active publication.
+				const recorded = status.lastAttemptAt?.getTime();
+				if (recorded !== observed && recorded !== started) return null;
+				const scope = { instanceId: input.instanceId, runId: run.id };
+				const published = {
+					...scope,
+					connectionGeneration: instance.connectionGeneration,
+					identityGeneration: instance.identityGeneration,
+					observedAt: status.lastRefreshedAt,
+				};
+				const receipts = await tx.jellyfinNativeWatchScopeReceipt.findMany({
+					where: published,
+					take: pointer.activeExpectedScopeCount + 1,
+					select: {
+						userKeyDigest: true,
+						libraryId: true,
+						expectedRawCount: true,
+						observedRawCount: true,
+						exact: true,
+						contentFingerprint: true,
+					},
+				});
+				if (
+					receipts.length !== pointer.activeExpectedScopeCount ||
+					(await tx.jellyfinNativeWatchScopeReceipt.count({ where: scope })) !== receipts.length ||
+					(proposal && inlineReceiptFingerprint(receipts) !== proposal.receiptFingerprint) ||
+					(await tx.jellyfinEpisodeCache.count({ where: { instanceId: input.instanceId } })) !==
+						status.itemCount ||
+					(await tx.jellyfinEpisodeCache.count({
+						where: {
+							instanceId: input.instanceId,
+							connectionGeneration: instance.connectionGeneration,
+							identityGeneration: instance.identityGeneration,
+						},
+					})) !== status.itemCount
+				)
+					return null;
+				// Exact historical receipts also identify the number of native rows.
+				// A partial generation must never infer missing rows as unwatched.
+				const exact = receipts.every(
+					(entry) => entry.exact && entry.expectedRawCount === entry.observedRawCount,
+				);
+				const expectedWatches = exact
+					? receipts.reduce((n, entry) => n + entry.observedRawCount, 0)
+					: proposal?.watchCount;
+				if (
+					expectedWatches !== undefined &&
+					((proposal && expectedWatches !== proposal.watchCount) ||
+						(await tx.jellyfinNativeWatchRow.count({ where: scope })) !== expectedWatches ||
+						(await tx.jellyfinNativeWatchRow.count({ where: published })) !== expectedWatches)
+				)
+					return null;
+				return status.itemCount;
+			}
+			if (status.lastAttemptAt?.getTime() !== started) return null;
+			const preparation = await tx.jellyfinEpisodePreparation.findUnique({
+				where: { runId: input.runId },
+				select: {
+					instanceId: true,
+					generationId: true,
+					state: true,
+					expectedRowCount: true,
+				},
+			});
+			return status.generationId === input.runId &&
+				decoded.metadata.version === 4 &&
+				(decoded.metadata.sourceVersion !== 3 ||
+					(pointer?.activeRunId === input.runId &&
+						pointer.activeCacheGenerationId === input.runId)) &&
+				preparation?.instanceId === input.instanceId &&
+				preparation.generationId === input.runId &&
+				preparation.state === "published" &&
+				preparation.expectedRowCount === status.itemCount
 				? status.itemCount
 				: null;
-		const preparation = await tx.jellyfinEpisodePreparation.findUnique({
-			where: { runId: input.runId },
-			select: {
-				instanceId: true,
-				generationId: true,
-				state: true,
-				expectedRowCount: true,
-			},
-		});
-		return status.generationId === input.runId &&
-			decoded.metadata.version === 4 &&
-			(decoded.metadata.sourceVersion !== 3 ||
-				(pointer?.activeRunId === input.runId &&
-					pointer.activeCacheGenerationId === input.runId)) &&
-			preparation?.instanceId === input.instanceId &&
-			preparation.generationId === input.runId &&
-			preparation.state === "published" &&
-			preparation.expectedRowCount === status.itemCount
-			? status.itemCount
-			: null;
-	});
+		},
+		input.inlineV3 ? { isolationLevel: "Serializable" } : undefined,
+	);
 }
 
 export async function finalizeJellyfinEpisodeRun(input: FinalizeJellyfinEpisodeRunInput): Promise<{

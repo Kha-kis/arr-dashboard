@@ -88,6 +88,7 @@ import {
 	claimJellyfinEpisodeReplayPage,
 	finalizeJellyfinEpisodeRun,
 	hasActiveJellyfinEpisodeReplay,
+	type InlineEpisodeProposal,
 	invalidateJellyfinEpisodeRun,
 	JELLYFIN_EPISODE_NEW_RUN_PAGE_SIZE,
 	JELLYFIN_EPISODE_PARENT_MUTATION_AUTHORITY_MAX_AGE_MS,
@@ -1538,17 +1539,22 @@ export function createJellyfinEpisodeWorkItemRunner(
 					);
 				return deferredForReplay ? { ...progress, progressed: true } : emptyEpisodeProgress();
 			};
+			let inlineProposal: InlineEpisodeProposal | undefined;
 			const reconcileFinalization = async (
 				inlineV3?: true,
 			): Promise<JellyfinEpisodeWorkProgress | null> => {
 				try {
-					const publishedItemCount = await readCompletedJellyfinEpisodePublication(context.prisma, {
-						userId: current.userId,
-						instanceId: current.id,
-						runId: run.id,
-						attempt,
-						...(inlineV3 && { inlineV3 }),
-					});
+					// A winner for the same run and millisecond could be another claimant.
+					const publishedItemCount =
+						inlineV3 && !inlineProposal
+							? null
+							: await readCompletedJellyfinEpisodePublication(context.prisma, {
+									userId: current.userId,
+									instanceId: current.id,
+									runId: run.id,
+									attempt,
+									...(inlineV3 && { inlineV3, proposal: inlineProposal }),
+								});
 					if (publishedItemCount !== null)
 						return {
 							...(await runProgress(context.prisma, run.id)),
@@ -1838,6 +1844,10 @@ export function createJellyfinEpisodeWorkItemRunner(
 							await finalizeJellyfinEpisodeRun({
 								prisma: context.prisma,
 								transaction: tx,
+								databaseUrl: context.databaseUrl,
+								onInlineProposal: (proposal) => {
+									inlineProposal = proposal;
+								},
 								userId: current.userId,
 								instance: current,
 								runId: run.id,

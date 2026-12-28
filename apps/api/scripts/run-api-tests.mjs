@@ -53,6 +53,7 @@ function run(args, cwd, environment) {
 
 const pgOnlySuites = [
 	"src/lib/backup/__tests__/restore-runtime-postgres-client.database.test.ts",
+	"src/lib/jellyfin/__tests__/jellyfin-publication.postgres.database.test.ts",
 	"src/lib/backup/__tests__/restore-runtime-postgres-application.database.test.ts",
 	"src/lib/backup/__tests__/restore-runtime-replacement.postgres.database.test.ts",
 ];

@@ -4,8 +4,8 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { lstat, rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import pg from "pg";
 import { prepareNativePostgresFixture } from "./native-postgres-test-fixture.mjs";
@@ -34,6 +34,12 @@ test("native PG preparation creates a fresh database and private application dir
 				"src/lib/backup/__tests__/restore-runtime-replacement.postgres.database.test.ts",
 			),
 			"The owned provider gate must execute PostgreSQL replacement, not skip it.",
+		);
+		assert.ok(
+			providerConfig.test.include.includes(
+				"src/lib/jellyfin/__tests__/jellyfin-publication.postgres.database.test.ts",
+			),
+			"Run Jellyfin publication against the native PostgreSQL client.",
 		);
 		const replacementActor = prepared.environment.POSTGRES_RESTORE_REPLACEMENT_ACTOR_FILE;
 		assert.equal(typeof replacementActor, "string", "A current PG replacement actor is required.");

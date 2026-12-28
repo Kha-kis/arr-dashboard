@@ -275,6 +275,7 @@ export async function prepareNativePostgresFixture({ sourceApiRoot }) {
 					include: [
 						"src/lib/auth/__tests__/admin-recovery.database.test.ts",
 						"src/lib/backup/__tests__/restore-runtime-postgres-client.database.test.ts",
+						"src/lib/jellyfin/__tests__/jellyfin-publication.postgres.database.test.ts",
 						"src/lib/backup/__tests__/restore-runtime-postgres-application.database.test.ts",
 						"src/lib/backup/__tests__/restore-runtime-replacement.postgres.database.test.ts",
 						"src/lib/backup/__tests__/restore-runtime-postgres-namespace.database.test.ts",

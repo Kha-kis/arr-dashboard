@@ -1966,6 +1966,51 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		},
 	);
 
+	it.each(["matching", "competing", "uncertain"] as const)(
+		"attributes an inline lost reply only to its captured proposal (%s)",
+		async (outcome) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			configureDurableRun(state, 2);
+			const context = {
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log,
+			};
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			const proposal = {
+				generationId: "proposed",
+				metadata: "receipt",
+				watchCount: 4,
+				scopeCount: 1,
+				identityFingerprint: "identity",
+				successAt: 0,
+				receiptFingerprint: "scope",
+			};
+			durable.finalize.mockImplementationOnce(async ({ onInlineProposal, now }) => {
+				onInlineProposal(proposal);
+				if (outcome !== "uncertain" && durable.run) {
+					durable.run.state = "complete";
+					durable.run.completedAt = now;
+				}
+				throw new Error("lost commit reply");
+			});
+			if (outcome === "uncertain")
+				durable.readCompleted.mockRejectedValueOnce(new Error("unavailable"));
+			else durable.readCompleted.mockResolvedValueOnce(outcome === "matching" ? 4 : null);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+			expect(durable.readCompleted).toHaveBeenCalledWith(
+				state.prisma,
+				expect.objectContaining({ inlineV3: true, proposal }),
+			);
+			expect(result.upserted).toBe(outcome === "matching" ? 4 : 0);
+			expect(durable.finalize).toHaveBeenCalledOnce();
+			expect(durable.invalidate).not.toHaveBeenCalled();
+			expect(durable.finishFailure).not.toHaveBeenCalled();
+		},
+	);
+
 	it.each([true, false])(
 		"keeps the inline run after a lost reply when readback is available=%s",
 		async (available) => {
@@ -1982,12 +2027,13 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			durable.finalize.mockRejectedValueOnce(new Error("Synthetic lost transaction reply"));
 			replay.active.mockResolvedValueOnce(false);
 			if (available) replay.active.mockResolvedValueOnce(true);
-			else durable.readCompleted.mockRejectedValueOnce(new Error("Synthetic unavailable readback"));
+
 			expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
 				complete: false,
 				progressed: available,
 				errors: available ? 0 : 1,
 			});
+			expect(durable.readCompleted).not.toHaveBeenCalled();
 			expect(durable.recordedFailureCount).toBe(0);
 			expect(durable.invalidate).not.toHaveBeenCalled();
 		},

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fingerprintJellyfinEpisodeParentDependency } from "../../jellyfin/jellyfin-episode-parent-dependency.js";
 import { readOwnedJellyfinObservation } from "../../jellyfin/jellyfin-evidence-repository.js";
 import type { JellyfinLibraryGenerationMetadataV1 } from "../../jellyfin/jellyfin-generation-metadata.js";
 import {
@@ -934,6 +935,80 @@ describe("provider execution authority", () => {
 		).resolves.toBeUndefined();
 		expect(subject.prisma.$transaction).toHaveBeenCalledTimes(3);
 	});
+
+	it("reads complete inline evidence again on the locked PostgreSQL transaction", async () => {
+		const subject = jellyfinCleanupFixture("JELLYFIN", "jellyfin_episode");
+		const status = subject.statuses.jellyfin_episode;
+		const rows = Array.from({ length: 10_000 }, (_, i) => ({
+			...subject.episodeRows[0]!,
+			id: String(i + 1),
+			episodeNumber: i + 1,
+			jellyfinId: String(i + 1),
+		}));
+		const metadata = JSON.parse(status.generationMetadata);
+		metadata.version = 2;
+		metadata.itemCount = status.itemCount = rows.length;
+		metadata.parentLibraryDependencyFingerprint = fingerprintJellyfinEpisodeParentDependency(
+			subject.instance.id,
+			subject.statuses.jellyfin.generationMetadata,
+			subject.libraryRows,
+		);
+		metadata.contentFingerprint = fingerprintJellyfinEpisodeRows(rows);
+		metadata.coverageReceipt.publishedCanonicalEntities = rows.length;
+		Object.assign(metadata.coverageReceipt.units[0], {
+			expectedRawCount: rows.length,
+			rawObserved: rows.length,
+			sourceBindings: rows.length,
+			canonicalEntities: rows.length,
+			pagesAttempted: 10,
+			pagesCompleted: 10,
+		});
+		status.generationMetadata = encodeJellyfinEpisodeGenerationMetadata(metadata);
+		let lockedPages = 0;
+		let change = false;
+		subject.prisma.$transaction.mockImplementation(async (callback) => {
+			let locked = false;
+			let indexed = false;
+			let offset = 0;
+			return callback({
+				...subject.prisma,
+				...{
+					_activeProvider: "postgresql",
+					$queryRawUnsafe: async (sql: string, id: string) => {
+						expect(sql).toContain("FOR UPDATE");
+						expect(id).toBe(subject.instance.id);
+						locked = true;
+					},
+					$queryRaw: async () => {
+						if (locked) lockedPages++;
+						if (!indexed) {
+							indexed = true;
+							return [{ found: rows.length, ends: rows.filter((_, index) => index % 500 === 499) }];
+						}
+						const page = rows.slice(offset, offset + 500);
+						offset += 500;
+						if (locked && change && page.length && offset === 500)
+							page[0] = { ...page[0]!, id: "changed" };
+						return [{ payload: JSON.stringify(page) }];
+					},
+				},
+			});
+		});
+		vi.stubEnv("DATABASE_URL", "postgresql://synthetic.invalid/test");
+		try {
+			const accepted = await currentJellyfinEvidence(subject, "jellyfin_episode");
+			await assertCurrentProviderEvidenceAuthority(subject.deps, "user-1", accepted);
+			expect(lockedPages).toBe(21);
+			change = true;
+			await expect(
+				assertCurrentProviderEvidenceAuthority(subject.deps, "user-1", accepted),
+			).rejects.toThrow("Provider execution authority changed");
+			expect(lockedPages).toBe(42);
+			expect(subject.prisma.jellyfinEpisodeCache.findMany).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 15_000);
 
 	it("scans Jellyfin authority once per phase without a legacy bulk status read", async () => {
 		const subject = jellyfinCleanupFixture("JELLYFIN", "jellyfin");
