@@ -759,6 +759,52 @@ describe("yielded statements retain their original admission and native lifetime
 		},
 	);
 
+	it.each(["release", "deadline", "binding"] as const)(
+		"rechecks a read after both the SELECT and its next guard were busy (%s)",
+		async (outcome) => {
+			await withFencedFixture(async ({ runtime, client, writer, observe, losses }) => {
+				const now = performance.now.bind(performance);
+				// Fix the start before the adapter sets its deadline, even on a busy runner.
+				let time = outcome === "deadline" ? now() : undefined;
+				const clock = vi.spyOn(performance, "now").mockImplementation(() => time ?? now());
+				let release: Promise<void> | undefined;
+				let selects = 0;
+				let probes = 0;
+				try {
+					await runtime.runOperation(async () => {
+						observe((sql) => {
+							if (sql === READ && ++selects === 1) {
+								writer.exec("BEGIN EXCLUSIVE");
+								if (time !== undefined) time += 4950;
+							}
+							if (selects !== 1 || !sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) return;
+							probes++;
+							if (release) return;
+							if (outcome === "binding") writer.exec("DELETE FROM SqliteRestoreStorageBinding");
+							// Cross the original statement deadline, but not a fresh 100 ms window.
+							if (time !== undefined) time += 65;
+							release = delay(1).then(() => {
+								writer.exec("COMMIT");
+							});
+						});
+						const result = client.prisma.$queryRawUnsafe(READ);
+						if (outcome === "release") expect(await result).toEqual([{ value: 0 }]);
+						else await expect(result).rejects.toMatchObject({ statusCode: 503 });
+					});
+				} finally {
+					clock.mockRestore();
+					await release;
+					if (writer.inTransaction) writer.exec("ROLLBACK");
+				}
+				expect(release).toBeDefined();
+				expect(selects).toBe(outcome === "release" ? 2 : 1);
+				if (outcome === "deadline") expect(probes).toBe(1);
+				else expect(probes).toBeGreaterThan(1);
+				expect(losses).toHaveLength(outcome === "binding" ? 1 : 0);
+			}, "DELETE");
+		},
+	);
+
 	it("refuses prolonged contention without dispatching a late read or losing the client", async () => {
 		await withFencedFixture(async ({ runtime, client, writer, losses, observe }) => {
 			let selects = 0;

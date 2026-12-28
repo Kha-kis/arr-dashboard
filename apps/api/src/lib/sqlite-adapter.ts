@@ -11,7 +11,7 @@ const ROLLBACK_QUERY: SqlQuery = { sql: "ROLLBACK", args: [], argTypes: [] };
 
 /** Internal per-invocation admission; raw guard queries deliberately have no fence. */
 export type SqliteStatementFence = Readonly<{
-	revalidate(): Promise<void>;
+	revalidate(deadline: number): Promise<void>;
 	assert(): void;
 	/** Recognizes only this transaction's opaque closed-lifetime rejection. */
 	isClosedTransactionError?: (error: unknown) => boolean;
@@ -49,7 +49,7 @@ function retryStatements<T extends Pick<SqliteDriver, "queryRaw" | "executeRaw">
 								if (performance.now() >= deadline) throw firstBusy;
 								assertAvailable();
 								try {
-									await fence.revalidate();
+									await fence.revalidate(deadline);
 								} catch (error) {
 									if (fence.isClosedTransactionError?.(error)) throw firstBusy;
 									throw error;

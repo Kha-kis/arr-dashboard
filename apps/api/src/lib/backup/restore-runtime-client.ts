@@ -1024,7 +1024,7 @@ function createGuardedPrismaClient(
 				const statement = async <T>(
 					query: Query,
 					invoke: (copied: Query) => Promise<T>,
-					revalidate: () => Promise<void>,
+					revalidate: (deadline: number) => Promise<void>,
 					assert: () => void,
 					isClosedTransactionError?: (error: unknown) => boolean,
 					busyRetryMs?: number,
@@ -1044,9 +1044,9 @@ function createGuardedPrismaClient(
 					}
 					const copied = { ...query, args: [...query.args], argTypes: [...query.argTypes] };
 					statementFences.set(copied, {
-						revalidate: async () => {
+						revalidate: async (deadline) => {
 							assert();
-							await revalidate();
+							await revalidate(deadline);
 						},
 						assert,
 						isClosedTransactionError,
@@ -1061,12 +1061,13 @@ function createGuardedPrismaClient(
 				};
 				// Match the runtime's 100 ms read-proof window. Busy is transient in
 				// DELETE mode while a different connection commits. Retry only the
-				// preflight, under the original ticket, before any application SQL.
+				// proof under the original ticket. The adapter owns statement retries.
 				const guardBeforeRead = async (
 					loan: () => void,
 					sql?: string,
 					isolatedSelect = false,
 					until = Number.POSITIVE_INFINITY,
+					revalidating = false,
 				) => {
 					const deadline = Math.min(until, performance.now() + 100);
 					const generation = transactionGeneration;
@@ -1081,7 +1082,7 @@ function createGuardedPrismaClient(
 						)
 							throw new RestoreRuntimeAdmissionError();
 					};
-					let retried = false;
+					let retried = revalidating;
 					for (;;) {
 						try {
 							await guard(loan, sql, isolatedSelect, retried ? assertRetry : undefined);
@@ -1250,7 +1251,12 @@ function createGuardedPrismaClient(
 								return statement<Awaited<ReturnType<Driver[typeof property]>>>(
 									query,
 									(copied) => target[property](copied),
-									() => guard(loan, query.sql),
+									// The adapter may already be waiting on a busy application
+									// SELECT. Re-prove its original authority within that same deadline.
+									(deadline) =>
+										select && yielding
+											? guardBeforeRead(loan, query.sql, isolatedSelect, deadline, true)
+											: guard(loan, query.sql),
 									() => {
 										context.assertTicket();
 										loan();
