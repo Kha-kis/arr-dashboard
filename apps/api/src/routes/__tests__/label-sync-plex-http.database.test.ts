@@ -15,6 +15,7 @@ import { synchronizeRuntimeSchema } from "../../lib/backup/runtime-schema-startu
 import { PlexAuthorityService } from "../../lib/plex/plex-authority-service.js";
 import { refreshOwnedPlexCache } from "../../lib/plex/plex-refresh-orchestration.js";
 import { registerLabelSyncRoutes } from "../label-sync.js";
+import { registerNativeLabelSyncRecovery } from "./label-sync-native-recovery.js";
 import {
 	createInjectAuthenticated,
 	registerTestErrorHandler,
@@ -166,7 +167,15 @@ describe("Label Sync Plex native publication and real authority HTTP", () => {
 					MediaContainer: {
 						size: 1,
 						Metadata: [
-							{ ratingKey, Collection: [], Label: labels.get(instance)!.map((tag) => ({ tag })) },
+							{
+								ratingKey,
+								type: "movie",
+								...(url.searchParams.get("includeGuids") === "1"
+									? { Guid: [{ id: "tmdb://42" }] }
+									: {}),
+								Collection: [],
+								Label: labels.get(instance)!.map((tag) => ({ tag })),
+							},
 						],
 					},
 				});
@@ -187,20 +196,21 @@ describe("Label Sync Plex native publication and real authority HTTP", () => {
 		await synchronizeRuntimeSchema(`file:${database}`);
 		runtime = await openRestoreRuntime({ databaseUrl: `file:${database}` });
 		await runtime.bindDestination("synthetic-label-sync-plex");
-		await runtime.activate();
 		native = createRuntimePrismaClient(runtime);
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 		const address = server.address();
 		assert(address && typeof address !== "string");
 		baseUrl = `http://127.0.0.1:${address.port}`;
-		app.decorate("prisma", native.prisma);
 		app.decorate("restoreRuntime", runtime);
+		registerNativeLabelSyncRecovery(app, native.prisma);
 		app.decorate("encryptor", encryptor);
 		app.decorate("arrClientFactory", new ArrClientFactory(encryptor));
 		setupAuthInjection(app, { id: "owner" });
 		registerTestErrorHandler(app);
 		await app.register(registerLabelSyncRoutes, { prefix: "/api/label-sync" });
 		await app.ready();
+		expect(app.labelSyncMutationAdmission.isOpen()).toBe(true);
+		await runtime.activate();
 		await run(async () => {
 			await native.prisma.user.createMany({
 				data: [
@@ -386,7 +396,7 @@ describe("Label Sync Plex native publication and real authority HTTP", () => {
 		).toBe("success");
 		observations.push({ case: "P1", rule: result.json().rule, wire });
 	});
-	it("P2 persists provider refusal without a confirmed label and only an explicit run recovers", async () => {
+	it("P2 holds a refused write across an explicit run and settles on a fresh matching label without replay", async () => {
 		await publish("source");
 		await publish("dest");
 		const id = await createRule("recovery-label"),
@@ -406,14 +416,51 @@ describe("Label Sync Plex native publication and real authority HTTP", () => {
 		const read = await request("GET", "/api/label-sync/rules");
 		expect(read.json().rules.find((r: { id: string }) => r.id === id).lastRunStatus).toBe("failed");
 		expect(events.slice(start).filter((e) => e.method === "PUT")).toHaveLength(1);
+		const attempts = () =>
+			run(() =>
+				native.prisma.labelSyncMutationAttempt.findMany({
+					where: { ruleId: id },
+					select: { status: true, sendAttemptCount: true, reconcileAttemptCount: true },
+				}),
+			);
+		const pending = [{ status: "unknown", sendAttemptCount: 1, reconcileAttemptCount: 0 }];
+		expect(await attempts()).toEqual(pending);
 		refuse = false;
+		// Even an explicit rerun is not proof that the earlier operation had no effect.
+		const held = await request("POST", `/api/label-sync/rules/${id}/run`, {});
+		expect(held.statusCode).toBe(200);
+		expect(held.json().rule.lastRunStatus).toBe("failed");
+		expect(await attempts()).toEqual(pending);
+		expect(events.slice(start).filter((e) => e.method === "PUT")).toHaveLength(1);
+		expect(labels.get("dest")).not.toContain("recovery-label");
+		// A later independent edit on the exact remote item supplies positive evidence.
+		labels.get("dest")!.push("recovery-label");
+		// Live labels now differ from the published digest. A stale generation
+		// cannot settle the claim even though the intended label exists.
+		const drift = await request("POST", `/api/label-sync/rules/${id}/run`, {});
+		expect(drift.statusCode).toBe(200);
+		expect(drift.json().rule.lastRunStatus).toBe("failed");
+		expect(await attempts()).toEqual(pending);
+		expect(events.slice(start).filter((e) => e.method === "PUT")).toHaveLength(1);
+		await publish("dest");
+		const evidenceStart = events.length;
 		const recovered = await request("POST", `/api/label-sync/rules/${id}/run`, {});
 		expect(recovered.statusCode).toBe(200);
 		expect(recovered.json().rule.lastRunStatus).toBe("success");
 		expect(labels.get("dest")).toContain("recovery-label");
+		expect(await attempts()).toEqual([
+			{ status: "verified", sendAttemptCount: 1, reconcileAttemptCount: 1 },
+		]);
+		expect(events.slice(evidenceStart)).toContainEqual(
+			expect.objectContaining({
+				instance: "dest",
+				method: "GET",
+				path: "/library/metadata/201",
+				query: expect.objectContaining({ includeGuids: "1", includeLabels: "1" }),
+			}),
+		);
 		expect(events.slice(start).filter((e) => e.method === "PUT")).toMatchObject([
 			{ instance: "dest", status: 422 },
-			{ instance: "dest", status: 200 },
 		]);
 		expect(events.slice(start).every((e) => e.instance === "source" || e.instance === "dest")).toBe(
 			true,
@@ -421,6 +468,7 @@ describe("Label Sync Plex native publication and real authority HTTP", () => {
 		observations.push({
 			case: "P2",
 			failed: failed.json().rule,
+			held: held.json().rule,
 			recovered: recovered.json().rule,
 			wire: events.slice(start),
 		});
