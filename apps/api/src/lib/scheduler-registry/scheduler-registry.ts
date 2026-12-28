@@ -103,6 +103,8 @@ export interface TrackOptions {
 	 * all other values allow the run to proceed.
 	 */
 	concurrency?: JobConcurrency;
+	/** Opt in to a single fresh pre-entry proof on SQLite contention. The job owns cancellation. */
+	retryBusyAdmission?: AbortSignal;
 }
 
 export class SerialJobBusyError extends Error {
@@ -128,7 +130,10 @@ export class SchedulerRegistry {
 
 	constructor(
 		private readonly clock: Clock = systemClock,
-		private readonly operationWrapper: TickWrapper = passthroughTickWrapper,
+		private readonly operationWrapper: <T>(
+			operation: () => Promise<T>,
+			retryBusyAdmission?: AbortSignal,
+		) => Promise<T> = passthroughTickWrapper,
 		private readonly isSkippedOperationError: (error: unknown) => boolean = () => false,
 	) {}
 
@@ -221,7 +226,7 @@ export class SchedulerRegistry {
 				return fn();
 			};
 			const result = await (admission === "admit"
-				? this.operationWrapper(operation)
+				? this.operationWrapper(operation, options.retryBusyAdmission)
 				: passthroughTickWrapper(operation));
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
