@@ -6,6 +6,9 @@ import { join } from "node:path";
 import pino from "pino";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
+import { executeCleanupPreview } from "../../library-cleanup/cleanup-executor.js";
+import { createArrServiceFingerprint } from "../../library-cleanup/shared-plex-safety.js";
+import type { CleanupExecutorDeps } from "../../library-cleanup/types.js";
 import {
 	claimObservationUnit,
 	createOrLoadObservationRun,
@@ -1068,6 +1071,203 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 		).toMatchObject({ kind: "unpublished", superseded: true });
 		expect((await a.status()).generationId).toBe(firstA.generationId);
 		expect((await b.status()).generationId).toBe(firstB.generationId);
+	});
+
+	it.each(["superseded", "failed"] as const)(
+		"records a lost publication acknowledgement when settlement is %s",
+		async (settlement) => {
+			const f = await fixture();
+			let lost = false;
+			const observed = new Proxy(prisma, {
+				get(target, key) {
+					if (key !== "$transaction") return Reflect.get(target, key);
+					return async (...args: unknown[]) => {
+						if (lost && settlement === "failed")
+							throw new Error("synthetic settlement unavailable");
+						const committed = await Reflect.apply(target.$transaction, target, args);
+						if (
+							!lost &&
+							(await target.cacheRefreshStatus.findFirst({
+								where: {
+									instanceId: f.instance.id,
+									cacheType: "plex",
+									lastAttemptResult: "success",
+								},
+							}))
+						) {
+							lost = true;
+							throw new Error("synthetic lost reply");
+						}
+						return committed;
+					};
+				},
+			});
+			const warn = vi.spyOn(log, "warn");
+			const error = vi.spyOn(log, "error");
+			try {
+				const result = await refreshPlexCache({ prisma: observed, instance: f.instance, log });
+				expect(lost).toBe(true);
+				expect(result).toMatchObject({ kind: "unpublished", upserted: 0 });
+				expect(!!result.superseded).toBe(settlement === "superseded");
+				if (settlement === "failed")
+					expect(warn).toHaveBeenCalledWith(
+						expect.objectContaining({ reasonCode: "attempt_status_write_failed" }),
+						expect.any(String),
+					);
+				expect(error).not.toHaveBeenCalledWith(
+					{ category: "plex-cache-publication-rejected" },
+					expect.any(String),
+				);
+				expect(await f.status()).toMatchObject({ lastAttemptResult: "success", itemCount: 1 });
+				expect(warn).toHaveBeenCalledWith(
+					{ category: "plex-cache-publication-unconfirmed" },
+					expect.any(String),
+				);
+			} finally {
+				warn.mockRestore();
+				error.mockRestore();
+			}
+		},
+	);
+
+	it("separates collection membership and exact watch facts from unknown evidence in Cleanup preview", async () => {
+		const f = await fixture(false, 2);
+		Object.assign(f.items[0]!, { Collection: [{ tag: "Keep" }] });
+		f.items[1]!.viewCount = 0;
+		const seen = {
+			historyKey: "event-a",
+			type: "episode",
+			ratingKey: "s01e01",
+			grandparentRatingKey: "show-1",
+			librarySectionID: "shows",
+			accountID: 1,
+			title: "Episode",
+			viewedAt: 1732000000,
+		};
+		vi.mocked(f.client.getHistory).mockResolvedValue([seen]);
+		const userId = f.instance.userId;
+		const arr = await prisma.serviceInstance.create({
+			data: {
+				userId,
+				service: "SONARR",
+				label: "Preview only",
+				baseUrl: "https://sonarr.invalid",
+				encryptedApiKey: "fixture",
+				encryptionIv: "fixture",
+			},
+		});
+		for (const id of [1, 2]) {
+			await prisma.libraryCache.create({
+				data: {
+					instanceId: arr.id,
+					arrItemId: id,
+					itemType: "series",
+					title: `Show ${id}`,
+					year: 2025,
+					monitored: true,
+					hasFile: true,
+					sizeOnDisk: 2000,
+					data: JSON.stringify({
+						id,
+						instanceId: arr.id,
+						type: "series",
+						monitored: true,
+						_arrDashboardSource: { serviceFingerprint: createArrServiceFingerprint(arr) },
+						service: "sonarr",
+						path: `/series/Show ${id}`,
+						remoteIds: { tmdbId: 41 + id, tvdbId: 98 + id },
+					}),
+					cachedAt: new Date(arr.updatedAt.getTime() + 1000),
+					arrAddedAt: new Date("2025-01-01"),
+				},
+			});
+		}
+		const config = await prisma.libraryCleanupConfig.create({
+			data: {
+				userId,
+				enabled: true,
+				dryRunMode: true,
+				requireApproval: false,
+				maxRemovalsPerRun: 10,
+			},
+		});
+		const lookup = vi.fn(async (id: number) => ({
+			id,
+			title: `Show ${id}`,
+			monitored: true,
+			tmdbId: 41 + id,
+			tvdbId: 98 + id,
+			path: `/series/Show ${id}`,
+		}));
+		const create = vi.fn(() => ({ series: { getById: lookup } }));
+		const deps = {
+			prisma,
+			log,
+			plexCacheClientFactory: () => f.client,
+			arrClientFactory: { create },
+			skipPendingMediaServerRescanRetry: true,
+		} as unknown as CleanupExecutorDeps;
+		const inspect = async (
+			ruleType: string,
+			parameters: Record<string, unknown>,
+			expected: string[],
+		) => {
+			const rule = await prisma.libraryCleanupRule.create({
+				data: {
+					configId: config.id,
+					name: "Preview rule",
+					enabled: true,
+					priority: 1,
+					ruleType,
+					parameters: JSON.stringify(parameters),
+					serviceFilter: JSON.stringify(["SONARR"]),
+					targetScope: "series",
+					action: "unmonitor",
+				},
+			});
+			const preview = await executeCleanupPreview(deps, userId);
+			expect(preview.isDryRun).toBe(true);
+			expect(preview.itemsEvaluated).toBe(2);
+			expect(preview.previewSelection?.blocked, JSON.stringify(preview.details)).toBe(0);
+			expect(
+				preview.details.map((item) => item.title),
+				JSON.stringify([ruleType, parameters, preview.warnings, preview.prefetchHealth]),
+			).toEqual(expected);
+			await prisma.libraryCleanupRule.delete({ where: { id: rule.id } });
+		};
+		const member = { operator: "in", collections: ["Keep"] };
+		const nonmember = { ...member, operator: "not_in" };
+		const watched = { operator: "greater_than", count: 0 };
+		const unwatched = { operator: "never" };
+		const belowThreshold = { operator: "less_than", count: 1 };
+		expect((await f.refresh()).kind).toBe("authoritative-snapshot");
+		await inspect("plex_collection", member, ["Show 1"]);
+		await inspect("plex_collection", nonmember, ["Show 2"]);
+		await inspect("plex_watch_count", watched, ["Show 1"]);
+		await inspect("plex_last_watched", unwatched, ["Show 2"]);
+		// A zero is not a V6 target-scoped mutation grant for a less-than predicate.
+		await inspect("plex_watch_count", belowThreshold, []);
+		vi.mocked(f.client.getHistory).mockResolvedValue([
+			seen,
+			{ ...seen, historyKey: "unmapped", grandparentRatingKey: undefined },
+		]);
+		expect((await f.refresh()).kind).toBe("positive-observation");
+		await inspect("plex_last_watched", unwatched, []);
+		await inspect("plex_watch_count", belowThreshold, []);
+		vi.mocked(f.client.getHistory).mockResolvedValue([seen]);
+		expect((await f.refresh()).kind).toBe("authoritative-snapshot");
+		await prisma.serviceInstance.update({
+			where: { id: f.instance.id },
+			data: { identityGeneration: { increment: 1 } },
+		});
+		await inspect("plex_collection", member, []);
+		await inspect("plex_collection", nonmember, []);
+		await inspect("plex_watch_count", watched, []);
+		await inspect("plex_last_watched", unwatched, []);
+		expect(lookup).toHaveBeenCalledTimes(4);
+		expect(
+			await prisma.libraryCache.count({ where: { instanceId: arr.id, monitored: true } }),
+		).toBe(2);
 	});
 
 	it("does not let a superseded attempt publish or replace the old rows", async () => {
