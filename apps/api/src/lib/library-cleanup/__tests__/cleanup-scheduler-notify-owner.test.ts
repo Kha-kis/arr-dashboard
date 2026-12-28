@@ -51,6 +51,7 @@ describe("library cleanup notification ownership", () => {
 			};
 			const prisma = {
 				libraryCleanupConfig: {
+					findMany: vi.fn().mockResolvedValue([]),
 					findFirst: vi.fn().mockResolvedValue(config),
 					update: vi.fn().mockResolvedValue({}),
 				},
@@ -93,6 +94,7 @@ describe("library cleanup notification ownership", () => {
 		const prisma = {
 			libraryCleanupApproval: { findFirst: vi.fn().mockResolvedValue(null) },
 			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
 				findFirst: vi.fn().mockResolvedValue(config),
 				update: vi.fn().mockResolvedValue({}),
 			},

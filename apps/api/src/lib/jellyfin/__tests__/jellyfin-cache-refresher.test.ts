@@ -1423,6 +1423,7 @@ describe("refreshJellyfinCache — lastWatchedAt aggregation", () => {
 		expect(deleteMany).not.toHaveBeenCalled();
 		expect(coverageClient.getLibraryItemsWithCoverage).toHaveBeenCalledWith("user-1", "lib-1", {
 			includeItemTypes: "Series",
+			strictMapping: true,
 			onReadStage: expect.any(Function),
 		});
 		expect(client.getLibraryItems).not.toHaveBeenCalled();
@@ -1491,6 +1492,7 @@ describe("refreshJellyfinCache — lastWatchedAt aggregation", () => {
 		expect(result).toMatchObject({ complete: true, errors: 0, upserted: 1 });
 		expect(client.getLibraryItems).toHaveBeenCalledWith("user-1", "lib-movies", {
 			includeItemTypes: "Movie",
+			strictMapping: true,
 			onReadStage: expect.any(Function),
 		});
 		expect(upserts).toHaveLength(1);

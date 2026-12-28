@@ -6867,6 +6867,56 @@ describe("shared Plex deletion safety", () => {
 		expect(deleteMovie).not.toHaveBeenCalled();
 	});
 
+	it("never credits an independently missing Radarr file after pre-send denial", async () => {
+		const { deps, deleteMovie, deleteMovieFile, setLiveMovieFileId } = makeDeps({
+			action: "delete_files",
+			mediaPartCount: 1,
+		});
+		const flaggedItem = {
+			cacheItem: {
+				instanceId: "radarr-4k",
+				arrItemId: 101,
+				itemType: "movie",
+				title: "Example Movie",
+				year: 2024,
+				...radarrCachedFileIdentity,
+				sizeOnDisk: 1000n,
+			},
+			match: {
+				ruleId: "rule-1",
+				ruleName: "4K cleanup",
+				reason: "Matched 4K profile",
+				action: "delete_files",
+			},
+			rating: 8,
+		} as never;
+
+		let checks = 0;
+		const assertLease = async () => {
+			if (++checks === 3) {
+				setLiveMovieFileId(undefined);
+				throw new CleanupRunLeaseLostError();
+			}
+		};
+		await expect(
+			executeDirectRemoval(
+				deps,
+				{ id: "config-1", maxRemovalsPerRun: 10, rules: [] } as never,
+				"user-1",
+				[flaggedItem],
+				1,
+				1,
+				Date.now(),
+				undefined,
+				undefined,
+				new Map(),
+				assertLease,
+			),
+		).rejects.toBeInstanceOf(CleanupRunLeaseLostError);
+		expect(deleteMovieFile).not.toHaveBeenCalled();
+		expect(deleteMovie).not.toHaveBeenCalled();
+	});
+
 	it("deletes the exact verified Radarr file ID for delete-files actions", async () => {
 		const { deps, deleteMovie, deleteMovieFile } = makeDeps({
 			action: "delete_files",

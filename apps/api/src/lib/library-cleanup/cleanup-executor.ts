@@ -32,6 +32,7 @@ import {
 	type JellyfinEpisodeRow,
 	type JellyfinObservation,
 	type TransactionReader as JellyfinTransactionReader,
+	readCurrentJellyfinOnDeckPreview,
 	readOwnedJellyfinObservation,
 	readOwnedJellyfinObservationInTransaction,
 } from "../jellyfin/jellyfin-evidence-repository.js";
@@ -2014,12 +2015,13 @@ function withSharedPlexOwnershipRevalidation(
 	userId: string,
 	target: CleanupDeleteTarget,
 	safetyPlan: SharedMediaSafetyPlan,
-	assertMutationAuthority?: MutationAuthorityCheck,
+	assertMutationAuthority: MutationAuthorityCheck,
+	assertRunLease?: () => Promise<void>,
 ): MutationAuthorityCheck {
 	let ownershipRevalidationCount = 0;
 	let episodeRevalidationCount = 0;
-	return async (evidence) => {
-		await assertMutationAuthority?.(evidence);
+	const validate: MutationAuthorityCheck = async (evidence) => {
+		await assertMutationAuthority(evidence);
 		if (safetyPlan.kind === "verified_sonarr_episode") {
 			const context = createSharedPlexSafetyContext();
 			const blocks = await findSharedPlexDeleteBlocks(deps, userId, [target], context);
@@ -2087,7 +2089,7 @@ function withSharedPlexOwnershipRevalidation(
 					"Skipped for safety: the live Plex episode watch counts were unavailable at the mutation boundary.",
 				);
 			}
-			await assertMutationAuthority?.({ liveEpisodeWatchSources });
+			await assertMutationAuthority({ liveEpisodeWatchSources });
 			return;
 		}
 		if (
@@ -2122,7 +2124,7 @@ function withSharedPlexOwnershipRevalidation(
 			// qUI-only authority is consumed immediately before the one
 			// physical-file mutation. Later record-only writes do not need to
 			// stat a path that was deliberately removed.
-			await assertMutationAuthority?.(evidence);
+			await assertMutationAuthority(evidence);
 			return;
 		} else if (safetyPlan.kind === "verified_radarr") {
 			await assertVerifiedRadarrPeerOwnershipRetained(deps, userId, target.arrItemId, safetyPlan);
@@ -2130,7 +2132,13 @@ function withSharedPlexOwnershipRevalidation(
 			await assertVerifiedSonarrPeerOwnershipRetained(deps, userId, target.arrItemId, safetyPlan);
 		}
 		ownershipRevalidationCount++;
-		await assertMutationAuthority?.(evidence);
+		await assertMutationAuthority(evidence);
+	};
+	return async (evidence) => {
+		await validate(evidence);
+		// Policy and peer checks await live reads. The original owner may
+		// have lost the lease while any of those responses were pending.
+		await assertRunLease?.();
 	};
 }
 
@@ -2690,7 +2698,7 @@ async function executeCleanupPreviewWithBudget(
 	}
 
 	const { flagged, totalEvaluated, prefetchHealth, warnings, providerEvidence } =
-		await evaluateAllItems(deps, config, config.rules);
+		await evaluateAllItems(deps, config, config.rules, "preview");
 	const configuredRunLimit =
 		Number.isSafeInteger(config.maxRemovalsPerRun) &&
 		config.maxRemovalsPerRun > 0 &&
@@ -2841,7 +2849,7 @@ async function executeConfiguredCleanupDryRun(
 	startTime: number,
 ): Promise<CleanupRunResultWithProviderEvidence> {
 	const { flagged, totalEvaluated, prefetchHealth, warnings, providerEvidence } =
-		await evaluateAllItems(deps, config, config.rules);
+		await evaluateAllItems(deps, config, config.rules, "preview");
 	const configuredRunLimit =
 		Number.isSafeInteger(config.maxRemovalsPerRun) &&
 		config.maxRemovalsPerRun > 0 &&
@@ -4794,7 +4802,7 @@ async function executeQueuedCleanupItems(
 		executeStatus: "executing" | "retry_executing";
 		retryStatus: "pending" | "retry_pending";
 		enforceExpiry: boolean;
-		assertExecutionAllowed?: () => Promise<void>;
+		assertExecutionAllowed?: CleanupRunLease["assertOwnership"];
 		claimExecutionToken?: string;
 		getMutationPolicySnapshot?: () => Promise<MutationPolicySnapshot>;
 		auditCorrelationId?: string;
@@ -4906,7 +4914,7 @@ async function executeQueuedCleanupItemsCore(
 		executeStatus: "executing" | "retry_executing";
 		retryStatus: "pending" | "retry_pending";
 		enforceExpiry: boolean;
-		assertExecutionAllowed?: () => Promise<void>;
+		assertExecutionAllowed?: CleanupRunLease["assertOwnership"];
 		claimExecutionToken?: string;
 		getMutationPolicySnapshot?: () => Promise<MutationPolicySnapshot>;
 		auditCorrelationId?: string;
@@ -5613,12 +5621,18 @@ async function executeQueuedCleanupItemsCore(
 						currentRespectQuiSeeding,
 					),
 				};
+				const assertClaim = options.assertExecutionAllowed?.bind(undefined, {
+					id: approval.id,
+					status: options.executeStatus,
+					executionToken: claimedExecutionToken,
+				});
 				const assertMutationAuthority = withSharedPlexOwnershipRevalidation(
 					deps,
 					userId,
 					mutationTarget,
 					safetyPlan!,
 					assertExecutionAuthority,
+					assertClaim,
 				);
 				let mutationAttempt = 0;
 				const mutationAuditBoundary: MutationAuditBoundary = {
@@ -5629,6 +5643,7 @@ async function executeQueuedCleanupItemsCore(
 							: approval.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE
 								? EPISODE_UNMONITOR_STARTED_PHASE
 								: null,
+					assertEpisodeOwnership: assertClaim,
 					persistEpisodeUnmonitorPhase: async (phase) => {
 						const durableMessage =
 							phase === EPISODE_UNMONITOR_CONFIRMED_PHASE
@@ -7353,6 +7368,7 @@ async function evaluateAllItems(
 	deps: CleanupExecutorDeps,
 	config: LibraryCleanupConfig,
 	rules: LibraryCleanupRule[],
+	purpose: "preview" | "run" = "run",
 ): Promise<{
 	flagged: FlaggedItem[];
 	totalEvaluated: number;
@@ -7488,9 +7504,41 @@ async function evaluateAllItems(
 	const hasJellyfinRules =
 		JELLYFIN_RULE_TYPES.some((t) => activeTypes.has(t)) ||
 		(requesterWatchSourceFamilies.has("jellyfin") && hasSeerrRules);
-	const jellyfinSnapshot = hasJellyfinRules
-		? await loadJellyfinDataSnapshot(deps, config.userId)
-		: undefined;
+	// A preview represents the configured run. Never predict an actionable
+	// result from a partial watch observation, even on the preview endpoint.
+	let dryRunJellyfinOnDeck: ReadonlyMap<string, boolean> | undefined;
+	if (
+		purpose === "preview" &&
+		config.dryRunMode &&
+		activeTypes.has("jellyfin_on_deck") &&
+		![...activeTypes].some((type) => type.startsWith("jellyfin_") && type !== "jellyfin_on_deck") &&
+		!requesterWatchSourceFamilies.has("jellyfin") &&
+		!persistedEpisodeRules.some((rule) => rule.enabled)
+	) {
+		const sources = instances.filter(
+			(i) => i.enabled && (i.service === "JELLYFIN" || i.service === "EMBY"),
+		);
+		const source = sources[0];
+		if (sources.length === 1 && source?.service === "JELLYFIN") {
+			dryRunJellyfinOnDeck = await readCurrentJellyfinOnDeckPreview({
+				prisma: deps.prisma as never,
+				userId: config.userId,
+				instanceId: source.id,
+				connectionGeneration: source.connectionGeneration,
+				identityGeneration: source.identityGeneration,
+				now,
+				maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
+			});
+			if (dryRunJellyfinOnDeck)
+				warnings.push(
+					"This dry run uses verified Jellyfin Continue Watching entries only. Live cleanup still requires complete watch evidence.",
+				);
+		}
+	}
+	const jellyfinSnapshot =
+		hasJellyfinRules && !dryRunJellyfinOnDeck
+			? await loadJellyfinDataSnapshot(deps, config.userId)
+			: undefined;
 	const jellyfinMap = jellyfinSnapshot?.value;
 
 	// Prefetch Plex episode data if episode completion rule is active
@@ -7540,7 +7588,8 @@ async function evaluateAllItems(
 				: "skipped",
 		jellyfin:
 			hasJellyfinRules || hasJellyfinEpisodeRules
-				? (!hasJellyfinRules || jellyfinMap) && (!hasJellyfinEpisodeRules || jellyfinEpisodeMap)
+				? (!hasJellyfinRules || jellyfinMap || dryRunJellyfinOnDeck) &&
+					(!hasJellyfinEpisodeRules || jellyfinEpisodeMap)
 					? "ok"
 					: "failed"
 				: "skipped",
@@ -7597,6 +7646,7 @@ async function evaluateAllItems(
 		plexSectionTitles,
 		plexEpisodeMap,
 		jellyfinMap,
+		dryRunJellyfinOnDeck,
 		jellyfinEpisodeMap,
 		providerWatchCountFacts: (() => {
 			const facts = providerWatchCountFacts(plexSnapshot, jellyfinSnapshot);
@@ -8773,7 +8823,7 @@ export async function executeDirectRemoval(
 	prefetchHealth?: PrefetchResults,
 	warnings?: string[],
 	sharedPlexBlocks: Map<string, string> = new Map(),
-	assertRunLease?: () => Promise<void>,
+	assertRunLease?: CleanupRunLease["assertOwnership"],
 	providerEvidence: SanitizedProviderEvidence = createSanitizedProviderEvidence([], []),
 	providerAuthorities: Array<ProviderCacheSnapshot<unknown>["authority"]> = [],
 	cleanupRunClaimToken?: string,
@@ -9220,6 +9270,7 @@ export async function executeDirectRemoval(
 			"direct cleanup execution claim",
 		);
 
+		let episodeRecoveryMessage: string | undefined;
 		try {
 			await assertRunLease?.();
 			const ownership = await prisma.libraryCleanupApproval.updateMany({
@@ -9331,16 +9382,26 @@ export async function executeDirectRemoval(
 				}
 			};
 			const mutationTarget = flaggedDeleteTarget(item);
+			const assertClaim = assertRunLease
+				? () =>
+						assertRunLease({
+							id: directMutationIntentId,
+							status: "retry_executing",
+							executionToken: directMutationExecutionToken,
+						})
+				: undefined;
 			const assertMutationAuthority = withSharedPlexOwnershipRevalidation(
 				deps,
 				userId,
 				mutationTarget,
 				safetyPlan!,
 				assertDirectExecutionAuthority,
+				assertClaim,
 			);
 			let mutationAttempt = 0;
 			const mutationAuditBoundary: MutationAuditBoundary = {
 				episodeUnmonitorPhase: null,
+				assertEpisodeOwnership: assertClaim,
 				persistEpisodeUnmonitorPhase: async (phase) => {
 					const durableMessage =
 						phase === EPISODE_UNMONITOR_CONFIRMED_PHASE
@@ -9354,6 +9415,7 @@ export async function executeDirectRemoval(
 						directMutationExecutionToken,
 						{ lastExecutionError: durableMessage },
 					);
+					episodeRecoveryMessage = durableMessage;
 					mutationAuditBoundary.episodeUnmonitorPhase = phase;
 				},
 				prepare: async (step) => {
@@ -9666,6 +9728,7 @@ export async function executeDirectRemoval(
 							status: "retry_pending",
 							executionToken: null,
 							lastExecutionError:
+								episodeRecoveryMessage ??
 								"Cleanup execution paused because its database run lease was lost.",
 						},
 					})
@@ -10115,6 +10178,7 @@ interface MutationAuditBoundary {
 	episodeUnmonitorPhase?: string | null;
 	/** Persist an authoritative phase before continuing the multi-step mutation. */
 	persistEpisodeUnmonitorPhase?(phase: string): Promise<void>;
+	assertEpisodeOwnership?(): Promise<void>;
 }
 
 async function deleteVerifiedRadarrFile(
@@ -10128,9 +10192,11 @@ async function deleteVerifiedRadarrFile(
 	const step = "radarr_movie_file_delete";
 	await mutationAudit?.prepare(step);
 	await assertVerifiedRadarrFileUnchanged(radarr, arrItemId, expectedTarget, expected);
+	// Only a provider call can have an uncertain outcome. Never credit a
+	// concurrent disappearance to a write rejected by the final guard.
+	await assertMutationAuthority?.({ seriesTransition: "unchanged" });
 	let deleteError: unknown;
 	try {
-		await assertMutationAuthority?.({ seriesTransition: "unchanged" });
 		mutationAudit?.attempted(step);
 		await radarr.movieFile.delete(expected.movieFileId);
 	} catch (error) {
@@ -10281,9 +10347,11 @@ async function deleteVerifiedSonarrFiles(
 	await mutationAudit?.prepare(step);
 	await assertVerifiedSonarrFilesUnchanged(sonarr, arrItemId, expectedTarget, expected);
 
+	// Only a provider call can have an uncertain outcome. Never credit a
+	// concurrent disappearance to a write rejected by the final guard.
+	await assertMutationAuthority?.({ seriesTransition: "unchanged" });
 	let bulkError: unknown;
 	try {
-		await assertMutationAuthority?.({ seriesTransition: "unchanged" });
 		mutationAudit?.attempted(step);
 		await sonarr.episodeFile.bulkDelete(expectedIds);
 	} catch (error) {
@@ -10737,6 +10805,8 @@ async function deleteFromArr(
 					} catch (error) {
 						throw new SonarrEpisodeUnmonitorStartPersistenceError(error);
 					}
+					// The phase write itself may have outlived the run or item claim.
+					await mutationAudit?.assertEpisodeOwnership?.();
 					mutationAudit?.attempted(step);
 					try {
 						await sonarr.episode.setMonitored([safetyPlan.episode.arrEpisodeId], false);

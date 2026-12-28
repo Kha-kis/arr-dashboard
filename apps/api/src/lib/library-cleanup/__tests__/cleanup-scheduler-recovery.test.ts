@@ -50,7 +50,7 @@ describe("library cleanup scheduler recovery", () => {
 				findFirst: vi.fn().mockResolvedValue(null),
 				updateMany: approvalUpdateMany,
 			},
-			libraryCleanupConfig: { findFirst: configFindFirst },
+			libraryCleanupConfig: { findMany: vi.fn().mockResolvedValue([]), findFirst: configFindFirst },
 		};
 		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
@@ -91,7 +91,10 @@ describe("library cleanup scheduler recovery", () => {
 			const scheduler = new CleanupScheduler(
 				{
 					libraryCleanupApproval: client.libraryCleanupApproval,
-					libraryCleanupConfig: { findFirst: configFindFirst },
+					libraryCleanupConfig: {
+						findMany: vi.fn().mockResolvedValue([]),
+						findFirst: configFindFirst,
+					},
 				} as never,
 				{} as never,
 				{} as never,
@@ -123,7 +126,10 @@ describe("library cleanup scheduler recovery", () => {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
 			},
-			libraryCleanupConfig: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
+				findFirst: vi.fn().mockResolvedValue(null),
+			},
 		};
 		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
@@ -148,7 +154,10 @@ describe("library cleanup scheduler recovery", () => {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
 			},
-			libraryCleanupConfig: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
+				findFirst: vi.fn().mockResolvedValue(null),
+			},
 		};
 		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
@@ -183,6 +192,7 @@ describe("library cleanup scheduler recovery", () => {
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
 			},
 			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
 				findFirst: vi.fn().mockResolvedValue({
 					id: "config-1",
 					userId: "user-1",
@@ -289,7 +299,10 @@ describe("library cleanup scheduler recovery", () => {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: approvalUpdateMany,
 			},
-			libraryCleanupConfig: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
+				findFirst: vi.fn().mockResolvedValue(null),
+			},
 		};
 		const log = {
 			debug: vi.fn(),
@@ -374,7 +387,10 @@ describe("library cleanup scheduler recovery", () => {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany,
 			},
-			libraryCleanupConfig: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
+				findFirst: vi.fn().mockResolvedValue(null),
+			},
 		};
 		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
@@ -483,7 +499,10 @@ describe("library cleanup scheduler recovery", () => {
 				findMany: approvalFindMany,
 				updateMany: approvalUpdateMany,
 			},
-			libraryCleanupConfig: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([]),
+				findFirst: vi.fn().mockResolvedValue(null),
+			},
 		};
 		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
@@ -540,7 +559,7 @@ describe("library cleanup scheduler recovery", () => {
 					findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 					updateMany,
 				},
-				libraryCleanupConfig: { findFirst },
+				libraryCleanupConfig: { findMany: vi.fn().mockResolvedValue([]), findFirst },
 			} as never,
 			{} as never,
 			{} as never,
@@ -590,7 +609,7 @@ describe("library cleanup scheduler recovery", () => {
 					findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 					updateMany,
 				},
-				libraryCleanupConfig: { findFirst },
+				libraryCleanupConfig: { findMany: vi.fn().mockResolvedValue([]), findFirst },
 			} as never,
 			{} as never,
 			{} as never,

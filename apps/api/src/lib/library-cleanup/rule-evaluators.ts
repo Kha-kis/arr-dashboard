@@ -1744,15 +1744,23 @@ function evaluateJellyfinWatchCount(
 	return null;
 }
 
+function jellyfinOnDeckValue(item: CacheItemForEval, ctx: EvalContext): boolean | undefined {
+	if (ctx.dryRunJellyfinOnDeck) {
+		const key = itemProviderKey(item);
+		return key === null ? undefined : ctx.dryRunJellyfinOnDeck.get(key);
+	}
+	return lookupJellyfinWatch(item, ctx.jellyfinMap)?.onDeck;
+}
+
 function evaluateJellyfinOnDeck(
 	item: CacheItemForEval,
 	params: JellyfinOnDeckParams,
 	ctx: EvalContext,
 ): string | null {
-	const watch = lookupJellyfinWatch(item, ctx.jellyfinMap);
-	if (!watch) return null;
-	if (params.isDeck && watch.onDeck) return "Item is on Jellyfin Continue Watching";
-	if (!params.isDeck && !watch.onDeck) return "Item is not on Jellyfin Continue Watching";
+	const onDeck = jellyfinOnDeckValue(item, ctx);
+	if (onDeck === undefined) return null;
+	if (params.isDeck && onDeck) return "Item is on Jellyfin Continue Watching";
+	if (!params.isDeck && !onDeck) return "Item is not on Jellyfin Continue Watching";
 	return null;
 }
 
@@ -3024,6 +3032,7 @@ function conditionEvidenceAvailable(
 			}
 			return providerKey !== null && jellyfinWatch !== null;
 		case "jellyfin_on_deck":
+			return providerKey !== null && jellyfinOnDeckValue(item, ctx) !== undefined;
 		case "jellyfin_watched_by":
 			return providerKey !== null && jellyfinWatch !== null;
 		case "jellyfin_last_watched":

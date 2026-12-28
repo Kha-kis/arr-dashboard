@@ -258,6 +258,8 @@ export interface EvalContext {
 	plexSectionTitles?: Set<string>;
 	plexEpisodeMap?: PlexEpisodeMap;
 	jellyfinMap?: JellyfinWatchMap;
+	/** Current, exact per-item Continue Watching facts for configured dry runs only. */
+	dryRunJellyfinOnDeck?: ReadonlyMap<string, boolean>;
 	/** Reuses PlexEpisodeMap shape — same total/watched/seasons structure */
 	jellyfinEpisodeMap?: PlexEpisodeMap;
 	/** Present for cleanup paths; absence preserves legacy display-only evaluation. */

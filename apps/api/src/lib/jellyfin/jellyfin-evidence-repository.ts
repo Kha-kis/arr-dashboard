@@ -6,8 +6,8 @@ import {
 	type ProviderCoverageEvaluation,
 } from "../provider-observation/coverage-receipt.js";
 import { projectProviderObservationStatus } from "../provider-observation/status-projection.js";
-import { createJellyfinDisplayCheckpoint } from "./jellyfin-display-work.js";
 import { measureJellyfinDisplayReadPhase } from "./jellyfin-display-read-timing.js";
+import { createJellyfinDisplayCheckpoint } from "./jellyfin-display-work.js";
 import {
 	isJellyfinEpisodeCatalogCompatible,
 	jellyfinEpisodeCatalogScopesFromReceipt,
@@ -27,6 +27,7 @@ import {
 	type JellyfinEpisodeRowFingerprintInput,
 	type JellyfinLibraryGenerationMetadataV1,
 	type JellyfinLibraryRowFingerprintInput,
+	MAPPED_JELLYFIN_GENERATION_PREFIX,
 } from "./jellyfin-generation-metadata.js";
 
 export const JELLYFIN_EVIDENCE_READ_PAGE_SIZE = 500;
@@ -133,6 +134,11 @@ export type JellyfinEvidencePrisma = {
 		options?: EvidenceTransactionOptions,
 	): Promise<unknown>;
 	serviceInstance: {
+		findMany?(args: {
+			where: { userId: string; enabled: true; service: { in: JellyfinProviderService[] } };
+			select: { id: true; service: true };
+			take: number;
+		}): Promise<Array<{ id: string; service: string }>>;
 		findFirst(args: {
 			where: { id: string; userId: string };
 			select: typeof INSTANCE_SELECT;
@@ -1432,6 +1438,92 @@ export async function validateOwnedJellyfinLibraryDisplaySnapshot(
 		),
 	);
 	return result ? { ...result, mutationAvailable: false, authority: null } : null;
+}
+
+/**
+ * A dry run can ask a narrower question than whether all watch data is
+ * actionable. Keep the answer separate from JellyfinObservationAuthority.
+ * An absent or ambiguously mapped item never means "not on deck".
+ */
+export async function readCurrentJellyfinOnDeckPreview(
+	input: Omit<JellyfinObservationInput, "cacheType" | "mode"> & {
+		connectionGeneration: number;
+		identityGeneration: number;
+	},
+): Promise<ReadonlyMap<string, boolean> | undefined> {
+	const materialized = await runSerializable<JellyfinLibraryDisplaySnapshot | null>(
+		input.prisma,
+		async (tx) => {
+			// Planning may predate an additional enabled media server. Read the
+			// topology and rows from one snapshot before interpreting a missing peer.
+			const sources = await tx.serviceInstance.findMany?.({
+				where: { userId: input.userId, enabled: true, service: { in: ["JELLYFIN", "EMBY"] } },
+				select: { id: true, service: true },
+				take: 2,
+			});
+			if (
+				sources?.length !== 1 ||
+				sources[0]?.id !== input.instanceId ||
+				sources[0].service !== "JELLYFIN"
+			)
+				return null;
+			return materializeOwnedJellyfinLibraryDisplayInTransaction(tx, {
+				instanceId: input.instanceId,
+				userId: input.userId,
+				now: input.now,
+				maxAgeMs: input.maxAgeMs,
+			});
+		},
+		null,
+	);
+	if (!materialized || "observation" in materialized.snapshot) return;
+	const { instance, status } = materialized.snapshot;
+	if (
+		instance.service !== "JELLYFIN" ||
+		!instance.enabled ||
+		instance.connectionGeneration !== input.connectionGeneration ||
+		instance.identityGeneration !== input.identityGeneration ||
+		status.lastAttemptResult !== "success" ||
+		!validDate(status.lastRefreshedAt) ||
+		!validDate(status.lastAttemptAt) ||
+		status.lastAttemptAt.getTime() !== status.lastRefreshedAt.getTime() ||
+		materialized.now.getTime() - status.lastRefreshedAt.getTime() > materialized.maxAgeMs
+	)
+		return;
+
+	const observation = await validateOwnedJellyfinLibraryDisplaySnapshot(materialized);
+	if (
+		!observation?.available ||
+		observation.cacheType !== "jellyfin" ||
+		observation.metadata?.publicationLevel !== "authoritative" ||
+		observation.metadata.completeness !== "complete" ||
+		observation.metadata.coverageReceipt.version !== 2 ||
+		observation.providerStatus.latestAttempt !== "successful" ||
+		// A fully current observation must keep the normal evidence and status.
+		observation.providerStatus.availability !== "partial" ||
+		!observation.generationId?.startsWith(MAPPED_JELLYFIN_GENERATION_PREFIX) ||
+		observation.providerStatus.reasonCodes.some((code) => code !== "coverage-incomplete")
+	)
+		return;
+	for (const domain of ["library-inventory", "mapping", "on-deck"]) {
+		const matching = observation.providerStatus.domains?.filter((entry) => entry.domain === domain);
+		if (
+			matching?.length !== 1 ||
+			matching[0]?.availability !== "current" ||
+			matching[0].evidence !== "complete" ||
+			matching[0].valueSemantics !== "exact" ||
+			matching[0].reasonCodes.length !== 0
+		)
+			return;
+	}
+	const current = new Map<string, boolean>();
+	for (const row of observation.rows) {
+		const key = `${row.mediaType}:${row.tmdbId}`;
+		if (!row.jellyfinId?.trim() || !row.libraryId.trim() || row.tmdbId <= 0 || current.has(key))
+			return;
+		current.set(key, row.onDeck);
+	}
+	return current;
 }
 
 export async function readOwnedJellyfinObservationInTransaction(

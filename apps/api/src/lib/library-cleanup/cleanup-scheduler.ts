@@ -38,6 +38,7 @@ import {
 	CleanupMaintenanceConflictError,
 	withCleanupOperationGuard,
 } from "./cleanup-maintenance-gate.js";
+import { recoverExpiredCleanupRunLeases } from "./cleanup-run-lease.js";
 import {
 	recoverAllPendingTerminalAudits,
 	retryAllPendingMediaServerRescans,
@@ -464,6 +465,16 @@ export class CleanupScheduler {
 				const recoveryNow = new Date();
 				const stuckThreshold = new Date(recoveryNow.getTime() - 60 * 60 * 1000);
 				const staleRunLeaseThreshold = new Date(recoveryNow.getTime() - CLEANUP_RUN_LEASE_MS);
+				// Run even without pending approvals or a scheduled cleanup. Do not
+				// issue a write when the read found no expired token.
+				try {
+					const released = await recoverExpiredCleanupRunLeases(this.prisma, recoveryNow);
+					if (released) this.logger.info({ released }, "Released expired library cleanup leases");
+				} catch (error) {
+					if (error instanceof CleanupMaintenanceConflictError) throw error;
+					this.logger.warn("Expired library cleanup leases could not be reconciled");
+					return;
+				}
 				const recoverableConfigWhere = {
 					OR: [
 						{ runClaimToken: null },

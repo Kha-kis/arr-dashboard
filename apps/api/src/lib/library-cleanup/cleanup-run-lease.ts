@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "../prisma.js";
+import { withExclusiveCleanupOperationGuard } from "./cleanup-maintenance-gate.js";
 import type { CleanupExecutorDeps } from "./types.js";
 
 export const CLEANUP_RUN_LEASE_MS = 2 * 60 * 60 * 1000;
@@ -59,6 +60,42 @@ export async function acquireCleanupRunLease(
 	return claimed ? runClaimToken : null;
 }
 
+/**
+ * A disabled configuration may never get another cleanup run to take over
+ * an expired lease. Provider publishers still require the token to be absent.
+ * Use the same expiry as acquisition, then compare both the token and the
+ * observed heartbeat so a concurrent renewal or replacement wins.
+ */
+export async function recoverExpiredCleanupRunLeases(
+	prisma: CleanupExecutorDeps["prisma"],
+	now: Date,
+): Promise<number> {
+	const threshold = new Date(now.getTime() - CLEANUP_RUN_LEASE_MS);
+	const expired = await prisma.libraryCleanupConfig.findMany({
+		where: { runClaimToken: { not: null }, runClaimedAt: { lt: threshold } },
+		select: { id: true, userId: true, runClaimToken: true, runClaimedAt: true },
+	});
+	if (!expired.length) return 0;
+	// An overdue heartbeat can belong to a paused process that has not
+	// settled its provider request. Exclude other local operations and let
+	// the database compare-and-set reject any intervening heartbeat.
+	// Let an occupied gate abort the whole recovery tick. Continuing to
+	// stale approval recovery could clear a claim still held by that owner.
+	return withExclusiveCleanupOperationGuard(async () => {
+		let released = 0;
+		for (const { id, userId, runClaimToken, runClaimedAt } of expired) {
+			if (!runClaimToken || !runClaimedAt || !(runClaimedAt < threshold)) continue;
+			const matched = await updateCleanupRunClaim(
+				prisma,
+				{ id, userId, runClaimToken, runClaimedAt },
+				{ runClaimToken: null, runClaimedAt: null },
+			);
+			if (matched) released++;
+		}
+		return released;
+	});
+}
+
 export async function releaseCleanupRunLease(
 	prisma: CleanupExecutorDeps["prisma"],
 	userId: string,
@@ -72,16 +109,23 @@ export async function releaseCleanupRunLease(
 	);
 }
 
+interface CleanupExecutionClaim {
+	id: string;
+	status: "executing" | "retry_executing";
+	executionToken: string;
+}
+
 export async function renewCleanupRunLease(
 	prisma: CleanupExecutorDeps["prisma"],
 	userId: string,
 	configId: string,
 	runClaimToken: string,
 	now: Date = new Date(),
+	claim?: CleanupExecutionClaim,
 ): Promise<boolean> {
 	return updateCleanupRunClaim(
 		prisma,
-		{ id: configId, userId, runClaimToken },
+		{ id: configId, userId, runClaimToken, ...(claim ? { approvals: { some: claim } } : {}) },
 		{ runClaimedAt: now },
 	);
 }
@@ -89,7 +133,7 @@ export async function renewCleanupRunLease(
 export interface CleanupRunLease {
 	/** Internal token used to coordinate provider publication with this exact run. */
 	claimToken: string;
-	assertOwnership: () => Promise<void>;
+	assertOwnership: (claim?: CleanupExecutionClaim) => Promise<void>;
 	release: () => Promise<void>;
 }
 
@@ -103,10 +147,12 @@ export async function startCleanupRunLease(
 	if (!runClaimToken) throw new CleanupRunAlreadyInProgressError();
 
 	let runLeaseLost = false;
-	const assertOwnership = async () => {
+	const assertOwnership = async (claim?: CleanupExecutionClaim) => {
 		if (runLeaseLost) throw new CleanupRunLeaseLostError();
 		try {
-			if (!(await renewCleanupRunLease(prisma, userId, configId, runClaimToken))) {
+			if (
+				!(await renewCleanupRunLease(prisma, userId, configId, runClaimToken, new Date(), claim))
+			) {
 				runLeaseLost = true;
 				throw new CleanupRunLeaseLostError();
 			}
