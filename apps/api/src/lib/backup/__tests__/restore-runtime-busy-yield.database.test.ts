@@ -818,6 +818,46 @@ describe("yielded statements retain their original admission and native lifetime
 		},
 	);
 
+	it.each([false, true])(
+		"preserves the busy SELECT when its first recheck finishes late (invalid journal=%s)",
+		async (invalid) => {
+			await withFencedFixture(async ({ runtime, client, writer, observe, losses }) => {
+				let time = performance.now();
+				const clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+				let selects = 0;
+				let probes = 0;
+				try {
+					await runtime.runOperation(async () => {
+						observe((sql) => {
+							if (sql === READ && ++selects === 1) {
+								writer.exec("BEGIN EXCLUSIVE");
+								time += 4950;
+							}
+							if (selects !== 1 || !sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) return;
+							probes++;
+							// Let the very first control read succeed, but finish after the
+							// SELECT deadline. A changed journal must still take precedence.
+							if (invalid) writer.exec("UPDATE RestoreRuntimeControl SET phase='invalid'");
+							writer.exec("COMMIT");
+							time += 65;
+						});
+						const failure = await client.prisma.$queryRawUnsafe(READ).catch((e: unknown) => e);
+						if (invalid) {
+							expect(failure).toMatchObject({ statusCode: 503 });
+							expect(isSqliteReadProofTimeout(failure)).toBe(false);
+						} else expectRawProofTimeout(failure);
+					});
+				} finally {
+					clock.mockRestore();
+					if (writer.inTransaction) writer.exec("ROLLBACK");
+				}
+				expect(selects).toBe(1);
+				expect(probes).toBe(1);
+				expect(losses).toHaveLength(invalid ? 1 : 0);
+			}, "DELETE");
+		},
+	);
+
 	it("refuses prolonged contention without dispatching a late read or losing the client", async () => {
 		await withFencedFixture(async ({ runtime, client, writer, losses, observe }) => {
 			let selects = 0;

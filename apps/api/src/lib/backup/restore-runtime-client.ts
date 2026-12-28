@@ -1037,7 +1037,7 @@ function createGuardedPrismaClient(
 				const statement = async <T>(
 					query: Query,
 					invoke: (copied: Query) => Promise<T>,
-					revalidate: (deadline: number) => Promise<void>,
+					revalidate: SqliteStatementFence["revalidate"],
 					assert: () => void,
 					isClosedTransactionError?: (error: unknown) => boolean,
 					busyRetryMs?: number,
@@ -1057,9 +1057,9 @@ function createGuardedPrismaClient(
 					}
 					const copied = { ...query, args: [...query.args], argTypes: [...query.argTypes] };
 					statementFences.set(copied, {
-						revalidate: async (deadline) => {
+						revalidate: async (deadline, firstBusy) => {
 							assert();
-							await revalidate(deadline);
+							await revalidate(deadline, firstBusy);
 						},
 						assert,
 						isClosedTransactionError,
@@ -1080,13 +1080,13 @@ function createGuardedPrismaClient(
 					sql?: string,
 					isolatedSelect = false,
 					until = Number.POSITIVE_INFINITY,
-					revalidating = false,
+					statementBusy?: Error,
 				) => {
 					const deadline = Math.min(until, performance.now() + 100);
 					const generation = transactionGeneration;
 					// Keep the original driver failure when the remaining budget runs out,
 					// including just after a yield. A changed authority still wins.
-					let firstBusy: Error | undefined;
+					let firstBusy = statementBusy;
 					const assertRetry = () => {
 						context.assertTicket();
 						loan();
@@ -1100,11 +1100,11 @@ function createGuardedPrismaClient(
 							throw new RestoreRuntimeAdmissionError();
 						if (performance.now() >= deadline) {
 							if (!firstBusy) throw new RestoreRuntimeAdmissionError();
-							expiredReadProofs.add(firstBusy);
+							if (isBusyGuardRead(firstBusy)) expiredReadProofs.add(firstBusy);
 							throw firstBusy;
 						}
 					};
-					let retried = revalidating;
+					let retried = statementBusy !== undefined;
 					for (;;) {
 						try {
 							await guard(loan, sql, isolatedSelect, retried ? assertRetry : undefined);
@@ -1276,9 +1276,9 @@ function createGuardedPrismaClient(
 									(copied) => target[property](copied),
 									// The adapter may already be waiting on a busy application
 									// SELECT. Re-prove its original authority within that same deadline.
-									(deadline) =>
+									(deadline, firstBusy) =>
 										select && yielding
-											? guardBeforeRead(loan, query.sql, isolatedSelect, deadline, true)
+											? guardBeforeRead(loan, query.sql, isolatedSelect, deadline, firstBusy)
 											: guard(loan, query.sql),
 									() => {
 										context.assertTicket();
