@@ -58,6 +58,21 @@ const BINDING_COLUMNS = [
 	"operationsDevice",
 	"operationsInode",
 ];
+// Only the installed driver's exact native busy result from a control SELECT.
+// An admission failure, LOCKED or BUSY_SNAPSHOT cannot authorize another probe.
+function isBusyGuardRead(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		error.name === "DriverAdapterError" &&
+		typeof error.cause === "object" &&
+		error.cause !== null &&
+		"kind" in error.cause &&
+		error.cause.kind === "SocketTimeout" &&
+		"originalCode" in error.cause &&
+		error.cause.originalCode === "SQLITE_BUSY"
+	);
+}
+
 const rollbackSql = (sql: string) => /^\s*ROLLBACK\s*;?\s*$/i.test(sql);
 const commitSql = (sql: string) => /^\s*COMMIT\s*;?\s*$/i.test(sql);
 
@@ -1044,7 +1059,47 @@ function createGuardedPrismaClient(
 						statementFences.delete(copied);
 					}
 				};
-				await guard();
+				// Match the runtime's 100 ms read-proof window. Busy is transient in
+				// DELETE mode while a different connection commits. Retry only the
+				// preflight, under the original ticket, before any application SQL.
+				const guardBeforeRead = async (
+					loan: () => void,
+					sql?: string,
+					isolatedSelect = false,
+					until = Number.POSITIVE_INFINITY,
+				) => {
+					const deadline = Math.min(until, performance.now() + 100);
+					const generation = transactionGeneration;
+					const assertRetry = () => {
+						if (
+							performance.now() >= deadline ||
+							closing ||
+							disposePromise ||
+							!native?.open ||
+							native.inTransaction ||
+							generation !== transactionGeneration
+						)
+							throw new RestoreRuntimeAdmissionError();
+					};
+					let retried = false;
+					for (;;) {
+						try {
+							await guard(loan, sql, isolatedSelect, retried ? assertRetry : undefined);
+							if (retried) assertRetry();
+							return;
+						} catch (error) {
+							if (!isBusyGuardRead(error)) throw error;
+							assertRetry();
+							await delay(Math.min(5, Math.max(0, deadline - performance.now())));
+							assertRetry();
+							retried = true;
+						}
+					}
+				};
+				// Only isolated readers have a known purpose at lazy connect.
+				// An ordinary client could be opening for its first write.
+				if (yielding && options?.isolatedReadLane) await guardBeforeRead(context.captureTicket());
+				else await guard();
 				return new Proxy(actual, {
 					get(target, property) {
 						if (property === "dispose") return dispose;
@@ -1165,10 +1220,8 @@ function createGuardedPrismaClient(
 							return async (query: Query) => {
 								if (options?.queueCleanerResultAttempt) throw new RestoreRuntimeAdmissionError();
 								const loan = context.captureTicket();
-								const isolatedSelect =
-									options?.isolatedReadLane === true &&
-									property === "queryRaw" &&
-									/^\s*SELECT\b/i.test(query.sql);
+								const select = property === "queryRaw" && /^\s*SELECT\b/i.test(query.sql);
+								const isolatedSelect = options?.isolatedReadLane === true && select;
 								let generation = transactionGeneration;
 								if (yielding) {
 									const deadline = performance.now() + 5000;
@@ -1183,7 +1236,8 @@ function createGuardedPrismaClient(
 											continue;
 										}
 										generation = transactionGeneration;
-										await guard(loan, query.sql, isolatedSelect);
+										if (select) await guardBeforeRead(loan, query.sql, isolatedSelect, deadline);
+										else await guard(loan, query.sql);
 										if (performance.now() >= deadline) throw new RestoreRuntimeAdmissionError();
 										// An unrelated BEGIN can race the awaited guard. Wait before
 										// first SQL rather than borrowing its transaction or losing work.

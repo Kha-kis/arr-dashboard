@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { MessageChannel, Worker, type WorkerOptions } from "node:worker_threads";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	attachRestoreRuntimeWorker,
 	getRestoreRuntimeClientContext,
@@ -16,9 +16,11 @@ import {
 import {
 	createRuntimePrismaClient,
 	createRuntimeSessionMetadataPrismaClient,
+	withIsolatedRuntimePrismaReadClient,
 } from "../restore-runtime-client.js";
 import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
 
+const READ = "SELECT value FROM BusyProbe WHERE id=1";
 const WRITE = "UPDATE BusyProbe SET value=value+1 WHERE id=1";
 type Message = { category: string; [key: string]: unknown };
 
@@ -353,6 +355,7 @@ type FencedFixture = {
 	handles: Set<Database.Database>;
 	losses: unknown[];
 	attempts(): number;
+	observe(callback: (sql: string) => void): void;
 };
 
 async function withFencedFixture(
@@ -384,12 +387,14 @@ async function withFencedFixture(
 	const prepare = Database.prototype.prepare;
 	let attempts = 0,
 		notifyWrite!: () => void;
+	let observe: ((sql: string) => void) | undefined;
 	const atWrite = new Promise<void>((resolve) => {
 		notifyWrite = resolve;
 	});
 	Database.prototype.prepare = new Proxy(prepare, {
 		apply(target, database: Database.Database, args: [string]) {
 			handles.add(database);
+			if (database !== writer && database.name === path) observe?.(args[0]);
 			const statement: Database.Statement = Reflect.apply(target, database, args);
 			if (database.name === path && args[0] === WRITE) {
 				const execute = statement.run;
@@ -422,6 +427,9 @@ async function withFencedFixture(
 			handles,
 			losses,
 			attempts: () => attempts,
+			observe(callback) {
+				observe = callback;
+			},
 		});
 	} finally {
 		if (writer.inTransaction) writer.exec("ROLLBACK");
@@ -711,14 +719,208 @@ describe("yielded statements retain their original admission and native lifetime
 		});
 	});
 
-	it("a busy guard read refuses without recursive waits or leaking a later transaction's mutex", async () => {
-		await withFencedFixture(async ({ writer, runtime, client, losses, attempts }) => {
+	it.each(["DELETE", "WAL"] as const)(
+		"%s reads survive a brief commit during connection and statement guards",
+		async (journal) => {
+			await withFencedFixture(async ({ runtime, client, writer, losses, observe }) => {
+				for (const path of ["cold isolated", "warm isolated", "ordinary"]) {
+					await runtime.runOperation(async () => {
+						let release: Promise<void> | undefined;
+						let probes = 0;
+						let selects = 0;
+						observe((sql) => {
+							if (sql === READ) selects++;
+							if (!sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) return;
+							probes++;
+							if (release) return;
+							writer.exec("BEGIN EXCLUSIVE");
+							release = delay(1).then(() => {
+								writer.exec("COMMIT");
+							});
+						});
+						try {
+							const result =
+								path === "ordinary"
+									? await client.prisma.$queryRawUnsafe(READ)
+									: await withIsolatedRuntimePrismaReadClient(client.prisma, (reader) =>
+											reader.$queryRawUnsafe(READ),
+										);
+							expect(result).toEqual([{ value: 0 }]);
+							expect(release).toBeDefined();
+							expect(selects).toBe(1);
+							if (journal === "DELETE") expect(probes).toBeGreaterThan(1);
+						} finally {
+							await release;
+						}
+					});
+				}
+				expect(losses).toEqual([]);
+			}, journal);
+		},
+	);
+
+	it("refuses prolonged contention without dispatching a late read or losing the client", async () => {
+		await withFencedFixture(async ({ runtime, client, writer, losses, observe }) => {
+			let selects = 0;
 			await runtime.runOperation(async () => {
+				observe((sql) => {
+					if (sql === READ) selects++;
+				});
+				writer.exec("BEGIN EXCLUSIVE");
+				const started = performance.now();
+				try {
+					await expect(client.prisma.$queryRawUnsafe(READ)).rejects.toMatchObject({
+						statusCode: 503,
+					});
+					expect(performance.now() - started).toBeLessThan(1000);
+				} finally {
+					writer.exec("ROLLBACK");
+				}
+				await delay(10);
+				expect(selects).toBe(0);
+				expect(await client.prisma.$queryRawUnsafe(READ)).toEqual([{ value: 0 }]);
+				expect(selects).toBe(1);
+			});
+			expect(losses).toEqual([]);
+		}, "DELETE");
+	});
+
+	it("rechecks the journal after the binding read was busy", async () => {
+		await withFencedFixture(async ({ runtime, client, writer, losses, observe }) => {
+			let release: Promise<void> | undefined;
+			let selects = 0;
+			await runtime.runOperation(async () => {
+				observe((sql) => {
+					if (sql === READ) selects++;
+					if (release || !sql.endsWith("FROM SqliteRestoreStorageBinding LIMIT 2")) return;
+					writer.exec("BEGIN EXCLUSIVE; UPDATE RestoreRuntimeControl SET phase='invalid'");
+					release = delay(1).then(() => {
+						writer.exec("COMMIT");
+					});
+				});
+				try {
+					await expect(client.prisma.$queryRawUnsafe(READ)).rejects.toBeDefined();
+				} finally {
+					await release;
+				}
+			});
+			expect(release).toBeDefined();
+			expect(selects).toBe(0);
+			expect(losses).toHaveLength(1);
+			await expect(runtime.runOperation(() => true)).rejects.toMatchObject({ statusCode: 503 });
+		}, "DELETE");
+	});
+
+	it("does not dispatch a SELECT if the new guard proof overruns its contention budget", async () => {
+		await withFencedFixture(async ({ runtime, writer, client, observe, losses }) => {
+			const now = performance.now.bind(performance);
+			let jump = 0;
+			const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + jump);
+			let release: Promise<void> | undefined;
+			let selects = 0;
+			try {
+				await runtime.runOperation(async () => {
+					observe((sql) => {
+						if (sql === READ) selects++;
+						if (!sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) return;
+						if (release) {
+							// The second proof started on time but lost its budget in flight.
+							jump = 150;
+							return;
+						}
+						writer.exec("BEGIN EXCLUSIVE");
+						release = delay(1).then(() => {
+							writer.exec("COMMIT");
+						});
+					});
+					await expect(client.prisma.$queryRawUnsafe(READ)).rejects.toMatchObject({
+						statusCode: 503,
+					});
+				});
+			} finally {
+				clock.mockRestore();
+				await release;
+			}
+			expect(jump).toBe(150);
+			expect(selects).toBe(0);
+			expect(losses).toEqual([]);
+			expect(await runtime.runOperation(() => client.prisma.$queryRawUnsafe(READ))).toEqual([
+				{ value: 0 },
+			]);
+		}, "DELETE");
+	});
+
+	it("does not wait on behalf of a cold ordinary writer", async () => {
+		await withFencedFixture(async ({ runtime, writer, observe, attempts, losses }) => {
+			const cold = createRuntimePrismaClient(runtime);
+			let release: Promise<void> | undefined;
+			try {
+				await runtime.runOperation(async () => {
+					observe((sql) => {
+						if (release || !sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) return;
+						writer.exec("BEGIN EXCLUSIVE");
+						release = delay(1).then(() => {
+							writer.exec("COMMIT");
+						});
+					});
+					await expect(cold.prisma.$executeRawUnsafe(WRITE)).rejects.toBeDefined();
+				});
+			} finally {
+				await release;
+				await cold.close();
+			}
+			expect(release).toBeDefined();
+			expect(attempts()).toBe(0);
+			expect(writer.prepare("SELECT * FROM CommitProbe").all()).toEqual([]);
+			expect(losses).toEqual([]);
+		}, "DELETE");
+	});
+
+	it("cannot borrow the next ticket after a busy read guard", async () => {
+		await withFencedFixture(async ({ runtime, writer, client, observe, losses }) => {
+			let probed!: () => void;
+			const entered = new Promise<void>((resolve) => {
+				probed = resolve;
+			});
+			let pending!: Promise<boolean>;
+			let selects = 0;
+			await runtime.runOperation(async () => {
+				writer.exec("BEGIN EXCLUSIVE");
+				observe((sql) => {
+					if (sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) probed();
+					if (sql === READ) selects++;
+				});
+				pending = client.prisma.$queryRawUnsafe(READ).then(
+					() => true,
+					() => false,
+				);
+				await Promise.race([
+					entered,
+					pending.then(() => {
+						throw Error("No guarded read");
+					}),
+				]);
+			});
+			writer.exec("ROLLBACK");
+			expect(await runtime.runOperation(() => pending)).toBe(false);
+			expect(selects).toBe(0);
+			expect(losses).toEqual([]);
+		}, "DELETE");
+	});
+
+	it("a busy guard read refuses without recursive waits or leaking a later transaction's mutex", async () => {
+		await withFencedFixture(async ({ writer, runtime, client, losses, attempts, observe }) => {
+			await runtime.runOperation(async () => {
+				let probes = 0;
+				observe((sql) => {
+					if (sql.endsWith("FROM RestoreRuntimeControl LIMIT 2")) probes++;
+				});
 				writer.exec("BEGIN EXCLUSIVE");
 				const started = performance.now();
 				await expect(client.prisma.$executeRawUnsafe(WRITE)).rejects.toBeDefined();
 				expect(performance.now() - started).toBeLessThan(1000);
 				expect(attempts()).toBe(0);
+				expect(probes).toBe(1);
 				writer.exec("ROLLBACK");
 				await client.prisma.$transaction(async (tx) => {
 					await tx.$executeRawUnsafe(WRITE);
