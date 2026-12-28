@@ -47,6 +47,15 @@ import type { CleanupExecutorDeps, CleanupRunResult } from "./types.js";
 
 const CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 
+function cleanupFailureCode(error: unknown): string {
+	// Prisma messages can contain the query and its values.
+	const code = error instanceof Error && "code" in error ? error.code : undefined;
+	return typeof code === "string" &&
+		/^(?:P\d{4}|SQLITE_(?:BUSY|BUSY_SNAPSHOT|LOCKED|IOERR|FULL|READONLY))$/.test(code)
+		? code
+		: "unknown";
+}
+
 export function buildCleanupNotification(
 	result: CleanupRunResult,
 ): NotificationPayload | undefined {
@@ -426,6 +435,7 @@ export class CleanupScheduler {
 			return;
 		}
 		let notificationOwnerId: string | undefined;
+		let unclaimedOnly = false;
 
 		try {
 			await withCleanupOperationGuard(async () => {
@@ -478,21 +488,13 @@ export class CleanupScheduler {
 				const staleRunLeaseThreshold = new Date(recoveryNow.getTime() - CLEANUP_RUN_LEASE_MS);
 				// Run even without pending approvals or a scheduled cleanup. Do not
 				// issue a write when the read found no expired token.
-				let unclaimedOnly = false;
 				try {
 					const released = await recoverExpiredCleanupRunLeases(this.prisma, recoveryNow);
 					if (released) this.logger.info({ released }, "Released expired library cleanup leases");
 				} catch (error) {
 					if (!(error instanceof CleanupMaintenanceConflictError)) {
-						// Prisma error messages can contain the query and its values.
-						const code = error instanceof Error && "code" in error ? error.code : undefined;
 						this.logger.warn(
-							{
-								code:
-									typeof code === "string" && /^(?:P\d{4}|SQLITE_[A-Z_]+)$/.test(code)
-										? code
-										: "unknown",
-							},
+							{ code: cleanupFailureCode(error) },
 							"Expired library cleanup leases could not be reconciled",
 						);
 						return;
@@ -825,13 +827,21 @@ export class CleanupScheduler {
 				this.logger.debug("Another app process owns the library-cleanup run lease");
 				return;
 			}
-			this.logger.error({ err: error }, "Error checking/running scheduled cleanup");
+			this.logger.error(
+				unclaimedOnly ? { code: cleanupFailureCode(error) } : { err: error },
+				"Error checking/running scheduled cleanup",
+			);
+
+			// No owner during guarded discovery would fan the error out to all subscribers.
+			if (unclaimedOnly && !notificationOwnerId) return;
 
 			await this.sendNotification(
 				{
 					eventType: "SYSTEM_ERROR",
 					title: "Library cleanup failed",
-					body: getErrorMessage(error),
+					body: unclaimedOnly
+						? "The scheduled library cleanup could not finish. Check the server logs."
+						: getErrorMessage(error),
 					url: "/library",
 				},
 				"Failed to send cleanup error notification",

@@ -285,6 +285,67 @@ describe("library cleanup scheduler recovery", () => {
 		}
 	});
 
+	it.each(["approvals", "config", "owned run"] as const)(
+		"never broadcasts a guarded %s failure or discloses query values",
+		async (phase) => {
+			const failure = Object.assign(new Error("private query parameter"), { code: "P2024" });
+			const overdue = {
+				id: "held",
+				userId: "other-owner",
+				runClaimToken: "busy",
+				runClaimedAt: new Date(0),
+			};
+			const config = { id: "due", userId: "owner", nextRunAt: new Date(0), intervalHours: 24 };
+			const prisma = {
+				libraryCleanupConfig: {
+					findMany: vi.fn().mockResolvedValue([overdue]),
+					findFirst:
+						phase === "config"
+							? vi.fn().mockRejectedValue(failure)
+							: vi.fn().mockResolvedValue(config),
+				},
+				libraryCleanupApproval: {
+					findFirst:
+						phase === "approvals"
+							? vi.fn().mockRejectedValue(failure)
+							: vi.fn().mockResolvedValue(null),
+				},
+			};
+			if (phase === "owned run") executorMocks.executeCleanupRun.mockRejectedValueOnce(failure);
+			const log = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+			const notify = vi.fn();
+			const scheduler = new CleanupScheduler(
+				prisma as never,
+				{} as never,
+				{} as never,
+				log as never,
+				notify,
+			);
+			const release = acquireIndependentCleanupOperationGuard();
+			try {
+				await (scheduler as unknown as { checkAndRun: () => Promise<void> }).checkAndRun();
+				if (phase === "owned run") {
+					expect(notify).toHaveBeenCalledExactlyOnceWith(
+						expect.objectContaining({ eventType: "SYSTEM_ERROR" }),
+						"owner",
+					);
+				} else {
+					expect(notify).not.toHaveBeenCalled();
+					expect(executorMocks.executeCleanupRun).not.toHaveBeenCalled();
+				}
+				expect(log.error).toHaveBeenCalledExactlyOnceWith(
+					{ code: "P2024" },
+					"Error checking/running scheduled cleanup",
+				);
+				expect(JSON.stringify([log.error.mock.calls, notify.mock.calls])).not.toContain(
+					"private query parameter",
+				);
+			} finally {
+				release();
+			}
+		},
+	);
+
 	it("distinguishes a failed lease query from a busy operation without logging private values", async () => {
 		const err = Object.assign(new Error("private query parameter"), { code: "P2024" });
 		const findFirst = vi.fn();
