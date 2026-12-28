@@ -6,7 +6,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { MessageChannel, Worker, type WorkerOptions } from "node:worker_threads";
 import Database from "better-sqlite3";
+import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
+import { registerApiErrorHandler } from "../../../server.js";
 import {
 	attachRestoreRuntimeWorker,
 	getRestoreRuntimeClientContext,
@@ -16,6 +18,7 @@ import {
 import {
 	createRuntimePrismaClient,
 	createRuntimeSessionMetadataPrismaClient,
+	isSqliteReadProofTimeout,
 	withIsolatedRuntimePrismaReadClient,
 } from "../restore-runtime-client.js";
 import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
@@ -442,6 +445,14 @@ async function withFencedFixture(
 	}
 }
 
+function expectRawProofTimeout(error: unknown) {
+	expect(error).toMatchObject({
+		code: "P2010",
+		meta: { driverAdapterError: { cause: { originalCode: "SQLITE_BUSY", kind: "SocketTimeout" } } },
+	});
+	expect(isSqliteReadProofTimeout(error)).toBe(true);
+}
+
 describe("yielded statements retain their original admission and native lifetime", () => {
 	it.each([false, true])(
 		"ordinary work waits outside another transaction (commit=%s)",
@@ -789,6 +800,8 @@ describe("yielded statements retain their original admission and native lifetime
 						});
 						const result = client.prisma.$queryRawUnsafe(READ);
 						if (outcome === "release") expect(await result).toEqual([{ value: 0 }]);
+						else if (outcome === "deadline")
+							expectRawProofTimeout(await result.catch((e: unknown) => e));
 						else await expect(result).rejects.toMatchObject({ statusCode: 503 });
 					});
 				} finally {
@@ -815,9 +828,7 @@ describe("yielded statements retain their original admission and native lifetime
 				writer.exec("BEGIN EXCLUSIVE");
 				const started = performance.now();
 				try {
-					await expect(client.prisma.$queryRawUnsafe(READ)).rejects.toMatchObject({
-						statusCode: 503,
-					});
+					expectRawProofTimeout(await client.prisma.$queryRawUnsafe(READ).catch((e: unknown) => e));
 					expect(performance.now() - started).toBeLessThan(1000);
 				} finally {
 					writer.exec("ROLLBACK");
@@ -826,6 +837,63 @@ describe("yielded statements retain their original admission and native lifetime
 				expect(selects).toBe(0);
 				expect(await client.prisma.$queryRawUnsafe(READ)).toEqual([{ value: 0 }]);
 				expect(selects).toBe(1);
+			});
+			expect(losses).toEqual([]);
+		}, "DELETE");
+	});
+
+	it("keeps a service lookup timeout native and maps only proven read requests to 503", async () => {
+		await withFencedFixture(async ({ runtime, client, writer, losses }) => {
+			await runtime.runOperation(async () => {
+				writer.exec("BEGIN EXCLUSIVE");
+				let failure: unknown;
+				try {
+					failure = await client.prisma.serviceInstance
+						.findUnique({ where: { id: "synthetic" }, select: { id: true } })
+						.catch((error: unknown) => error);
+				} finally {
+					writer.exec("ROLLBACK");
+				}
+				expect(failure).toMatchObject({
+					code: "P1008",
+					meta: {
+						driverAdapterError: { cause: { originalCode: "SQLITE_BUSY", kind: "SocketTimeout" } },
+					},
+				});
+				expect(isSqliteReadProofTimeout(failure)).toBe(true);
+				const app = Fastify();
+				try {
+					registerApiErrorHandler(app);
+					app.route({
+						method: ["GET", "POST"],
+						url: "/probe",
+						handler: async () => {
+							throw failure;
+						},
+					});
+					app.get("/unrelated", async () => {
+						throw Object.assign(new Error("private data"), {
+							code: "P1008",
+							meta: {
+								driverAdapterError: {
+									cause: { originalCode: "SQLITE_BUSY", kind: "SocketTimeout" },
+								},
+							},
+						});
+					});
+					const response = await app.inject({ method: "GET", url: "/probe" });
+					expect(response.statusCode).toBe(503);
+					expect(response.json()).toEqual({
+						error: "DatabaseError",
+						message: "Database temporarily unavailable",
+					});
+					expect((await app.inject({ method: "HEAD", url: "/probe" })).statusCode).toBe(503);
+					expect((await app.inject({ method: "POST", url: "/probe" })).statusCode).toBe(500);
+					expect((await app.inject({ method: "GET", url: "/unrelated" })).statusCode).toBe(500);
+				} finally {
+					await app.close();
+				}
+				expect(await client.prisma.$queryRawUnsafe(READ)).toEqual([{ value: 0 }]);
 			});
 			expect(losses).toEqual([]);
 		}, "DELETE");
@@ -859,9 +927,9 @@ describe("yielded statements retain their original admission and native lifetime
 
 	it("does not dispatch a SELECT if the new guard proof overruns its contention budget", async () => {
 		await withFencedFixture(async ({ runtime, writer, client, observe, losses }) => {
-			const now = performance.now.bind(performance);
+			const started = performance.now();
 			let jump = 0;
-			const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + jump);
+			const clock = vi.spyOn(performance, "now").mockImplementation(() => started + jump);
 			let release: Promise<void> | undefined;
 			let selects = 0;
 			try {
@@ -879,9 +947,7 @@ describe("yielded statements retain their original admission and native lifetime
 							writer.exec("COMMIT");
 						});
 					});
-					await expect(client.prisma.$queryRawUnsafe(READ)).rejects.toMatchObject({
-						statusCode: 503,
-					});
+					expectRawProofTimeout(await client.prisma.$queryRawUnsafe(READ).catch((e: unknown) => e));
 				});
 			} finally {
 				clock.mockRestore();

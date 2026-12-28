@@ -60,7 +60,7 @@ const BINDING_COLUMNS = [
 ];
 // Only the installed driver's exact native busy result from a control SELECT.
 // An admission failure, LOCKED or BUSY_SNAPSHOT cannot authorize another probe.
-function isBusyGuardRead(error: unknown): boolean {
+function isBusyGuardRead(error: unknown): error is Error {
 	return (
 		error instanceof Error &&
 		error.name === "DriverAdapterError" &&
@@ -70,6 +70,19 @@ function isBusyGuardRead(error: unknown): boolean {
 		error.cause.kind === "SocketTimeout" &&
 		"originalCode" in error.cause &&
 		error.cause.originalCode === "SQLITE_BUSY"
+	);
+}
+
+// Preserve Prisma's native timeout and metadata for callers such as Queue
+// Cleaner. Only a timeout from this read proof is eligible for HTTP 503.
+const expiredReadProofs = new WeakSet<Error>();
+export function isSqliteReadProofTimeout(error: unknown): boolean {
+	if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+	const driver = error.meta?.driverAdapterError;
+	return (
+		(error.code === "P1008" || error.code === "P2010") &&
+		driver instanceof Error &&
+		expiredReadProofs.has(driver)
 	);
 }
 
@@ -1071,9 +1084,13 @@ function createGuardedPrismaClient(
 				) => {
 					const deadline = Math.min(until, performance.now() + 100);
 					const generation = transactionGeneration;
+					// Keep the original driver failure when the remaining budget runs out,
+					// including just after a yield. A changed authority still wins.
+					let firstBusy: Error | undefined;
 					const assertRetry = () => {
+						context.assertTicket();
+						loan();
 						if (
-							performance.now() >= deadline ||
 							closing ||
 							disposePromise ||
 							!native?.open ||
@@ -1081,6 +1098,11 @@ function createGuardedPrismaClient(
 							generation !== transactionGeneration
 						)
 							throw new RestoreRuntimeAdmissionError();
+						if (performance.now() >= deadline) {
+							if (!firstBusy) throw new RestoreRuntimeAdmissionError();
+							expiredReadProofs.add(firstBusy);
+							throw firstBusy;
+						}
 					};
 					let retried = revalidating;
 					for (;;) {
@@ -1090,6 +1112,7 @@ function createGuardedPrismaClient(
 							return;
 						} catch (error) {
 							if (!isBusyGuardRead(error)) throw error;
+							firstBusy ??= error;
 							assertRetry();
 							await delay(Math.min(5, Math.max(0, deadline - performance.now())));
 							assertRetry();
