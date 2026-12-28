@@ -40,6 +40,7 @@ export const plexDestWriter: DestWriter = {
 			prisma,
 			encryptor,
 			log: plexProviderLogSink,
+			onReadFailure: () => opts.delivery?.readFailed(),
 		});
 		let evidence: Awaited<ReturnType<PlexAuthorityService["readInstanceSelected"]>>;
 		try {
@@ -50,6 +51,7 @@ export const plexDestWriter: DestWriter = {
 				domains: ["membership"],
 			});
 		} catch {
+			opts.delivery?.readFailed();
 			return { matchesFound: 0, labelsApplied: 0, failures: candidates.length };
 		}
 		if (
@@ -94,7 +96,14 @@ export const plexDestWriter: DestWriter = {
 							targetItemId: ratingKey,
 							libraryId: "metadata",
 						};
-						if (await observe()) {
+						let present: boolean;
+						try {
+							present = await observe();
+						} catch (error) {
+							opts.delivery?.readFailed();
+							throw error;
+						}
+						if (present) {
 							confirm ??= await pendingLabelObservations(opts);
 							await confirm(target, observe);
 							return;

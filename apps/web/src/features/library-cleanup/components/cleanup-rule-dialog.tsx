@@ -25,7 +25,7 @@ import {
 	Target,
 	Tv,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 import { type Control, useForm } from "react-hook-form";
 import { PlexQueryEvidenceNotice } from "@/components/presentational/plex-evidence-notice";
 import {
@@ -957,6 +957,11 @@ export function CleanupRuleDialog({
 	);
 	const positiveTautulliOnly =
 		!fieldOptions?.hasTautulli && fieldOptions?.hasTautulliPositiveWatchCount === true;
+	// Defaults belong to the dialog opening or a changed rule/template.
+	// A background query may revoke options without resetting unsaved edits.
+	const initialTautulliOperator = useEffectEvent(() =>
+		positiveTautulliOnly ? "greater_than" : "less_than",
+	);
 	const preserveLegacyTautulliOperator = isEdit || templateHasLegacyTautulliPredicate(templateData);
 
 	// ── Basic fields ────────────────────────────────────────────────
@@ -1121,7 +1126,7 @@ export function CleanupRuleDialog({
 					? (() => {
 							const invalidIds = instanceFilter.filter((id) => {
 								const instance = allServices?.find((candidate) => candidate.id === id);
-								return !instance || instance.service !== "radarr" || !instance.enabled;
+								return instance?.service !== "radarr" || !instance.enabled;
 							});
 							return invalidIds.length > 0
 								? "Every selected IMDb instance must be an enabled Radarr instance. Unknown and disabled selections are preserved until they can be corrected."
@@ -1478,7 +1483,7 @@ export function CleanupRuleDialog({
 			// Tautulli defaults
 			setTautulliLastWatchedOp("older_than");
 			setTautulliLastWatchedDays(90);
-			setTautulliWatchCountOp(positiveTautulliOnly ? "greater_than" : "less_than");
+			setTautulliWatchCountOp(initialTautulliOperator());
 			setTautulliWatchCount(1);
 			setTautulliWatchedByOp("includes_any");
 			setSelectedTautulliUsers([]);
@@ -1586,9 +1591,7 @@ export function CleanupRuleDialog({
 					const p = templateData.parameters ?? {};
 					switch (templateData.ruleType) {
 						case "tautulli_watch_count":
-							setTautulliWatchCountOp(
-								(p.operator as string) ?? (positiveTautulliOnly ? "greater_than" : "less_than"),
-							);
+							setTautulliWatchCountOp((p.operator as string) ?? initialTautulliOperator());
 							setTautulliWatchCount((p.count as number) ?? 1);
 							break;
 						case "staleness_score":
@@ -1615,7 +1618,7 @@ export function CleanupRuleDialog({
 				}
 			}
 		}
-	}, [open, editRule, templateData, positiveTautulliOnly, resetSize]);
+	}, [open, editRule, templateData, resetSize]);
 
 	// ── Build parameters (delegates to extracted pure function) ─────
 	const buildParamsState: Omit<BuildParamsState, "sizeOp" | "sizeGb"> = {

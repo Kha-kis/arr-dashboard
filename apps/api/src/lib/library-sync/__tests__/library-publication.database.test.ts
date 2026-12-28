@@ -12,6 +12,10 @@ import { SqliteSchemaFixture } from "../../__tests__/sqlite-schema-fixture.js";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
 import { createArrServiceFingerprint } from "../../arr/service-fingerprint.js";
 import * as runtime from "../../backup/restore-runtime-client.js";
+import {
+	JellyfinMutationRepository,
+	recoverLabelSyncMutationAttempts,
+} from "../../label-sync/jellyfin-mutation-repository.js";
 import { registerLabelSyncMutationAdmission } from "../../label-sync/mutation-admission.js";
 import { triggerLabelSyncForItem } from "../../label-sync/trigger-for-item.js";
 import { buildSeriesItem } from "../../library/series-normalizer.js";
@@ -227,6 +231,59 @@ async function fixture(target = 1, tagChange = true) {
 
 const previous = { old: 101, newer: 0, prior: true, busy: false, failed: true };
 const current = { old: 0, newer: 101, prior: false, busy: false, failed: false };
+it.each([
+	["3.50.4", "json_each"],
+	["3.51.0", "jsonb_each"],
+])("uses SQLite %s projection %s for the same atomic publication", async (version, iterator) => {
+	const f = await fixture();
+	const transaction = runtime.withIsolatedRuntimePrismaTransaction;
+	const projections: string[] = [];
+	let probes = 0;
+	// Change just the version result. Both UPDATE statements must execute
+	// on the real, isolated SQLite transaction with real data.
+	const branch = vi
+		.spyOn(runtime, "withIsolatedRuntimePrismaTransaction")
+		.mockImplementationOnce((prisma, operation, options) =>
+			transaction(
+				prisma,
+				async (tx) => {
+					const wrapped = new Proxy(tx, {
+						get(target, key) {
+							if (key === "$queryRaw")
+								return (query: TemplateStringsArray, ...parameters: unknown[]) => {
+									if (query[0] === "SELECT sqlite_version() AS version") {
+										probes++;
+										return Promise.resolve([{ version }]);
+									}
+									return target.$queryRaw(query, ...parameters);
+								};
+							if (key === "$executeRaw")
+								return (
+									query: Parameters<typeof target.$executeRaw>[0],
+									...parameters: unknown[]
+								) => {
+									if ("sql" in query && query.sql.includes('UPDATE "library_cache"'))
+										projections.push(query.sql);
+									return target.$executeRaw(query, ...parameters);
+								};
+							return Reflect.get(target, key);
+						},
+					});
+					return operation(wrapped);
+				},
+				options,
+			),
+		);
+	try {
+		expect((await f.run())?.success).toBe(true);
+		expect(await f.observe()).toEqual(current);
+		expect(probes).toBe(1);
+		expect(projections).toHaveLength(1);
+		expect(projections[0]).toContain(`FROM ${iterator}(?)`);
+	} finally {
+		branch.mockRestore();
+	}
+});
 it.each([99, 100, 101])(
 	"keeps the previous publication until the array ends at %i",
 	async (stop) => {
@@ -1180,12 +1237,18 @@ it.each([
 	"reservation-lost-response",
 	"monitor-conflicts",
 	"late-timeout",
+	"late-refusal",
+	"stopped-after-reserve",
+	"stopped-repoint",
+	"stopped-busy",
 	"two-destinations",
 ])(
 	"reconciles a real destination ledger after %s without inferring permission from fresh absence",
 	async (fault) => {
 		const f = await fixture();
-		const recoverable = !["lost-cleanup", "lost-put", "lost-create"].includes(fault);
+		const recoverable = !["lost-cleanup", "lost-put", "lost-create", "stopped-repoint"].includes(
+			fault,
+		);
 		const missingTag = ["witness-timeout", "created-before-timeout", "lost-create"].includes(fault);
 		const early = [
 			"witness-timeout",
@@ -1356,6 +1419,7 @@ it.each([
 			const offered =
 				typeof args?.data.data === "string" &&
 				JSON.parse(args.data.data)._arrDashboardLabels?.pending[0]?.offered;
+			if (fault.startsWith("stopped-") && lost) throw new Error("source worker no longer running");
 			const reserving = offered?.length > 0 && !lost && reads >= 2;
 			if (reserving && fault === "monitor-conflicts" && conflicts < 2) {
 				const previous = await f.db.libraryCache.findUniqueOrThrow({ where: { id: "prior-1" } });
@@ -1379,6 +1443,11 @@ it.each([
 				lost = true;
 				throw new Error("lost acknowledgement of committed reservation");
 			}
+			if (reserving && fault.startsWith("stopped-")) lost = true;
+			if (reserving && fault === "late-refusal") {
+				lost = true;
+				vi.spyOn(f.db.labelSyncRule, "findFirst").mockResolvedValueOnce(null);
+			}
 			if (reserving && (fault === "late-timeout" || second)) {
 				lost = true;
 				vi.spyOn(f.db.labelSyncRule, "findFirst").mockRejectedValueOnce(
@@ -1387,9 +1456,31 @@ it.each([
 			}
 			return result;
 		});
+		// Model a process departure between the durable source reservation
+		// and the final send authorization. Do not execute normal cleanup.
+		const crash = fault.startsWith("stopped-");
+		const interrupt = crash
+			? vi
+					.spyOn(JellyfinMutationRepository.prototype, "startIfCurrent")
+					.mockImplementationOnce(async function (this: JellyfinMutationRepository, input, check) {
+						await this.markSending(input);
+						if (await check()) throw new Error("worker departed");
+						return false;
+					})
+			: undefined;
 		try {
 			await f.run();
 			patch.mockRestore();
+			if (crash) {
+				expect(interrupt).toHaveBeenCalledOnce();
+				expect(put).not.toHaveBeenCalled();
+				const prior = await f.db.libraryCache.findUniqueOrThrow({ where: { id: "prior-1" } });
+				const data = JSON.parse(prior.data);
+				expect(data._arrDashboardLabels.pending[0].offered).toHaveLength(1);
+				expect(data._arrDashboardLabels.pending[0].phase).toBe("dispatching");
+				await f.db.$disconnect();
+				expect(await recoverLabelSyncMutationAttempts(f.db)).toBe(1);
+			}
 			const attempts = await f.db.labelSyncMutationAttempt.findMany();
 			expect(attempts).toHaveLength(early ? 0 : second ? 2 : 1);
 			if (second) {
@@ -1401,7 +1492,7 @@ it.each([
 				expect(put).not.toHaveBeenCalled();
 				if (!early)
 					expect(attempts[0]?.status).toBe(fault === "lost-create" ? "unknown" : "verified");
-			} else if (recoverable) {
+			} else if (recoverable || crash) {
 				if (fault === "monitor-conflicts") expect(conflicts).toBe(2);
 				expect(attempts.find((a) => a.ruleId === "rule")?.sendAttemptCount).toBe(0);
 				expect(put).not.toHaveBeenCalled();
@@ -1411,9 +1502,27 @@ it.each([
 				expect(put).toHaveBeenCalledOnce();
 				live.tags = []; // operator removed it before the next collection
 			}
+			if (fault === "stopped-repoint") {
+				await f.db.serviceInstance.update({
+					where: { id: "dest" },
+					data: { baseUrl: "https://replacement.invalid" },
+				});
+			}
+			if (fault === "stopped-busy") {
+				const row = attempts[0]!;
+				await f.db.labelSyncMutationAttempt.createMany({
+					data: Array.from({ length: 32 }, (_, i) => ({
+						...row,
+						id: `prior-${i}`,
+						completedAt: new Date(row.completedAt!.getTime() + 1 + i),
+					})),
+				});
+			}
 			await f.db.$disconnect();
 			for (let i = 0; i < 2; i++) expect((await f.run())?.success).toBe(true);
-			expect(put).toHaveBeenCalledTimes(fault === "lost-create" ? 0 : 1);
+			expect(put).toHaveBeenCalledTimes(
+				fault === "lost-create" || fault === "stopped-repoint" ? 0 : 1,
+			);
 			expect(createTag).toHaveBeenCalledTimes(missingTag ? 1 : 0);
 			if (wildcard) {
 				expect(put).toHaveBeenCalledWith(
@@ -1434,6 +1543,7 @@ it.each([
 			} else if (recoverable) expect(cursor.pending).toHaveLength(0);
 			else expect(cursor.pending[0]?.phase).toEqual("held");
 		} finally {
+			interrupt?.mockRestore();
 			patch.mockRestore();
 			trigger.mockImplementation(original);
 			unregister();

@@ -76,6 +76,8 @@ async function intent(opts: DestWriterOpts, target: Target): Promise<MutationCla
 		intentFingerprint: hash([
 			provider,
 			dest.id,
+			dest.baseUrl,
+			dest.expectedIdentity,
 			target.mediaType,
 			target.tmdbId,
 			target.libraryId,
@@ -97,7 +99,8 @@ async function intent(opts: DestWriterOpts, target: Target): Promise<MutationCla
 
 /** A positive, read-only follow-up can settle a lost response. Load active
  * keys once per rule, not once per already-labelled library row. Never use a
- * new generation, an imported claim, or a negative read to authorize a retry. */
+ * changed generation or a negative read to release a hold. Reconciliation
+ * of an imported record observes the desired state without authorizing a send. */
 export async function pendingLabelObservations(opts: DestWriterOpts) {
 	const { prisma, rule } = opts;
 	const pending = await prisma.labelSyncMutationAttempt.findMany({
@@ -105,7 +108,7 @@ export async function pendingLabelObservations(opts: DestWriterOpts) {
 			userId: rule.userId,
 			ruleId: rule.id,
 			destinationInstanceId: rule.destInstanceId,
-			status: "unknown",
+			status: { in: ["unknown", "restored-held"] },
 			claimToken: null,
 		},
 		select: {
@@ -139,7 +142,8 @@ export async function pendingLabelObservations(opts: DestWriterOpts) {
 			!previous ||
 			previous.connectionGeneration !== input.connectionGeneration ||
 			previous.identityGeneration !== input.identityGeneration ||
-			previous.intentFingerprint !== input.intentFingerprint ||
+			(previous.intentFingerprint !== input.intentFingerprint &&
+				previous.intentFingerprint !== `native-v1:${input.intentFingerprint}:pending`) ||
 			previous.ruleFingerprint !== input.ruleFingerprint
 		)
 			return;
@@ -157,13 +161,14 @@ export async function pendingLabelObservations(opts: DestWriterOpts) {
 		let verified = false;
 		try {
 			verified =
-				v.status === "unknown" &&
+				(v.status === "unknown" || v.status === "restored-held") &&
 				v.provider === input.provider &&
 				v.connectionGeneration === input.connectionGeneration &&
 				v.identityGeneration === input.identityGeneration &&
 				v.targetItemId === target.targetItemId &&
 				v.libraryId === target.libraryId &&
-				v.intentFingerprint === input.intentFingerprint &&
+				v.intentFingerprint === previous.intentFingerprint &&
+				(v.status === "restored-held" || v.intentFingerprint === input.intentFingerprint) &&
 				v.ruleFingerprint === input.ruleFingerprint &&
 				(await current(opts)) &&
 				(await positive()) &&
@@ -201,10 +206,11 @@ export async function guardedLabelWrite<T>(
 	const { prisma, rule, destInstance: dest } = opts;
 	const { provider } = input;
 	const repository = new JellyfinMutationRepository(prisma);
+	const pending = { ...input, intentFingerprint: `native-v1:${input.intentFingerprint}:pending` };
 	const claim =
 		provider === "plex"
-			? await repository.claimPhysicalTarget(input, dest.expectedIdentity ?? "")
-			: await repository.claim(input);
+			? await repository.claimPhysicalTarget(pending, dest.expectedIdentity ?? "")
+			: await repository.claim(pending);
 	if (claim.kind !== "acquired") throw new Error("Label write is pending reconciliation");
 	const envelope = {
 		id: claim.id,
@@ -232,15 +238,28 @@ export async function guardedLabelWrite<T>(
 			if (stillRequired && !(await stillRequired())) return "target_changed";
 			if (!(await current(opts))) return false;
 			if (!opts.delivery) return true;
-			const reserved = await opts.delivery.reserve(rule.id, target.targetItemId, (undo) => {
-				undoOffer = undo;
-			});
+			const reserved = await opts.delivery.reserve(
+				rule.id,
+				target.targetItemId,
+				(undo) => {
+					undoOffer = undo;
+				},
+				claim.id,
+			);
 			return reserved && (await current(opts));
 		},
-		() => {
-			if (undoOffer) undoOffer();
-			opts.delivery?.readFailed();
+		(readFailed) => {
+			undoOffer?.();
+			if (readFailed || undoOffer) opts.delivery?.readFailed();
 		},
+		// No remote reads follow the durable permission. Check the origin
+		// again because a source can be replaced while the bind commits.
+		async () =>
+			(await repository.bindNativeSend(
+				{ ...envelope, sendAttemptCount: 0 },
+				provider,
+				input.intentFingerprint,
+			)) && (await current(opts)),
 	);
 	if (!allowed) throw new Error("Label claim superseded or no longer required");
 	const sending = { ...envelope, sendAttemptCount: 1 };

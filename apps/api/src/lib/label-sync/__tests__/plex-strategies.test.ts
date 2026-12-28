@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
 	loadInstanceSelectedEvidence: vi.fn(),
 	updateMetadataTags: vi.fn(),
 	createPlexClient: vi.fn(),
+	observeFirst: vi.fn(),
 }));
 
 vi.mock("../../plex/plex-authority-service.js", () => ({
@@ -29,6 +30,7 @@ vi.mock("../../plex/plex-authority-service.js", () => ({
 		async mutateMetadataTag(input: {
 			target: { tmdbId: number; mediaType: string };
 			expectedRatingKey: string;
+			writeLabel: (send: () => Promise<void>, observe: () => Promise<boolean>) => Promise<void>;
 			type: string;
 			action: string;
 			name: string;
@@ -67,6 +69,10 @@ vi.mock("../../plex/plex-authority-service.js", () => ({
 				current.identityGeneration !== this.lastEvidence?.identityGeneration
 			) {
 				return { ok: false, reasonCode: "connection_generation_mismatch" };
+			}
+			if (mocks.observeFirst.getMockImplementation()) {
+				await input.writeLabel(mocks.updateMetadataTags, mocks.observeFirst);
+				return { ok: true };
 			}
 			await mocks.updateMetadataTags(input.expectedRatingKey, input.type, input.action, input.name);
 			return { ok: true };
@@ -188,6 +194,7 @@ function destinationPrisma(): DestWriterOpts["prisma"] {
 
 describe("Plex label-sync evidence boundary", () => {
 	beforeEach(() => {
+		mocks.observeFirst.mockReset();
 		mocks.loadInstanceSelectedEvidence.mockReset();
 		mocks.updateMetadataTags.mockReset().mockResolvedValue(undefined);
 		mocks.createPlexClient.mockReset().mockReturnValue({
@@ -692,6 +699,34 @@ describe("Plex label-sync evidence boundary", () => {
 		expect(mocks.updateMetadataTags).toHaveBeenCalledWith("123", "label", "add", "Family");
 	});
 
+	it("keeps the Library transition eligible when the first live Plex read fails", async () => {
+		const row = {
+			tmdbId: 42,
+			mediaType: "movie",
+			title: "Target",
+			ratingKey: "123",
+			thumb: "/library/metadata/123/thumb/1",
+		};
+		mocks.loadInstanceSelectedEvidence.mockResolvedValue(authoritativeEvidence([row]));
+		mocks.observeFirst.mockRejectedValue(new Error("unavailable"));
+		const readFailed = vi.fn(),
+			reserve = vi.fn(async () => true);
+		const result = await plexDestWriter.applyLabels({
+			rule,
+			destInstance: { ...instance, id: "plex-dest" } as DestWriterOpts["destInstance"],
+			candidates: [{ tmdbId: 42, mediaType: "movie", title: "Target" }],
+			prisma: destinationPrisma(),
+			arrClientFactory: {} as DestWriterOpts["arrClientFactory"],
+			encryptor: {} as DestWriterOpts["encryptor"],
+			log,
+			delivery: { readFailed, reserve },
+		});
+		expect(result.failures).toBe(1);
+		expect(mocks.observeFirst).toHaveBeenCalledOnce();
+		expect(readFailed).toHaveBeenCalledOnce();
+		expect(reserve).not.toHaveBeenCalled();
+		expect(mocks.updateMetadataTags).not.toHaveBeenCalled();
+	});
 	it("deduplicates repeated observations of one parity-safe cached key", async () => {
 		const row = {
 			tmdbId: 42,

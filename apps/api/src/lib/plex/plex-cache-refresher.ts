@@ -55,6 +55,7 @@ import {
 	PLEX_CANONICALIZATION_VERSION,
 } from "./plex-canonical-projection.js";
 import {
+	isPlexReadInterruption,
 	PlexClient,
 	type PlexCompletePageResult,
 	type PlexLibraryItem,
@@ -989,24 +990,37 @@ class CanonicalCollectionRejected extends Error {
 /** Collection-local diagnostic channel, deliberately absent from collection results. */
 type PlexCollectionDiagnosticContext = { rejection?: PlexInnerCollectionRejection };
 
-async function loadPublicationSettlementProbe(client: PlexClient): Promise<{
+async function loadPublicationSettlementProbe(
+	client: PlexClient,
+	onReadFailure?: () => void,
+): Promise<{
 	all: PlexSettlementLibrary[];
 	supported: PlexGenerationSectionV3[];
 }> {
-	const [activities, sections] = await Promise.all([
-		client.getActivities({ uncached: true }).catch((error) => {
-			throw new CanonicalCollectionRejected(
-				error instanceof UpstreamValidationError
-					? "activity-schema-invalid"
-					: "activity-read-failed",
-			);
-		}),
-		client.getLibrarySettlementSections({ uncached: true }).catch((error) => {
-			throw new CanonicalCollectionRejected(
-				error instanceof UpstreamValidationError ? "section-schema-invalid" : "section-read-failed",
-			);
-		}),
+	// Drain both GETs before deciding. A malformed sibling is not a transient
+	// read failure, regardless of which response arrived first.
+	const [activity, section] = await Promise.allSettled([
+		client.getActivities({ uncached: true }),
+		client.getLibrarySettlementSections({ uncached: true }),
 	]);
+	if (activity.status === "rejected" || section.status === "rejected") {
+		if (
+			(activity.status === "fulfilled" || isPlexReadInterruption(activity.reason)) &&
+			(section.status === "fulfilled" || isPlexReadInterruption(section.reason))
+		)
+			onReadFailure?.();
+		if (activity.status === "rejected" && activity.reason instanceof UpstreamValidationError) {
+			throw new CanonicalCollectionRejected("activity-schema-invalid");
+		}
+		if (section.status === "rejected" && section.reason instanceof UpstreamValidationError) {
+			throw new CanonicalCollectionRejected("section-schema-invalid");
+		}
+		throw new CanonicalCollectionRejected(
+			activity.status === "rejected" ? "activity-read-failed" : "section-read-failed",
+		);
+	}
+	const activities = activity.value;
+	const sections = section.value;
 	const supportedSectionKeys = sections
 		.filter(
 			(section) =>
@@ -1040,6 +1054,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 	options: {
 		attemptStartedAt?: Date;
 		beginTerminalCollection?: () => void;
+		onReadFailure?: () => void;
 		collectionId?: PlexReadContext["collectionId"];
 	} = {},
 ): Promise<PlexCacheCollectionResult> {
@@ -1061,7 +1076,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 	};
 	try {
 		const collectionOptions = { ...options, attemptStartedAt, diagnostics };
-		const startObservation = await loadPublicationSettlementProbe(client);
+		const startObservation = await loadPublicationSettlementProbe(client, options.onReadFailure);
 		stage = "preliminary-collection";
 		const preliminary = await collectPlexCacheLiveEvidence(
 			client,
@@ -1075,7 +1090,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 		}
 
 		stage = "end-probe";
-		const endObservation = await loadPublicationSettlementProbe(client);
+		const endObservation = await loadPublicationSettlementProbe(client, options.onReadFailure);
 		if (
 			settlementSectionIdentity(endObservation.supported) !==
 			settlementSectionIdentity(startObservation.supported)
@@ -1087,7 +1102,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 		}
 
 		stage = "final-probe";
-		const finalObservation = await loadPublicationSettlementProbe(client);
+		const finalObservation = await loadPublicationSettlementProbe(client, options.onReadFailure);
 		if (
 			settlementSectionIdentity(finalObservation.supported) !==
 			settlementSectionIdentity(endObservation.supported)
@@ -1098,7 +1113,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 			);
 		}
 		stage = "terminal-probe";
-		const terminalObservation = await loadPublicationSettlementProbe(client);
+		const terminalObservation = await loadPublicationSettlementProbe(client, options.onReadFailure);
 		if (
 			settlementSectionIdentity(terminalObservation.supported) !==
 			settlementSectionIdentity(finalObservation.supported)
@@ -1156,7 +1171,10 @@ export async function collectSettledPlexCacheLiveEvidence(
 		}
 
 		stage = "terminal-post-probe";
-		const terminalPostObservation = await loadPublicationSettlementProbe(client);
+		const terminalPostObservation = await loadPublicationSettlementProbe(
+			client,
+			options.onReadFailure,
+		);
 		if (
 			settlementSectionIdentity(terminalPostObservation.supported) !==
 			settlementSectionIdentity(terminalObservation.supported)
@@ -1249,11 +1267,28 @@ export async function collectPlexCacheLiveEvidence(
 	log: FastifyBaseLogger,
 	options: {
 		preserveProviderDuplicates?: boolean;
+		onReadFailure?: () => void;
 		attemptStartedAt?: Date;
 		settlementSections?: PlexSettlementLibrary[];
 		diagnostics?: PlexCollectionDiagnosticContext;
 	} = {},
 ): Promise<PlexCacheCollectionResult> {
+	// Only the GET boundary knows whether the catalog was unavailable.
+	// Missing coverage and a changed section or entity also increment errors.
+	const readCatalog = async <T>(read: () => Promise<T>) => {
+		try {
+			return await read();
+		} catch (error) {
+			if (isPlexReadInterruption(error)) options.onReadFailure?.();
+			throw error;
+		}
+	};
+	const readItems = (key: string) =>
+		readCatalog(() =>
+			options.onReadFailure
+				? client.getLibraryItemsWithCoverage(key, options.onReadFailure)
+				: client.getLibraryItemsWithCoverage(key),
+		);
 	const upserted = 0;
 	let errors = 0;
 	let complete = true;
@@ -1329,7 +1364,8 @@ export async function collectPlexCacheLiveEvidence(
 		// Videos sections report a movie/show type but use a "no metadata" agent,
 		// so they are excluded from the cleanup-authority domain rather than
 		// poisoning completeness for supported media.
-		const sections = options.settlementSections ?? (await client.getLibrarySections());
+		const sections =
+			options.settlementSections ?? (await readCatalog(() => client.getLibrarySections()));
 		const mediaLibs = sections.filter(
 			(s) => (s.type === "movie" || s.type === "show") && !isPersonalMediaSection(s),
 		);
@@ -1382,7 +1418,7 @@ export async function collectPlexCacheLiveEvidence(
 		for (const lib of inventorySections) {
 			let pageResult: PlexCompletePageResult<PlexLibraryItem>;
 			try {
-				pageResult = await client.getLibraryItemsWithCoverage(lib.key);
+				pageResult = await readItems(lib.key);
 				const unit = createCoverageUnit(`section:${lib.key}`, pageResult);
 				coverageUnits.push(unit);
 				if (pageResult.reason !== null) {
@@ -1970,7 +2006,7 @@ export async function collectPlexCacheLiveEvidence(
 
 		if (errors === 0 || incompleteReasons.onDeckFetchFailures !== undefined) {
 			innerStage = "section-verification";
-			const latestSections = await client.getLibrarySections();
+			const latestSections = await readCatalog(() => client.getLibrarySections());
 			const latestMediaLibs = latestSections.filter(
 				(section) =>
 					(section.type === "movie" || section.type === "show") && !isPersonalMediaSection(section),
@@ -1984,7 +2020,7 @@ export async function collectPlexCacheLiveEvidence(
 			const latestLibraryInventorySignature: string[] = [];
 			innerStage = "inventory-verification";
 			for (const lib of latestMediaLibs) {
-				const pageResult = await client.getLibraryItemsWithCoverage(lib.key);
+				const pageResult = await readItems(lib.key);
 				if (pageResult.reason !== null) {
 					throw new Error("Plex library coverage changed before cache publication");
 				}

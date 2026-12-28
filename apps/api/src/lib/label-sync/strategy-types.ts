@@ -72,6 +72,7 @@ export interface LibraryLabelDelivery {
 		ruleId: string,
 		targetItemId: string,
 		onRetired: (undo: () => void) => void,
+		attemptId?: string,
 	): Promise<boolean>;
 	readFailed(): void;
 }

@@ -75,6 +75,7 @@ export async function executeJellyfinMutations(
 	try {
 		authority = await readCurrentAuthority(opts.prisma, opts.rule, opts.destInstance.id);
 	} catch {
+		opts.delivery?.readFailed();
 		return { matchesFound: 0, labelsApplied: 0, failures: opts.candidates.length };
 	}
 	if (!authority) return { matchesFound: 0, labelsApplied: 0, failures: opts.candidates.length };
@@ -85,6 +86,7 @@ export async function executeJellyfinMutations(
 			instanceId: authority.id,
 		});
 	} catch {
+		opts.delivery?.readFailed();
 		return { matchesFound: 0, labelsApplied: 0, failures: opts.candidates.length };
 	}
 	const index = createJellyfinMutationTargetIndex(initialCatalog);
@@ -467,9 +469,9 @@ async function executeOne(input: {
 						isLabelSyncMutationAdmitted(prisma)
 					);
 				},
-				() => {
+				(readFailed) => {
 					undoOffer?.();
-					input.delivery?.readFailed();
+					if (readFailed || undoOffer) input.delivery?.readFailed();
 				},
 			))
 		)

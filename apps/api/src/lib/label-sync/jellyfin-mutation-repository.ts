@@ -20,6 +20,7 @@ import { arrLabelWritePending } from "./label-target-fence.js";
 
 const MAX_TEXT = 512;
 const MAX_FINGERPRINT = 256;
+const PENDING_NATIVE = /^native-v1:[0-9a-f]{64}:pending$/;
 const PENDING_JELLYFIN_UNION = /^union-v1:[0-9a-f]{64}:pending$/;
 const MAX_TAG = 256;
 const MAX_INT = 2_147_483_647;
@@ -817,19 +818,54 @@ export class JellyfinMutationRepository {
 		);
 	}
 
+	/** The pending intent is never a transport permit. Only the exact holder
+	 * can convert it to the observed native intent, after all external reads. */
+	async bindNativeSend(
+		input: Parameters<JellyfinMutationRepository["markSending"]>[0],
+		provider: LabelSyncMutationProvider,
+		intent: string,
+	): Promise<boolean> {
+		if (
+			(provider !== "sonarr" && provider !== "radarr" && provider !== "plex") ||
+			!/^[0-9a-f]{64}$/.test(intent)
+		)
+			return false;
+		return this.transaction(async (tx) =>
+			this.cas(
+				tx,
+				{
+					...this.identityWhere(input),
+					provider,
+					claimToken: text(input.claimToken),
+					status: "sending",
+					sendAttemptCount: 1,
+					reconcileAttemptCount: 0,
+					requestStartedAt: { not: null },
+					completedAt: null,
+					intentFingerprint: `native-v1:${intent}:pending`,
+				},
+				{ intentFingerprint: intent },
+			),
+		);
+	}
+
 	/** The token stays private until the final read completes. Only this
 	 * invocation can prove it has not returned authority to the caller yet.
 	 * A crash, lost commit or stale token still goes through normal recovery. */
 	async startIfCurrent(
 		input: Parameters<JellyfinMutationRepository["markSending"]>[0],
 		check: () => Promise<boolean | "target_changed">,
-		onReadFailure?: () => void,
+		onRetired?: (readFailed: boolean) => void,
+		finalize?: () => Promise<boolean>,
 	): Promise<boolean> {
 		const result = await this.markSending(input);
 		if (result.kind !== "applied") return false;
 		let current: boolean | "target_changed" | undefined;
 		try {
-			current = await check();
+			const eligible = await check();
+			// Do not publish the result until the entire callback has returned.
+			// Even a lost final CAS acknowledgement cannot have sent the request.
+			current = eligible === true && finalize ? await finalize() : eligible;
 		} catch {
 			// No transport authority escaped this method.
 		}
@@ -862,7 +898,7 @@ export class JellyfinMutationRepository {
 				},
 			),
 		);
-		if (retired && current === undefined) onReadFailure?.();
+		if (retired) onRetired?.(current === undefined);
 		return false;
 	}
 
@@ -1616,13 +1652,16 @@ export async function recoverLabelSyncMutationAttempts(
 				const parsedRows = rows.map(validateRecoveryRow);
 				let changed = 0;
 				for (const parsed of parsedRows) {
-					// The Jellyfin sender must replace this exact marker under
-					// the same token before reserving or calling the provider.
-					// A bound digest, legacy intent or other provider is uncertain.
+					// Only these provider-specific, unbound tokens prove the worker
+					// stopped before transport. Legacy and finalized intents stay held.
 					const beforeBinding =
 						parsed.status === "sending" &&
-						parsed.provider === "jellyfin" &&
-						PENDING_JELLYFIN_UNION.test(parsed.intentFingerprint);
+						((parsed.provider === "jellyfin" &&
+							PENDING_JELLYFIN_UNION.test(parsed.intentFingerprint)) ||
+							((parsed.provider === "sonarr" ||
+								parsed.provider === "radarr" ||
+								parsed.provider === "plex") &&
+								PENDING_NATIVE.test(parsed.intentFingerprint)));
 					if (parsed.status === "claimed" || beforeBinding) {
 						const result = await tx.labelSyncMutationAttempt.updateMany({
 							where: recoveryWhere(parsed),

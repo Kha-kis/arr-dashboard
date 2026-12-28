@@ -109,7 +109,7 @@ export const restoreBackupFromFileRequestSchema = z.strictObject({
 export type RestoreBackupFromFileRequest = z.infer<typeof restoreBackupFromFileRequestSchema>;
 
 // Backup structure (internal, not exposed via API)
-export type BackupFormatVersion = "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5" | "1.6";
+export type BackupFormatVersion = "1.0" | "1.1" | "1.2" | "1.3" | "1.4" | "1.5" | "1.6" | "1.7";
 
 export interface BackupData {
 	version: BackupFormatVersion;
@@ -163,7 +163,7 @@ export interface BackupData {
 		notificationSubscription?: unknown[];
 		notificationRule?: unknown[];
 		notificationAggregationConfig?: unknown[];
-		/** Uncapped accepted work; both collections are required in format 1.6. */
+		/** Uncapped accepted work; both collections are required from format 1.6 onward. */
 		notificationOutboxEvents?: unknown[];
 		notificationOutboxDeliveries?: unknown[];
 		autoTagRule?: unknown[];

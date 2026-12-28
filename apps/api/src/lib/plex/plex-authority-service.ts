@@ -25,7 +25,7 @@ import {
 	type PlexCanonicalObservation,
 	type PlexCanonicalSelection,
 } from "./plex-canonical-projection.js";
-import { createPlexClient, type PlexClient } from "./plex-client.js";
+import { createPlexClient, isPlexReadInterruption, type PlexClient } from "./plex-client.js";
 import {
 	collectPlexEpisodeLiveEvidence,
 	createPositivePlexEpisodeDigest,
@@ -563,6 +563,8 @@ export class PlexAuthorityService {
 			encryptor?: Encryptor;
 			log: FastifyBaseLogger;
 			createClient?: (instance: ServiceInstance) => PlexClient;
+			/** Internal Library cursor signal. Never authorizes a send or a transport retry. */
+			onReadFailure?: () => void;
 		},
 	) {}
 
@@ -584,13 +586,15 @@ export class PlexAuthorityService {
 		let activities: PlexAuthorityProbe["activities"];
 		try {
 			activities = await client.getActivities({ uncached });
-		} catch {
+		} catch (error) {
+			if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
 			throw new PlexAuthorityUnavailableError("plex_activity_unavailable");
 		}
 		let sections: PlexAuthorityProbe["sections"];
 		try {
 			sections = await client.getLibrarySettlementSections({ uncached });
-		} catch {
+		} catch (error) {
+			if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
 			throw new PlexAuthorityUnavailableError("plex_section_state_unavailable");
 		}
 		return { activities, sections };
@@ -599,6 +603,7 @@ export class PlexAuthorityService {
 	private async freshRows(client: PlexClient, instanceId: string) {
 		const result = await collectPlexCacheLiveEvidence(client, instanceId, this.deps.log, {
 			preserveProviderDuplicates: true,
+			onReadFailure: this.deps.onReadFailure,
 		});
 		if (!result.complete || !result.snapshot) {
 			throw new PlexAuthorityUnavailableError("plex_content_digest_changed");
@@ -649,7 +654,14 @@ export class PlexAuthorityService {
 			domains: input.domains,
 			mutation: input.mutation,
 			loadProbe: async ({ uncached }) => await this.probe(client, uncached),
-			loadFreshRows: async () => await this.freshRows(client, input.instanceId),
+			loadFreshRows: async () => {
+				try {
+					return await this.freshRows(client, input.instanceId);
+				} catch (error) {
+					if (isPlexReadInterruption(error)) this.deps.onReadFailure?.();
+					throw error;
+				}
+			},
 			rereadPersisted: async () => {
 				const afterEvidence = await input.reread();
 				if (!afterEvidence.available) {
@@ -1691,7 +1703,14 @@ export class PlexAuthorityService {
 			{ instanceId: input.instanceId, generationId: current.generationId },
 			[input.target],
 		);
-		const live = await collectSettledPlexCacheLiveEvidence(client, input.instanceId, this.deps.log);
+		const live = await collectSettledPlexCacheLiveEvidence(
+			client,
+			input.instanceId,
+			this.deps.log,
+			{
+				onReadFailure: this.deps.onReadFailure,
+			},
+		);
 		if (!live.complete || !live.inventoryTargets) {
 			return {
 				ok: false,

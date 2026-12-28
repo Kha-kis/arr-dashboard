@@ -22,6 +22,7 @@ const transition = z.object({
 	policies: z.record(sha, sha),
 	phase: z.enum(["waiting", "pending", "dispatching", "held"]),
 	offered: z.array(sha).optional(),
+	reservations: z.record(sha, z.string().min(1).max(512)).optional(),
 });
 const evidence = z.object({
 	known: z.record(z.string(), sha),
@@ -79,6 +80,13 @@ export async function tagPolicy(prisma: PrismaClient, source: ServiceInstance) {
 				select: {
 					id: true,
 					enabled: true,
+					baseUrl: true,
+					identityStatus: true,
+					service: true,
+					encryptedApiKey: true,
+					encryptionIv: true,
+					encryptedHttpAuthCredentials: true,
+					httpAuthEncryptionIv: true,
 					connectionGeneration: true,
 					identityGeneration: true,
 					expectedIdentity: true,
@@ -315,16 +323,43 @@ export async function dispatchTags(
 				log,
 				eligible,
 				delivery: {
-					// Store only a digest inside this transition. No provider data,
-					// identities or authorization are copied into the Library API.
-					reserve: async (ruleId, targetItemId, onRetired) => {
+					// Keep only the local attempt id under a per-transition
+					// digest in the private cursor. Never copy worker tokens.
+					reserve: async (ruleId, targetItemId, onRetired, attemptId) => {
 						const key = digest([entry.id, ruleId, targetItemId]);
-						if (entry.offered?.includes(key) || !(await eligible())) return false;
-						entry.offered = [...(entry.offered ?? []), key];
-						// Only this invocation can undo its own addition, after
-						// the destination confirms a zero-send retirement.
+						if (entry.offered?.includes(key)) {
+							// A worker may have stopped after saving this reservation. Match
+							// its exact zero-send retirement. Never infer this from a missing
+							// claim, a different command, or current provider state.
+							const receipt = entry.reservations?.[key];
+							if (!attemptId || !receipt) return false;
+							const retired = await prisma.labelSyncMutationAttempt.findFirst({
+								where: {
+									id: receipt,
+									userId: source.userId,
+									ruleId,
+									targetItemId,
+									status: { in: ["failed", "blocked"] },
+									sendAttemptCount: 0,
+									requestStartedAt: null,
+									completedAt: { not: null },
+									claimToken: null,
+									activeOperationKey: null,
+									restoreEvidence: null,
+								},
+								select: { id: true },
+							});
+							if (!retired) return false;
+						}
+						if (!(await eligible())) return false;
+						entry.offered = [...new Set([...(entry.offered ?? []), key])];
+						if (attemptId) {
+							entry.reservations ??= {};
+							entry.reservations[key] = attemptId;
+						}
 						onRetired(() => {
 							entry.offered = entry.offered?.filter((value) => value !== key);
+							if (entry.reservations) delete entry.reservations[key];
 						});
 						if (!(await save(true))) throw new Error("Library change reservation interrupted");
 						return true;

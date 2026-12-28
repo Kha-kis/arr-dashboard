@@ -9,6 +9,7 @@ import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
 import { Encryptor } from "../../auth/encryption.js";
 import { evidenceFingerprint } from "../../evidence-fingerprint.js";
 import type { PrismaClient, ServiceInstance } from "../../prisma.js";
+import * as inventory from "../../provider-observation/inventory-connection-repository.js";
 import {
 	beginNativeInventoryAttempt,
 	type NativeInventoryRow,
@@ -627,6 +628,36 @@ describe("Jellyfin mutation executor against disposable native publication", {
 			);
 		},
 	);
+
+	it("keeps a failed preclaim catalog read recoverable without a write", async () => {
+		const fixture = await createFixture();
+		const readFailed = vi.fn();
+		const reserve = vi.fn(async () => true);
+		const read = vi
+			.spyOn(inventory, "readCompleteNativeLibrary")
+			.mockRejectedValueOnce(new Error("catalog unavailable"));
+		try {
+			const result = await executeJellyfinMutations({
+				rule: fixture.rule,
+				destInstance: fixture.instance,
+				candidates: [{ tmdbId: TMDB_ID, mediaType: "movie", title: "Fixture Movie" }],
+				prisma: fixture.prisma,
+				encryptor: fixture.encryptor,
+				log: log as never,
+				delivery: { reserve, readFailed },
+			});
+			expect(result.failures).toBe(1);
+			expect(read).toHaveBeenCalledOnce();
+			expect(readFailed).toHaveBeenCalledOnce();
+			expect(reserve).not.toHaveBeenCalled();
+			expect(await fixture.prisma.labelSyncMutationAttempt.count()).toBe(0);
+			expect(fixture.state.postBodies).toHaveLength(0);
+		} finally {
+			read.mockRestore();
+		}
+		expect((await execute(fixture)).labelsApplied).toBe(1);
+		expect(fixture.state.postBodies).toHaveLength(1);
+	});
 	it.each([1, 2, 3])("retires a proved no-send at read %i for later recovery", async (failRead) => {
 		const fixture = await createFixture();
 		fixture.state.failRead = failRead;

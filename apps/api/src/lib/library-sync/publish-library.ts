@@ -4,7 +4,16 @@ import type { LibraryStage, PublicationRow } from "./library-stage.js";
 
 type Provider = "sqlite" | "postgresql";
 
-function updateInput(rows: PublicationRow[], provider: Provider) {
+// SQLite 3.51 added jsonb_each. It keeps each nested object binary during
+// projection, so the engine need not reparse a full item for every column.
+// Check the actual destination once per publication, not the staging DB.
+async function binaryProjection(tx: Prisma.TransactionClient) {
+	const [row] = await tx.$queryRaw<{ version: string }[]>`SELECT sqlite_version() AS version`;
+	const minor = /^3\.(\d+)\./.exec(row?.version ?? "")?.[1];
+	return Number(minor) >= 51;
+}
+
+function updateInput(rows: PublicationRow[], provider: Provider, binary: boolean) {
 	const stamp = (value: Date | null | undefined) =>
 		value
 			? provider === "sqlite"
@@ -35,6 +44,7 @@ function updateInput(rows: PublicationRow[], provider: Provider) {
 		"hasFile" boolean,status text,"qualityProfileId" integer,"qualityProfileName" text,
 		"sizeOnDisk" bigint,"cutoffUnmet" boolean,"arrAddedAt" timestamp,"arrUpdatedAt" timestamp,
 		data text,"clearCorrelation" boolean)`;
+	const iterator = binary ? Prisma.sql`jsonb_each` : Prisma.sql`json_each`;
 	return Prisma.sql`(SELECT
 		value->>'formerId' AS "formerId",value->>'formerUpdate' AS "formerUpdate",
 		value->>'captured' AS captured,value->>'knownFile' AS "knownFile",value->>'knownMonitor' AS "knownMonitor",
@@ -46,7 +56,7 @@ function updateInput(rows: PublicationRow[], provider: Provider) {
 		value->>'qualityProfileName' AS "qualityProfileName",CAST(value->>'sizeOnDisk' AS INTEGER) AS "sizeOnDisk",
 		value->>'cutoffUnmet' AS "cutoffUnmet",value->>'arrAddedAt' AS "arrAddedAt",
 		value->>'arrUpdatedAt' AS "arrUpdatedAt",value->>'data' AS data,
-		value->>'clearCorrelation' AS "clearCorrelation" FROM json_each(${data})) AS batch`;
+		value->>'clearCorrelation' AS "clearCorrelation" FROM ${iterator}(${data})) AS batch`;
 }
 
 /** One parameterized update per page. A missing or concurrently changed row rolls back every page. */
@@ -56,8 +66,9 @@ async function updateBatch(
 	provider: Provider,
 	instanceId: string,
 	cachedAt: Date,
+	binary: boolean,
 ) {
-	const source = updateInput(rows, provider);
+	const source = updateInput(rows, provider, binary);
 	const captured =
 		provider === "sqlite" ? encodeCanonicalSqliteDate(cachedAt.getTime(), false) : cachedAt;
 	const modified =
@@ -102,6 +113,7 @@ export async function publishLibrary(
 	let itemsAdded = 0,
 		itemsUpdated = 0,
 		itemsRemoved = 0;
+	let binary: boolean | undefined;
 	for (const batch of stage.batches()) {
 		if (provider && batch.length > 1) {
 			const updates = batch.filter((row) => row.former);
@@ -112,7 +124,10 @@ export async function publishLibrary(
 					instanceId,
 					cachedAt,
 				}));
-			if (updates.length) await updateBatch(tx, updates, provider, instanceId, cachedAt);
+			if (updates.length) {
+				binary ??= provider === "sqlite" && (await binaryProjection(tx));
+				await updateBatch(tx, updates, provider, instanceId, cachedAt, binary);
+			}
 			if (creates.length) await tx.libraryCache.createMany({ data: creates });
 			itemsAdded += creates.length;
 			itemsUpdated += updates.length;

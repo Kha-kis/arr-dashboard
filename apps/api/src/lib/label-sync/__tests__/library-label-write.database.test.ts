@@ -480,3 +480,130 @@ it("refuses scheduled evidence from a source repointed after the last snapshot",
 		sendAttemptCount: 0,
 	});
 });
+
+it.each(["tag", "item"])(
+	"settles a restored %s only after a fresh positive read, without a replay",
+	async (which) => {
+		const from = await fixture();
+		if (which === "tag") {
+			from.list.mockResolvedValue([]);
+			from.create.mockRejectedValueOnce(new Error("lost"));
+		} else from.update.mockRejectedValueOnce(new Error("lost"));
+		await from.trigger();
+		const original = await from.db.labelSyncMutationAttempt.findFirstOrThrow();
+		const held = prepareRestoredLabelSyncMutationAttempt(original);
+		const restored = await fixture();
+		if (which === "tag") restored.list.mockResolvedValue([]);
+		await restored.db.labelSyncMutationAttempt.create({ data: held });
+		const record = () =>
+			restored.db.labelSyncMutationAttempt.findUniqueOrThrow({ where: { id: original.id } });
+		await restored.scheduled();
+		expect(await record()).toMatchObject({
+			status: "restored-held",
+			activeOperationKey: original.activeOperationKey,
+		});
+		restored.list.mockResolvedValue([{ id: 8, label: "sync" }]);
+		restored.full.tags = [8];
+		await restored.scheduled();
+		await restored.scheduled();
+		expect(await record()).toMatchObject({
+			status: "reconciled",
+			reasonCode: "desired_state_observed",
+			activeOperationKey: null,
+			reconcileAttemptCount: held.reconcileAttemptCount + 1,
+			restoreEvidence: held.restoreEvidence,
+		});
+		expect(restored.update).not.toHaveBeenCalled();
+		expect(restored.create).not.toHaveBeenCalled();
+	},
+);
+
+it.each([
+	{ connectionGeneration: { increment: 1 } },
+	{ baseUrl: "https://replacement.invalid" },
+	{ expectedIdentity: "another-server" },
+])("does not release a restored hold after a connection is replaced %j", async (change) => {
+	const f = await fixture();
+	f.update.mockRejectedValueOnce(new Error("lost"));
+	await f.trigger();
+	const original = await f.db.labelSyncMutationAttempt.findFirstOrThrow();
+	const restored = await fixture();
+	await restored.db.labelSyncMutationAttempt.create({
+		data: prepareRestoredLabelSyncMutationAttempt(original),
+	});
+	await restored.db.serviceInstance.update({
+		where: { id: "to" },
+		data: change,
+	});
+	restored.full.tags = [8];
+	await restored.scheduled();
+	expect(await restored.db.labelSyncMutationAttempt.findFirstOrThrow()).toMatchObject({
+		status: "restored-held",
+		activeOperationKey: original.activeOperationKey,
+	});
+	expect(restored.update).not.toHaveBeenCalled();
+});
+
+it.each(["tag", "item"])(
+	"recovers an interrupted %s claim before final verification",
+	async (which) => {
+		const f = await fixture();
+		if (which === "tag") f.list.mockResolvedValue([]);
+		const mark = JellyfinMutationRepository.prototype.markSending;
+		const spy = vi
+			.spyOn(JellyfinMutationRepository.prototype, "markSending")
+			.mockImplementationOnce(async function (this: JellyfinMutationRepository, input) {
+				await mark.call(this, input);
+				throw new Error("departed during final read");
+			});
+		try {
+			await f.trigger();
+		} finally {
+			spy.mockRestore();
+		}
+		expect(f.update).not.toHaveBeenCalled();
+		expect(f.create).not.toHaveBeenCalled();
+		await f.db.$disconnect();
+		const cold = f.connect();
+		expect(await recoverLabelSyncMutationAttempts(cold)).toBe(1);
+		expect(await recoverLabelSyncMutationAttempts(cold)).toBe(0);
+		expect(await cold.labelSyncMutationAttempt.findFirstOrThrow()).toMatchObject({
+			status: "failed",
+			reasonCode: "startup_before_send",
+			sendAttemptCount: 0,
+			requestStartedAt: null,
+			activeOperationKey: null,
+		});
+		await f.scheduled(cold);
+		expect(which === "tag" ? f.create : f.update).toHaveBeenCalledOnce();
+	},
+);
+
+it("rechecks the source if it is repointed during the native authorization commit", async () => {
+	const f = await fixture();
+	const original = JellyfinMutationRepository.prototype.bindNativeSend;
+	const spy = vi
+		.spyOn(JellyfinMutationRepository.prototype, "bindNativeSend")
+		.mockImplementationOnce(async function (this: JellyfinMutationRepository, ...args) {
+			const bound = await original.apply(this, args);
+			expect(bound).toBe(true);
+			await f.db.serviceInstance.update({
+				where: { id: "from" },
+				data: { baseUrl: "https://another.invalid", connectionGeneration: { increment: 1 } },
+			});
+			return bound;
+		});
+	try {
+		await f.scheduled();
+		expect(spy).toHaveBeenCalledOnce();
+	} finally {
+		spy.mockRestore();
+	}
+	expect(f.update).not.toHaveBeenCalled();
+	expect(await f.db.labelSyncMutationAttempt.findFirstOrThrow()).toMatchObject({
+		status: "blocked",
+		sendAttemptCount: 0,
+		requestStartedAt: null,
+		activeOperationKey: null,
+	});
+});
