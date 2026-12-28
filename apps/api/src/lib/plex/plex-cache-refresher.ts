@@ -633,6 +633,7 @@ export async function refreshPlexCacheWithAttempt(
 		return result;
 	} catch (error) {
 		let publicationError = error;
+		let unconfirmed = false;
 		if (
 			!(error instanceof PlexRefreshAttemptSupersededError) &&
 			!(error instanceof ProviderIdentityGuardError && error.code === "PUBLICATION_SUPERSEDED")
@@ -646,20 +647,20 @@ export async function refreshPlexCacheWithAttempt(
 				log,
 				{ cleanupRunClaimToken: context.cleanupRunClaimToken },
 			);
-			if (!(error instanceof ProviderIdentityGuardError) && finished === "superseded") {
-				// A completed attempt can also lose its in-progress marker when the
-				// commit succeeds and its acknowledgement is lost. Do not claim rejection.
-				if (publicationStaged) {
+			if (!(error instanceof ProviderIdentityGuardError)) {
+				// A staged publication may have committed before its reply was lost.
+				// Neither a lost attempt marker nor failed settlement proves rejection.
+				unconfirmed = publicationStaged && finished !== "recorded";
+				if (unconfirmed)
 					log.warn(
 						{ category: "plex-cache-publication-unconfirmed" },
 						"Plex cache publication outcome unconfirmed",
 					);
-				}
-				publicationError = new PlexRefreshAttemptSupersededError();
+				if (finished === "superseded") publicationError = new PlexRefreshAttemptSupersededError();
 			}
 		}
 		const result = unpublishedResult(publicationError, attempt.attemptedAt);
-		if (!result.superseded && !(error instanceof PlexCollectionDeadlineError)) {
+		if (!unconfirmed && !result.superseded && !(error instanceof PlexCollectionDeadlineError)) {
 			log.error({ category: "plex-cache-publication-rejected" }, "Plex cache publication rejected");
 		}
 		return result;

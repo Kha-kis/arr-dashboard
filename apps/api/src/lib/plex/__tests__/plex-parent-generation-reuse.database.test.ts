@@ -1073,41 +1073,62 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 		expect((await b.status()).generationId).toBe(firstB.generationId);
 	});
 
-	it("records a lost publication acknowledgement even when failure settlement sees a completed attempt", async () => {
-		const f = await fixture();
-		let lost = false;
-		const observed = new Proxy(prisma, {
-			get(target, key) {
-				if (key !== "$transaction") return Reflect.get(target, key);
-				return async (...args: unknown[]) => {
-					const committed = await Reflect.apply(target.$transaction, target, args);
-					if (
-						!lost &&
-						(await target.cacheRefreshStatus.findFirst({
-							where: { instanceId: f.instance.id, cacheType: "plex", lastAttemptResult: "success" },
-						}))
-					) {
-						lost = true;
-						throw new Error("synthetic lost reply");
-					}
-					return committed;
-				};
-			},
-		});
-		const warn = vi.spyOn(log, "warn");
-		try {
-			const result = await refreshPlexCache({ prisma: observed, instance: f.instance, log });
-			expect(lost).toBe(true);
-			expect(result).toMatchObject({ kind: "unpublished", superseded: true, upserted: 0 });
-			expect(await f.status()).toMatchObject({ lastAttemptResult: "success", itemCount: 1 });
-			expect(warn).toHaveBeenCalledWith(
-				{ category: "plex-cache-publication-unconfirmed" },
-				expect.any(String),
-			);
-		} finally {
-			warn.mockRestore();
-		}
-	});
+	it.each(["superseded", "failed"] as const)(
+		"records a lost publication acknowledgement when settlement is %s",
+		async (settlement) => {
+			const f = await fixture();
+			let lost = false;
+			const observed = new Proxy(prisma, {
+				get(target, key) {
+					if (key !== "$transaction") return Reflect.get(target, key);
+					return async (...args: unknown[]) => {
+						if (lost && settlement === "failed")
+							throw new Error("synthetic settlement unavailable");
+						const committed = await Reflect.apply(target.$transaction, target, args);
+						if (
+							!lost &&
+							(await target.cacheRefreshStatus.findFirst({
+								where: {
+									instanceId: f.instance.id,
+									cacheType: "plex",
+									lastAttemptResult: "success",
+								},
+							}))
+						) {
+							lost = true;
+							throw new Error("synthetic lost reply");
+						}
+						return committed;
+					};
+				},
+			});
+			const warn = vi.spyOn(log, "warn");
+			const error = vi.spyOn(log, "error");
+			try {
+				const result = await refreshPlexCache({ prisma: observed, instance: f.instance, log });
+				expect(lost).toBe(true);
+				expect(result).toMatchObject({ kind: "unpublished", upserted: 0 });
+				expect(!!result.superseded).toBe(settlement === "superseded");
+				if (settlement === "failed")
+					expect(warn).toHaveBeenCalledWith(
+						expect.objectContaining({ reasonCode: "attempt_status_write_failed" }),
+						expect.any(String),
+					);
+				expect(error).not.toHaveBeenCalledWith(
+					{ category: "plex-cache-publication-rejected" },
+					expect.any(String),
+				);
+				expect(await f.status()).toMatchObject({ lastAttemptResult: "success", itemCount: 1 });
+				expect(warn).toHaveBeenCalledWith(
+					{ category: "plex-cache-publication-unconfirmed" },
+					expect.any(String),
+				);
+			} finally {
+				warn.mockRestore();
+				error.mockRestore();
+			}
+		},
+	);
 
 	it("separates collection membership and exact watch facts from unknown evidence in Cleanup preview", async () => {
 		const f = await fixture(false, 2);
