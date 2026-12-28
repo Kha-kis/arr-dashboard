@@ -88,6 +88,9 @@ import {
 } from "./jellyfin-native-watch-repository.js";
 import {
 	canUsePostgresPublication,
+	createPostgresPublicationCheckpoint,
+	fingerprintOrderedPostgresEpisodes,
+	hasPostgresPassEquality,
 	writePostgresEpisodes,
 } from "./jellyfin-publication-postgres.js";
 
@@ -367,6 +370,7 @@ function inlineReceiptFingerprint(receipts: NativeWatchPublicationInput["receipt
 export interface FinalizeJellyfinEpisodeRunInput {
 	/** Supplied only by the application on the guarded inline path. */
 	databaseUrl?: string;
+	checkCancellation?: () => void;
 	onInlineProposal?: (proposal: InlineEpisodeProposal) => void;
 	prisma: PrismaClient;
 	/** Existing provider-authority transaction; omitted for direct repository callers. */
@@ -1364,6 +1368,7 @@ async function evaluateJellyfinEpisodeRun(
 	mode: "prepare" | "publish",
 ): Promise<PreparedJellyfinEpisodeRun | { published: boolean; itemCount: number }> {
 	const now = input.now ?? new Date();
+	let checkCancellation: (() => void) | undefined;
 	const finalize = async (tx: Prisma.TransactionClient) => {
 		const startedAt = performance.now();
 		const instance = await tx.serviceInstance.findFirst({
@@ -1491,6 +1496,19 @@ async function evaluateJellyfinEpisodeRun(
 			return await invalidate("run-authority");
 		const isV2Run = runParentGenerationId.startsWith(JELLYFIN_EPISODE_PARENT_KEY_PREFIX);
 		const isV3Run = runParentGenerationId.startsWith(JELLYFIN_EPISODE_PARENT_V3_KEY_PREFIX);
+		const postgresV3 =
+			mode === "publish" &&
+			isV3Run &&
+			instance.service === "JELLYFIN" &&
+			instance.identityStatus === "VERIFIED" &&
+			!!instance.expectedIdentity?.trim() &&
+			input.transaction !== undefined &&
+			canUsePostgresPublication(tx, input.databaseUrl, process.env.DATABASE_URL);
+		checkCancellation = postgresV3 ? input.checkCancellation : undefined;
+		checkCancellation?.();
+		const checkpoint = postgresV3
+			? createPostgresPublicationCheckpoint(checkCancellation)
+			: undefined;
 		const rejectReplay = async (
 			unitIds: readonly string[],
 			evidenceConflict?: JellyfinEpisodeEvidenceConflict,
@@ -1668,6 +1686,7 @@ async function evaluateJellyfinEpisodeRun(
 			const seek = stageCursor
 				? Prisma.sql`AND ("pass", "userKeyDigest", "jellyfinId") > (${stageCursor.pass}, ${stageCursor.userKeyDigest}, ${stageCursor.jellyfinId})`
 				: Prisma.empty;
+			checkCancellation?.();
 			const page = await tx.$queryRaw<JellyfinEpisodeObservationStage[]>(Prisma.sql`
 				SELECT * FROM "jellyfin_episode_observation_stage"
 				WHERE "runId" = ${run.id} AND ${selectedStageFilter} ${seek}
@@ -1781,6 +1800,8 @@ async function evaluateJellyfinEpisodeRun(
 		}
 		const stagesByUnit = new Map<string, typeof stages>();
 		for (const stage of stages) {
+			const pause = checkpoint?.();
+			if (pause) await pause;
 			const rows = stagesByUnit.get(stage.unitId) ?? [];
 			rows.push(stage);
 			stagesByUnit.set(stage.unitId, rows);
@@ -1793,7 +1814,9 @@ async function evaluateJellyfinEpisodeRun(
 			if (
 				collected.length !== selected.count ||
 				verified.length !== selected.count ||
-				!hasV3ExactPassEquality(collected, verified)
+				!(checkpoint
+					? await hasPostgresPassEquality(collected, verified, checkpoint)
+					: hasV3ExactPassEquality(collected, verified))
 			)
 				return await rejectReplay([unit.id]);
 		}
@@ -1933,6 +1956,8 @@ async function evaluateJellyfinEpisodeRun(
 			// A published item's identity must remain consistent across users and
 			// passes, including conflicting observations whose watched flag is false.
 			for (const row of stages) {
+				const pause = checkpoint?.();
+				if (pause) await pause;
 				if (!positiveItemIds.has(row.jellyfinId)) continue;
 				const coordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				const prior = sourceCoordinateByItemId.get(row.jellyfinId);
@@ -1945,6 +1970,8 @@ async function evaluateJellyfinEpisodeRun(
 			}
 		}
 		for (const row of positivePublicationCandidates) {
+			const pause = checkpoint?.();
+			if (pause) await pause;
 			const key = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
 			const coordinate = `${row.userKeyDigest}\u0000${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 			const priorUnitId = itemIds.get(key) ?? coordinates.get(coordinate);
@@ -1963,6 +1990,7 @@ async function evaluateJellyfinEpisodeRun(
 			itemIds.set(key, row.unitId);
 			coordinates.set(coordinate, row.unitId);
 		}
+		if (checkpoint) await checkpoint(true);
 		if (
 			isV3Run
 				? !hasV3StableCoordinateSuperset(positivePublicationCandidates, verify)
@@ -1996,6 +2024,8 @@ async function evaluateJellyfinEpisodeRun(
 			).length;
 			let sourceBindings = 0;
 			for (const row of stagesByUnit.get(unit.id) ?? []) {
+				const pause = checkpoint?.();
+				if (pause) await pause;
 				const showTmdbId = mapped.get(
 					isV3Run
 						? `${scopesByUnitId.get(unit.id)?.libraryId ?? ""}\u0000${row.seriesId}`
@@ -2026,6 +2056,8 @@ async function evaluateJellyfinEpisodeRun(
 		const canonicalByNativeId = new Map<string, string>();
 		if (exactV3Identity) {
 			for (const row of collect) {
+				const pause = checkpoint?.();
+				if (pause) await pause;
 				const showTmdbId = mapped.get(
 					`${scopesByUnitId.get(row.unitId)?.libraryId ?? ""}\u0000${row.seriesId}`,
 				);
@@ -2072,6 +2104,7 @@ async function evaluateJellyfinEpisodeRun(
 					unitStages.every((row) => row.userKeyDigest === scope.userKeyDigest)
 				);
 			});
+		if (checkpoint) await checkpoint(true);
 		const exactV3Passes =
 			exactV3Cardinality &&
 			exactV3Mapping &&
@@ -2081,7 +2114,9 @@ async function evaluateJellyfinEpisodeRun(
 					coverageByUnit.get(unit.id)?.missingMappings === 0 &&
 					coverageByUnit.get(unit.id)?.sourceBindings === unit.observedRawCount,
 			) &&
-			hasV3ExactPassEquality(collect, verify);
+			(checkpoint
+				? await hasPostgresPassEquality(collect, verify, checkpoint)
+				: hasV3ExactPassEquality(collect, verify));
 		const exactV3Publication = exactV3Passes;
 		const publicationCandidates = exactV3Publication ? collect : positivePublicationCandidates;
 		const userNames = new Map(
@@ -2101,6 +2136,8 @@ async function evaluateJellyfinEpisodeRun(
 			}
 		>();
 		for (const row of publicationCandidates) {
+			const pause = checkpoint?.();
+			if (pause) await pause;
 			const showTmdbId = mapped.get(
 				isV3Run
 					? `${scopesByUnitId.get(row.unitId)?.libraryId ?? ""}\u0000${row.seriesId}`
@@ -2141,6 +2178,7 @@ async function evaluateJellyfinEpisodeRun(
 				aggregate.lastWatchedAt = row.lastPlayedAt;
 			aggregates.set(key, aggregate);
 		}
+		if (checkpoint) await checkpoint(true);
 		const rows = [...aggregates.values()]
 			.sort(
 				(a, b) =>
@@ -2153,6 +2191,7 @@ async function evaluateJellyfinEpisodeRun(
 		const publishedCoordinates = new Set(
 			publishedRows.map((row) => `${row.showTmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`),
 		);
+		if (checkpoint) await checkpoint(true);
 		const hasMissingMappings = [...coverageByUnit.values()].some(
 			(coverage) => coverage.missingMappings > 0,
 		);
@@ -2234,7 +2273,9 @@ async function evaluateJellyfinEpisodeRun(
 					units: coverageUnits,
 					publishedCanonicalEntities: publishedRows.length,
 				};
-		const contentFingerprint = fingerprintJellyfinEpisodeRows(publishedRows);
+		const contentFingerprint = checkpoint
+			? await fingerprintOrderedPostgresEpisodes(publishedRows, checkpoint)
+			: fingerprintJellyfinEpisodeRows(publishedRows);
 		const metadata = encodeJellyfinEpisodeGenerationMetadata({
 			version: mode === "prepare" ? 4 : exactV3Publication ? 2 : isV3Run ? 3 : isV2Run ? 2 : 1,
 			...(mode === "prepare"
@@ -2272,6 +2313,7 @@ async function evaluateJellyfinEpisodeRun(
 			contentFingerprint,
 			coverageReceipt: receipt,
 		});
+		if (checkpoint) await checkpoint(true);
 		const nativeProjectionStartedAt = performance.now();
 		const cacheGenerationId = mode === "prepare" ? run.id : crypto.randomUUID();
 		let nativePublication: NativeWatchPublicationInput | null = null;
@@ -2302,6 +2344,7 @@ async function evaluateJellyfinEpisodeRun(
 					scopedNativeWatchDiagnostics = scopes;
 				},
 			);
+			if (checkpoint) await checkpoint(true);
 			const receipts = input.scopes.map((scope) => {
 				const userKeyDigest = digest(["jellyfin-user", scope.userId]);
 				const matchingUnits = evidenceUnits.filter((unit) => {
@@ -2516,6 +2559,8 @@ async function evaluateJellyfinEpisodeRun(
 			verifiedInline &&
 			input.transaction !== undefined &&
 			canUsePostgresPublication(tx, input.databaseUrl, process.env.DATABASE_URL);
+		if (postgresV3 && !postgres) throw new Error("PostgreSQL publication binding changed");
+		checkCancellation?.();
 		const recordObservation = postgres && exactV3Publication;
 		if (verifiedInline && nativePublication)
 			input.onInlineProposal?.({
@@ -2528,6 +2573,7 @@ async function evaluateJellyfinEpisodeRun(
 				scopeCount: nativePublication.expectedScopeCount,
 			});
 		await input.testHooks?.beforePublish?.(tx);
+		checkCancellation?.();
 		await tx.jellyfinEpisodeCache.deleteMany({ where: { instanceId: instance.id } });
 		if (postgres) {
 			await writePostgresEpisodes(
@@ -2591,6 +2637,7 @@ async function evaluateJellyfinEpisodeRun(
 		});
 		if (statusUpdated.count !== 1) throw new Error("Jellyfin episode publication was superseded");
 		await input.testHooks?.afterPublish?.(tx);
+		checkCancellation?.();
 		const completed = await tx.providerObservationRun.updateMany({
 			where: {
 				id: run.id,
@@ -2650,7 +2697,12 @@ async function evaluateJellyfinEpisodeRun(
 		};
 	};
 	if (mode === "prepare") return await finalize(input.prisma);
-	if (input.transaction) return await finalize(input.transaction);
+	if (input.transaction) {
+		const result = await finalize(input.transaction);
+		// Also roll back cancellation during the final chunks or a replay reservation.
+		checkCancellation?.();
+		return result;
+	}
 	return await input.prisma.$transaction(finalize);
 }
 

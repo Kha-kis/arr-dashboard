@@ -1,5 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { type JellyfinEpisodeCache, type JellyfinNativeWatchRow, Prisma } from "../prisma.js";
+import { setImmediate as turn } from "node:timers/promises";
+import { createEvidenceFingerprintArrayAccumulator } from "../evidence-fingerprint.js";
+import {
+	type JellyfinEpisodeCache,
+	type JellyfinEpisodeObservationStage,
+	type JellyfinNativeWatchRow,
+	Prisma,
+} from "../prisma.js";
+import { sortJellyfinDisplayRows } from "./jellyfin-display-work.js";
+import {
+	type JellyfinEpisodeRowFingerprintInput,
+	projectJellyfinEpisodeRow,
+} from "./jellyfin-generation-metadata.js";
 
 const MAX_ROWS = 1_000;
 const MAX_BYTES = 1_048_576;
@@ -28,6 +40,101 @@ export function canUsePostgresPublication(
 	} catch {
 		return false;
 	}
+}
+
+/** Yield inside the existing transaction. No timer races, detached work or new deadline. */
+export function createPostgresPublicationCheckpoint(checkCancellation?: () => void) {
+	let deadline = performance.now() + 8;
+	let work = 0;
+	return (force = false) => {
+		if (!force && (++work % 128 !== 0 || performance.now() < deadline)) return;
+		checkCancellation?.();
+		return turn().then(() => {
+			checkCancellation?.();
+			deadline = performance.now() + 8;
+		});
+	};
+}
+type Checkpoint = ReturnType<typeof createPostgresPublicationCheckpoint>;
+type Observation = Pick<
+	JellyfinEpisodeObservationStage,
+	| "userKeyDigest"
+	| "jellyfinId"
+	| "seriesId"
+	| "seasonNumber"
+	| "episodeNumber"
+	| "played"
+	| "playCount"
+	| "lastPlayedAt"
+>;
+
+// Stage keyset order is not the V3 JSON locale order. Encode once per row,
+// retain duplicates, and sort stably even for byte-distinct locale ties.
+async function orderedObservations(rows: readonly Observation[], checkpoint: Checkpoint) {
+	const encoded: string[] = [];
+	let ordered = true;
+	for (const row of rows) {
+		const value = JSON.stringify([
+			row.userKeyDigest,
+			row.jellyfinId,
+			row.seriesId,
+			row.seasonNumber,
+			row.episodeNumber,
+			row.played,
+			row.playCount,
+			row.lastPlayedAt?.toISOString() ?? null,
+		]);
+		if (ordered && encoded.length && encoded[encoded.length - 1]!.localeCompare(value) > 0)
+			ordered = false;
+		encoded.push(value);
+		const pause = checkpoint();
+		if (pause) await pause;
+	}
+	return ordered
+		? encoded
+		: sortJellyfinDisplayRows(encoded, (a, b) => a.localeCompare(b), checkpoint);
+}
+
+export async function hasPostgresPassEquality(
+	collect: readonly Observation[],
+	verify: readonly Observation[],
+	checkpoint: Checkpoint,
+) {
+	if (collect.length !== verify.length) return false;
+	const a = await orderedObservations(collect, checkpoint);
+	const b = await orderedObservations(verify, checkpoint);
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+		const pause = checkpoint();
+		if (pause) await pause;
+	}
+	return true;
+}
+
+/** Only the unique, sorted aggregate can omit the portable fingerprint tie-breaker. */
+export async function fingerprintOrderedPostgresEpisodes(
+	rows: readonly JellyfinEpisodeRowFingerprintInput[],
+	checkpoint: Checkpoint,
+) {
+	const content = createEvidenceFingerprintArrayAccumulator();
+	let previous: JellyfinEpisodeRowFingerprintInput | undefined;
+	for (const row of rows) {
+		integer(row.showTmdbId);
+		integer(row.seasonNumber);
+		integer(row.episodeNumber);
+		if (
+			previous &&
+			(row.showTmdbId - previous.showTmdbId ||
+				row.seasonNumber - previous.seasonNumber ||
+				row.episodeNumber - previous.episodeNumber) <= 0
+		)
+			throw new Error("Expected strictly ordered Jellyfin episodes");
+		content.append(projectJellyfinEpisodeRow(row));
+		previous = row;
+		const pause = checkpoint();
+		if (pause) await pause;
+	}
+	return content.digest();
 }
 
 function integer(value: number) {

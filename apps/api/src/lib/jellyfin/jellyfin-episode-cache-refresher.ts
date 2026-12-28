@@ -1845,6 +1845,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 								prisma: context.prisma,
 								transaction: tx,
 								databaseUrl: context.databaseUrl,
+								checkCancellation: () => checkEpisodeCancellation(context.signal),
 								onInlineProposal: (proposal) => {
 									inlineProposal = proposal;
 								},

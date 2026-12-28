@@ -283,6 +283,17 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 			const start = new Date(Date.now() - 10000);
 			const fixture = await owner(prisma, start);
 			let previous: (() => Promise<number | null>) | undefined;
+			const before = async () => ({
+				episodes: await prisma.jellyfinEpisodeCache.findMany({
+					where: { instanceId },
+					orderBy: { id: "asc" },
+				}),
+				watches: await prisma.jellyfinNativeWatchRow.findMany({
+					where: { instanceId },
+					orderBy: { id: "asc" },
+				}),
+				pointer: await prisma.jellyfinNativeWatchPublication.findUnique({ where: { instanceId } }),
+			});
 			async function publish(offset: number, adopt: boolean, fail = false) {
 				const claimTime = new Date(start.getTime() + offset);
 				const now = new Date(claimTime.getTime() + (offset === 0 ? 0 : 125));
@@ -331,6 +342,95 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 						),
 					).rejects.toThrow("other claimant rolled back");
 					expect(competing).toBeDefined();
+				}
+				if (offset === 2000) {
+					// These independent transactions have known rollback outcomes. Neither
+					// proposal may disturb the previous generation or consume this attempt.
+					const state = async () => ({
+						...(await before()),
+						receipts: await prisma.jellyfinNativeWatchScopeReceipt.findMany({
+							where: { instanceId },
+							orderBy: { id: "asc" },
+						}),
+						status: await prisma.cacheRefreshStatus.findUniqueOrThrow({
+							where: { instanceId_cacheType: { instanceId, cacheType: "jellyfin_episode" } },
+						}),
+						run: await prisma.providerObservationRun.findUniqueOrThrow({ where: { id: runId } }),
+					});
+					const initial = await state();
+					for (const fault of ["yield", "after-writes", "collision"] as const) {
+						let cancelled = false;
+						let checks = 0;
+						let proposal: InlineEpisodeProposal | undefined;
+						let entered = 0;
+						const operation = withGuardedProviderPublication(
+							prisma,
+							authority,
+							log,
+							async () => undefined,
+							async (transaction) => {
+								entered++;
+								const result = await finalizeJellyfinEpisodeRun({
+									...input,
+									transaction,
+									onInlineProposal: (value) => {
+										proposal = value;
+									},
+									checkCancellation: () => {
+										// One initial check and one stage page precede the first compute yield.
+										if (fault === "yield" && ++checks === 3)
+											setImmediate(() => {
+												cancelled = true;
+											});
+										if (cancelled) throw Error("publication cancelled");
+									},
+									testHooks: {
+										beforePublish: () => {
+											if (fault === "yield") throw Error("cancellation missed");
+										},
+									},
+									recordTiming: () => {
+										if (fault === "after-writes") cancelled = true;
+									},
+								});
+								if (fault === "collision" && result.published) {
+									expect(await transaction.jellyfinNativeWatchRow.count({ where: { runId } })).toBe(
+										18,
+									);
+									await transaction.$executeRaw`INSERT INTO "jellyfin_native_watch_rows"
+				("id","instanceId","runId","userKeyDigest","libraryId","jellyfinId","seriesId","seasonNumber","episodeNumber","played","playCount","lastPlayedAt","observedAt","connectionGeneration","identityGeneration")
+				SELECT "id","instanceId","runId","userKeyDigest","libraryId",'never-seen',"seriesId","seasonNumber","episodeNumber","played","playCount","lastPlayedAt","observedAt","connectionGeneration","identityGeneration"
+				FROM "jellyfin_native_watch_rows" WHERE "runId"=${runId} LIMIT 1`;
+								}
+								return result;
+							},
+							{ now: () => now, timeout: JELLYFIN_CACHE_PUBLICATION_TRANSACTION_TIMEOUT_MS },
+						);
+
+						await expect(operation).rejects.toThrow(
+							fault === "collision"
+								? /23505.*jellyfin_native_watch_rows_pkey/s
+								: /publication cancelled/,
+						);
+						expect(entered).toBe(1);
+						if (fault === "yield") {
+							expect(checks).toBe(4);
+							expect(proposal).toBeUndefined();
+						} else {
+							expect(proposal).toBeDefined();
+							expect(
+								await readCompletedJellyfinEpisodePublication(prisma, {
+									userId,
+									instanceId,
+									runId,
+									attempt,
+									inlineV3: true,
+									proposal,
+								}),
+							).toBeNull();
+						}
+						expect(await state()).toEqual(initial);
+					}
 				}
 				const partial = offset === 2500;
 				if (partial)
@@ -566,17 +666,6 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 			await publish(1000, false);
 			await publish(2000, true);
 			await publish(2500, false);
-			const before = async () => ({
-				episodes: await prisma.jellyfinEpisodeCache.findMany({
-					where: { instanceId },
-					orderBy: { id: "asc" },
-				}),
-				watches: await prisma.jellyfinNativeWatchRow.findMany({
-					where: { instanceId },
-					orderBy: { id: "asc" },
-				}),
-				pointer: await prisma.jellyfinNativeWatchPublication.findUnique({ where: { instanceId } }),
-			});
 			const original = await before();
 			await publish(3000, false, true);
 			expect(await before()).toEqual(original);

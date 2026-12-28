@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Prisma } from "../../prisma.js";
+import { fingerprintJellyfinEpisodeRows } from "../jellyfin-generation-metadata.js";
 import {
 	canUsePostgresPublication,
+	createPostgresPublicationCheckpoint,
+	fingerprintOrderedPostgresEpisodes,
+	hasPostgresPassEquality,
 	writePostgresEpisodes,
 	writePostgresWatches,
 } from "../jellyfin-publication-postgres.js";
@@ -125,5 +129,147 @@ describe("PostgreSQL inline inserts", () => {
 			).rejects.toThrow();
 		}
 		expect(execute).not.toHaveBeenCalled();
+	});
+});
+
+describe("cooperative PostgreSQL computation", () => {
+	const stage = (index: number) => ({
+		userKeyDigest: String(index % 6),
+		jellyfinId: `episode-${index}`,
+		seriesId: 'series-\\\n"',
+		seasonNumber: index % 4,
+		episodeNumber: index,
+		played: index % 2 === 0,
+		playCount: index % 3 ? index : null,
+		lastPlayedAt: index % 4 ? new Date(1234567800000 + index) : null,
+	});
+	type Stage = ReturnType<typeof stage>;
+	// Independent copy of the synchronous V3 contract, including stable locale ties.
+	const canonical = (rows: Stage[]) =>
+		JSON.stringify(
+			rows
+				.map((item) => [
+					item.userKeyDigest,
+					item.jellyfinId,
+					item.seriesId,
+					item.seasonNumber,
+					item.episodeNumber,
+					item.played,
+					item.playCount,
+					item.lastPlayedAt?.toISOString() ?? null,
+				])
+				.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+		);
+	const checkpoint = () => undefined;
+	it("preserves multiplicity, reordering, replay differences and stable locale ties", async () => {
+		const first = stage(1);
+		const other = stage(2);
+		const composed = { ...first, jellyfinId: "\u00e9" };
+		const decomposed = { ...first, jellyfinId: "e\u0301" };
+		const pairs: [Stage[], Stage[]][] = [
+			[[], []],
+			[[first], []],
+			[
+				[first, other],
+				[other, first],
+			],
+			[
+				[first, first, other],
+				[other, first, first],
+			],
+			[
+				[first, first, other],
+				[first, other, other],
+			],
+			[
+				[composed, decomposed],
+				[decomposed, composed],
+			],
+			[[first], [{ ...first, lastPlayedAt: null }]],
+			[[first], [{ ...first, playCount: null }]],
+			[[first], [{ ...first, played: !first.played }]],
+			[[first], [{ ...first, userKeyDigest: "" }]],
+			[[first], [{ ...first, seriesId: "changed" }]],
+			[[first], [{ ...first, episodeNumber: 9 }]],
+			[[first], [{ ...first, seasonNumber: 9 }]],
+			[[first], [{ ...first, jellyfinId: "changed" }]],
+		];
+		for (const [left, right] of pairs)
+			expect(await hasPostgresPassEquality(left, right, checkpoint)).toBe(
+				canonical(left) === canonical(right),
+			);
+	});
+	it("yields to another turn and still checks a difference at the end", async () => {
+		const left = Array.from({ length: 4097 }, (_, i) => stage(i));
+		const right = left.slice().reverse();
+		const snapshot = right.slice();
+		let turns = 0;
+		let steps = 0;
+		const yieldSometimes = () =>
+			++steps % 4096 === 0
+				? new Promise<void>((resolve) =>
+						setImmediate(() => {
+							turns++;
+							resolve();
+						}),
+					)
+				: undefined;
+		expect(await hasPostgresPassEquality(left, right, yieldSometimes)).toBe(true);
+		expect(turns).toBeGreaterThan(10);
+		expect(right).toEqual(snapshot);
+		const end = { ...stage(5000), userKeyDigest: "zzz" };
+		expect(
+			await hasPostgresPassEquality(
+				[...left, end],
+				[...right, { ...end, lastPlayedAt: new Date(0) }],
+				yieldSometimes,
+			),
+		).toBe(false);
+	});
+	it("keeps the exact canonical bytes across ordered coordinate and page boundaries", async () => {
+		const rows = Array.from({ length: 1025 }, (_, i) => ({
+			...row,
+			showTmdbId: 1 + Math.floor(i / 512),
+			seasonNumber: Math.floor(i / 128) % 4,
+			episodeNumber: i % 128,
+			lastWatchedAt: i % 2 ? new Date(1234567000000 + i) : null,
+			watchedByUsers: i % 3 ? '["z","a","a"]' : "[]",
+			id: String(1025 - i),
+		}));
+		for (const n of [0, 1, 499, 500, 501, 1024, 1025]) {
+			const page = rows.slice(0, n);
+			expect(await fingerprintOrderedPostgresEpisodes(page, checkpoint)).toBe(
+				fingerprintJellyfinEpisodeRows(page),
+			);
+		}
+		for (const bad of [
+			rows[1024]!,
+			rows[1023]!,
+			{ ...row, showTmdbId: Number.NaN },
+			{ ...row, showTmdbId: 5.5 },
+		])
+			await expect(
+				fingerprintOrderedPostgresEpisodes([...rows, bad], checkpoint),
+			).rejects.toThrow();
+	});
+	it("checks cancellation on both sides of a real event-loop turn", async () => {
+		let aborted = false;
+		const check = vi.fn(() => {
+			if (aborted) throw Error("stopped");
+		});
+		const tick = createPostgresPublicationCheckpoint(check);
+		setImmediate(() => {
+			aborted = true;
+		});
+		await expect(tick(true)).rejects.toThrow("stopped");
+		expect(check).toHaveBeenCalledTimes(2);
+		expect(() => tick(true)).toThrow("stopped");
+	});
+	it("interrupts both computations at a checkpoint", async () => {
+		const stop = () => Promise.reject(new Error("cancelled"));
+		await expect(hasPostgresPassEquality([stage(1)], [stage(1)], stop)).rejects.toThrow(
+			"cancelled",
+		);
+		await expect(fingerprintOrderedPostgresEpisodes([row], stop)).rejects.toThrow("cancelled");
 	});
 });
