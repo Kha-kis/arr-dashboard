@@ -19,6 +19,11 @@ export class RestoreRuntimeAdmissionError extends Error {
 // separate native owner. Refuse this attempt without permanently fencing it.
 class RestoreRuntimeContentionError extends RestoreRuntimeAdmissionError {}
 
+/** Identifies contention only. Callers must separately prove their callback never entered. */
+export function isRestoreRuntimeContention(error: unknown): boolean {
+	return error instanceof RestoreRuntimeContentionError;
+}
+
 const OPERATION_SOURCES = [
 	"bootstrap",
 	"operation",

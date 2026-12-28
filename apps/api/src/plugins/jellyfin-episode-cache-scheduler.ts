@@ -7,6 +7,7 @@
 
 import type { FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
+import { isRestoreRuntimeContention } from "../lib/backup/restore-runtime-admission.js";
 import { withIsolatedRuntimePrismaReadClient } from "../lib/backup/restore-runtime-client.js";
 import { runJellyfinCacheRefreshSingleFlight } from "../lib/jellyfin/jellyfin-cache-singleflight.js";
 import { refreshOwnedJellyfinEpisodeCache } from "../lib/jellyfin/jellyfin-episode-cache-refresher.js";
@@ -30,6 +31,7 @@ import {
 import {
 	createProviderPublicationAuthority,
 	ProviderIdentityGuardError,
+	sameProviderPublicationAuthority,
 } from "../lib/services/provider-identity-guard.js";
 
 const INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -109,12 +111,12 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 		let isRunning = false;
 		let closing = false;
 		const runningInstances = new Set<string>();
-		const pendingInstanceIds = new Set<string>();
-		const continuationHandles = new Set<ReturnType<typeof setTimeout>>();
-		const recoveryHandles = new Map<
-			string,
-			{ handle: ReturnType<typeof setTimeout>; deadline: number }
-		>();
+		type Wake = {
+			handle: ReturnType<typeof setTimeout>;
+			recovery: boolean;
+			settleCompetition?: (resume: boolean) => void;
+		};
+		const wakes = new Map<string, Wake>();
 		const pendingOperations = new Set<Promise<void>>();
 
 		async function runAccepted<T>(operation: () => Promise<T>): Promise<T> {
@@ -132,6 +134,44 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			}
 		}
 
+		let nextBusyLogAt = 0;
+		function logDeferral(busy: boolean) {
+			// Limit sustained contention to one event per scheduler per minute.
+			// Diagnostics are best-effort and run only after the wake is registered.
+			try {
+				if (!busy) {
+					app.log.debug("Jellyfin episode cache page paused for database maintenance");
+					return;
+				}
+				const now = Date.now();
+				if (now < nextBusyLogAt) return;
+				nextBusyLogAt = now + 60_000;
+				app.log.info(
+					{ category: "jellyfin-episode-cache-admission-deferred", reason: "database-busy" },
+					"Jellyfin episode cache admission deferred",
+				);
+			} catch {
+				// Do not let diagnostic failure change either the timer or the caller's result.
+			}
+		}
+
+		function observeTimer(task: Promise<void>, recovery: boolean) {
+			// Join the terminal handler too. A failed diagnostic must not reject a detached task.
+			const settled = task
+				.catch(() => {
+					app.log.error(
+						{
+							category: "jellyfin-episode-cache-timer-failed",
+							phase: recovery ? "recovery" : "continuation",
+						},
+						"Jellyfin episode cache timer failed",
+					);
+				})
+				.catch(() => undefined);
+			pendingOperations.add(settled);
+			void settled.then(() => pendingOperations.delete(settled));
+		}
+
 		async function refreshInstance(
 			instance: ServiceInstance,
 			resumeFailed: boolean,
@@ -140,14 +180,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			automaticRenewal: AutomaticObservationRenewalMode | "none" = "none",
 			completedRunRetry?: CompletedRunRetry,
 		) {
-			if (closing || runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id))
-				return;
-			const recovery = recoveryHandles.get(instance.id);
-			if (recovery) {
-				clearTimeout(recovery.handle);
-				recoveryHandles.delete(instance.id);
-			}
-			runningInstances.add(instance.id);
+			if (closing) return;
 			let effectiveTransientIdentityRetry = transientIdentityRetry;
 			let retryAfterOuterRefusal = false;
 			let retryAfterLocalRefusal = false;
@@ -163,14 +196,13 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 				if (closing) return;
 				if (completedRunRetry) {
 					if (result?.progressed && !result.complete) {
-						scheduleContinuation(
+						return planContinuation(
 							instance,
 							JELLYFIN_EPISODE_SUCCESSFUL_PROGRESS_CONTINUATION_DELAY_MS,
 							transientIdentityRetry,
 							catalogReplans,
 							automaticRenewal,
 						);
-						return;
 					}
 					const index = completedRunRetry.index + 1;
 					const delay = COMPLETED_RUN_RETRY_DELAYS_MS[index];
@@ -182,7 +214,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 							result?.retryablePreRenewalFailure ||
 							result?.parentRefreshPending)
 					) {
-						scheduleContinuation(
+						return planContinuation(
 							instance,
 							delay,
 							transientIdentityRetry,
@@ -197,40 +229,36 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 				if (!result) {
 					const transientDelay = TRANSIENT_IDENTITY_RETRY_DELAYS_MS[transientIdentityRetry];
 					if (transientDelay === undefined) return;
-					scheduleContinuation(
+					return planContinuation(
 						instance,
 						transientDelay,
 						transientIdentityRetry + 1,
 						catalogReplans,
 					);
-					return;
 				}
 				if (result.parentRefreshPending) {
-					scheduleContinuation(
+					return planContinuation(
 						instance,
 						JELLYFIN_EPISODE_PARENT_REFRESH_CONTINUATION_DELAY_MS,
 						transientIdentityRetry,
 						catalogReplans,
 						automaticRenewal,
 					);
-					return;
 				}
 				if (result.complete || result.superseded) return;
 				if (result.retryablePreRenewalFailure && automaticRenewal !== "none") {
 					const delay = TRANSIENT_IDENTITY_RETRY_DELAYS_MS[transientIdentityRetry];
-					if (delay !== undefined)
-						scheduleContinuation(
-							instance,
-							delay,
-							transientIdentityRetry + 1,
-							catalogReplans,
-							automaticRenewal,
-						);
-					return;
+					if (delay === undefined) return;
+					return planContinuation(
+						instance,
+						delay,
+						transientIdentityRetry + 1,
+						catalogReplans,
+						automaticRenewal,
+					);
 				}
 				if (result.renewalDeadline) {
-					scheduleProviderRecovery(instance, result.renewalDeadline);
-					return;
+					return planProviderRecovery(instance, result.renewalDeadline);
 				}
 				if (result.renewalDeferred) return;
 				if (result.progressed) effectiveTransientIdentityRetry = 0;
@@ -311,7 +339,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 									completedRun.totalUnits > 0 &&
 									completedRun.completedUnits === completedRun.totalUnits
 								) {
-									scheduleContinuation(
+									return planContinuation(
 										instance,
 										COMPLETED_RUN_RETRY_DELAYS_MS[0],
 										retryCount,
@@ -337,7 +365,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						}
 					}
 				}
-				scheduleContinuation(
+				return planContinuation(
 					instance,
 					delay,
 					nextTransientIdentityRetry,
@@ -352,7 +380,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 				);
 				const transientDelay = TRANSIENT_IDENTITY_RETRY_DELAYS_MS[effectiveTransientIdentityRetry];
 				if (transientDelay !== undefined) {
-					scheduleContinuation(
+					return planContinuation(
 						instance,
 						transientDelay,
 						effectiveTransientIdentityRetry + 1,
@@ -360,30 +388,75 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						retryAfterLocalRefusal ? automaticRenewal : "none",
 					);
 				}
-			} finally {
-				runningInstances.delete(instance.id);
 			}
 		}
 
-		function scheduleProviderRecovery(instance: ServiceInstance, deadline: Date) {
-			if (closing) return;
-			const dueAt = deadline.getTime();
-			if (!Number.isFinite(dueAt) || dueAt <= Date.now()) return;
-			const existing = recoveryHandles.get(instance.id);
-			if (existing && existing.deadline <= dueAt) return;
-			if (existing) clearTimeout(existing.handle);
-			const handle = setTimeout(
-				() => {
-					recoveryHandles.delete(instance.id);
-					if (closing) return;
-					void admitRefreshInstance(instance, false, 0, 0, "provider-unavailable-cooldown");
-				},
-				Math.max(0, dueAt - Date.now()),
-			);
-			recoveryHandles.set(instance.id, { handle, deadline: dueAt });
+		type Timer = { delay: number; recheckOwner: boolean; recovery: boolean };
+
+		function cancelRecovery(id: string) {
+			const wake = wakes.get(id);
+			if (!wake?.recovery) return;
+			clearTimeout(wake.handle);
+			wakes.delete(id);
 		}
 
-		function scheduleContinuation(
+		function hasContinuation(id: string) {
+			const wake = wakes.get(id);
+			return wake !== undefined && (!wake.recovery || !!wake.settleCompetition);
+		}
+
+		// A future cooldown can be superseded only by an admitted page. If it
+		// falls due during a competing proof, keep its own async context until
+		// that proof settles. A refused manual attempt must not consume it.
+		function planWake(
+			id: string,
+			dueAt: number,
+			recovery: boolean,
+			start: (waited: boolean) => Promise<void>,
+		) {
+			return () => {
+				if (closing || hasContinuation(id)) return false;
+				cancelRecovery(id);
+				const fire = async () => {
+					const wake = wakes.get(id);
+					if (wake?.handle !== handle || wake.settleCompetition) return;
+					const waited = runningInstances.has(id);
+					if (waited) {
+						const resume = await new Promise<boolean>((resolve) => {
+							wake.settleCompetition = resolve;
+						});
+						if (wakes.get(id) !== wake) return;
+						if (!resume) {
+							wakes.delete(id);
+							return;
+						}
+					}
+					wakes.delete(id);
+					await start(waited);
+				};
+				const handle = setTimeout(
+					() => observeTimer(fire(), recovery),
+					Math.max(0, dueAt - Date.now()),
+				);
+				wakes.set(id, { handle, recovery });
+				return true;
+			};
+		}
+
+		function planProviderRecovery(instance: ServiceInstance, deadline: Date) {
+			const dueAt = deadline.getTime();
+			if (!Number.isFinite(dueAt) || dueAt <= Date.now()) return;
+			return planWake(instance.id, dueAt, true, (waited) =>
+				admitRefreshInstance(instance, false, 0, 0, "provider-unavailable-cooldown", {
+					delay: TRANSIENT_IDENTITY_RETRY_DELAYS_MS[0],
+					recheckOwner: waited,
+					recovery: true,
+				}),
+			);
+		}
+
+		// Arm only after the guard releases successfully, keeping the original due time.
+		function planContinuation(
 			instance: ServiceInstance,
 			delay: number,
 			transientIdentityRetry: number,
@@ -391,24 +464,20 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			automaticRenewal: AutomaticObservationRenewalMode | "none" = "none",
 			resumeFailed = false,
 			completedRunRetry?: CompletedRunRetry,
+			deferred?: "recovery" | "page",
 		) {
-			if (closing || pendingInstanceIds.has(instance.id)) return;
-			pendingInstanceIds.add(instance.id);
-			const handle = setTimeout(() => {
-				continuationHandles.delete(handle);
-				pendingInstanceIds.delete(instance.id);
-				void admitRefreshInstance(
+			const recovery = deferred === "recovery";
+			return planWake(instance.id, Date.now() + delay, recovery, () =>
+				admitRefreshInstance(
 					instance,
 					resumeFailed,
 					transientIdentityRetry,
 					catalogReplans,
 					automaticRenewal,
-					delay,
-					"detached",
+					{ delay, recheckOwner: deferred !== undefined, recovery },
 					completedRunRetry,
-				);
-			}, delay);
-			continuationHandles.add(handle);
+				),
+			);
 		}
 
 		async function admitRefreshInstance(
@@ -417,14 +486,42 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			transientIdentityRetry = 0,
 			catalogReplans = 0,
 			automaticRenewal: AutomaticObservationRenewalMode | "none" = "none",
-			admissionRetryDelay: number = TRANSIENT_IDENTITY_RETRY_DELAYS_MS[0],
-			observation: "detached" | "covered-by-round" = "detached",
+			source: "manual" | "covered-by-round" | Timer = "manual",
 			completedRunRetry?: CompletedRunRetry,
 		): Promise<void> {
-			if (closing || runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id))
-				return;
+			if (closing || runningInstances.has(instance.id) || hasContinuation(instance.id)) return;
+			const timer = typeof source === "object" ? source : undefined;
+			// Reserve through proof and release, including when a manual request races the timer.
+			runningInstances.add(instance.id);
+			const competing = wakes.get(instance.id);
+			let resumeCompeting = false;
+			let entered = false;
+			let busy = false;
+			let arm: (() => boolean) | undefined;
 			try {
-				await runAccepted(() => {
+				arm = await runAccepted(async () => {
+					entered = true;
+					if (closing) return;
+					cancelRecovery(instance.id);
+					if (timer?.recheckOwner) {
+						const current = await app.prisma.serviceInstance.findFirst({
+							where: {
+								id: instance.id,
+								userId: instance.userId,
+								service: { in: ["JELLYFIN", "EMBY"] },
+								enabled: true,
+							},
+						});
+						if (
+							closing ||
+							!current ||
+							!sameProviderPublicationAuthority(
+								createProviderPublicationAuthority(instance),
+								createProviderPublicationAuthority(current),
+							)
+						)
+							return;
+					}
 					const refresh = () =>
 						refreshInstance(
 							instance,
@@ -434,24 +531,37 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 							automaticRenewal,
 							completedRunRetry,
 						);
-					return observation === "covered-by-round"
+					return source === "covered-by-round"
 						? refresh()
 						: app.schedulerRegistry.observeAlreadyAdmitted(JOB_ID.jellyfinEpisodeCache, refresh);
 				});
 			} catch (error) {
-				if (!(error instanceof CleanupMaintenanceConflictError)) throw error;
-				// Maintenance did not run a provider attempt or consume either retry budget.
-				scheduleContinuation(
+				if (entered) throw error;
+				if (!(error instanceof CleanupMaintenanceConflictError)) {
+					if (!isRestoreRuntimeContention(error)) throw error;
+					if (!timer) {
+						resumeCompeting = true;
+						throw error;
+					}
+					busy = true;
+				}
+				cancelRecovery(instance.id);
+				arm = planContinuation(
 					instance,
-					Math.max(TRANSIENT_IDENTITY_RETRY_DELAYS_MS[0], admissionRetryDelay),
+					Math.max(TRANSIENT_IDENTITY_RETRY_DELAYS_MS[0], timer?.delay ?? 0),
 					transientIdentityRetry,
 					catalogReplans,
 					automaticRenewal,
 					resumeFailed,
 					completedRunRetry,
+					timer?.recovery ? "recovery" : "page",
 				);
-				app.log.debug("Jellyfin episode cache page paused for database maintenance");
+			} finally {
+				runningInstances.delete(instance.id);
+				competing?.settleCompetition?.(resumeCompeting);
 			}
+			const armed = arm?.();
+			if (armed && !entered) logDeferral(busy);
 		}
 
 		async function refreshAllEpisodeCaches(
@@ -511,7 +621,6 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 									0,
 									0,
 									automaticRenewal,
-									undefined,
 									"covered-by-round",
 								);
 							}),
@@ -543,7 +652,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						});
 						if (!instance) return { status: "ineligible" };
 						if (closing) return { status: "unavailable" };
-						if (runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id)) {
+						if (runningInstances.has(instance.id) || hasContinuation(instance.id)) {
 							return { status: "accepted" };
 						}
 						const backgroundTask = admitRefreshInstance(instance, true);
@@ -584,11 +693,8 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			unregisterRetry();
 			if (timeoutHandle) clearTimeout(timeoutHandle);
 			if (intervalHandle) clearInterval(intervalHandle);
-			for (const handle of continuationHandles) clearTimeout(handle);
-			continuationHandles.clear();
-			for (const { handle } of recoveryHandles.values()) clearTimeout(handle);
-			recoveryHandles.clear();
-			pendingInstanceIds.clear();
+			for (const { handle } of wakes.values()) clearTimeout(handle);
+			wakes.clear();
 			timeoutHandle = null;
 			intervalHandle = null;
 		}
