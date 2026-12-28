@@ -21,6 +21,11 @@ import {
 // predate strict checks of TMDb IDs and the media type of Resume entries.
 export const MAPPED_JELLYFIN_GENERATION_PREFIX = "jellyfin-mapped-v2-";
 
+// The aggregated rows alone cannot distinguish two people with the same
+// display name or different editions under one provider key. Only a new
+// collection can attest to both properties. This marker grants no authority.
+export const DISTINCT_JELLYFIN_GENERATION_PREFIX = `${MAPPED_JELLYFIN_GENERATION_PREFIX}distinct-`;
+
 interface JellyfinLibraryGenerationMetadataBaseV1 {
 	version: 1;
 	provider: "jellyfin" | "emby";

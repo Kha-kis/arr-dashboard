@@ -32,7 +32,7 @@ import {
 	type JellyfinEpisodeRow,
 	type JellyfinObservation,
 	type TransactionReader as JellyfinTransactionReader,
-	readCurrentJellyfinOnDeckPreview,
+	readCurrentJellyfinPreview,
 	readOwnedJellyfinObservation,
 	readOwnedJellyfinObservationInTransaction,
 } from "../jellyfin/jellyfin-evidence-repository.js";
@@ -123,6 +123,7 @@ import {
 	isSupportedEpisodeCleanupRule,
 	toEpisodeTargetMetadata,
 } from "./episode-scope.js";
+import { jellyfinDryRunSummary } from "./jellyfin-dry-run-summary.js";
 import {
 	prepareMediaServerRescans,
 	rescanMediaType,
@@ -7506,40 +7507,53 @@ async function evaluateAllItems(
 		(requesterWatchSourceFamilies.has("jellyfin") && hasSeerrRules);
 	// A preview represents the configured run. Never predict an actionable
 	// result from a partial watch observation, even on the preview endpoint.
-	let dryRunJellyfinOnDeck: ReadonlyMap<string, boolean> | undefined;
-	if (
-		purpose === "preview" &&
-		config.dryRunMode &&
+	const deckOnly =
 		activeTypes.has("jellyfin_on_deck") &&
 		![...activeTypes].some((type) => type.startsWith("jellyfin_") && type !== "jellyfin_on_deck") &&
-		!requesterWatchSourceFamilies.has("jellyfin") &&
-		!persistedEpisodeRules.some((rule) => rule.enabled)
-	) {
+		!requesterWatchSourceFamilies.has("jellyfin");
+	const dryRun =
+		purpose === "preview" &&
+		config.dryRunMode &&
+		!persistedEpisodeRules.some((rule) => rule.enabled);
+	const jellyfinSummary =
+		dryRun &&
+		!deckOnly &&
+		(activeTypes.has("jellyfin_watched_by") || activeTypes.has("jellyfin_user_rating"))
+			? jellyfinDryRunSummary(seriesRules)
+			: undefined;
+	const loadPreview = async () => {
 		const sources = instances.filter(
 			(i) => i.enabled && (i.service === "JELLYFIN" || i.service === "EMBY"),
 		);
 		const source = sources[0];
-		if (sources.length === 1 && source?.service === "JELLYFIN") {
-			dryRunJellyfinOnDeck = await readCurrentJellyfinOnDeckPreview({
-				prisma: deps.prisma as never,
-				userId: config.userId,
-				instanceId: source.id,
-				connectionGeneration: source.connectionGeneration,
-				identityGeneration: source.identityGeneration,
-				now,
-				maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
-			});
-			if (dryRunJellyfinOnDeck)
-				warnings.push(
-					"This dry run uses verified Jellyfin Continue Watching entries only. Live cleanup still requires complete watch evidence.",
-				);
-		}
-	}
+		if (sources.length !== 1 || source?.service !== "JELLYFIN") return;
+		return readCurrentJellyfinPreview({
+			purpose: deckOnly ? "deck" : "observations",
+			prisma: deps.prisma as never,
+			userId: config.userId,
+			instanceId: source.id,
+			connectionGeneration: source.connectionGeneration,
+			identityGeneration: source.identityGeneration,
+			now,
+			maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
+		});
+	};
+	// A validated partial generation cannot also grant the normal mutation
+	// snapshot. Avoid loading the entire catalog a second time in that case.
+	const partial = dryRun && (deckOnly || jellyfinSummary) ? await loadPreview() : undefined;
+	const dryRunJellyfinOnDeck = deckOnly ? partial?.onDeck : undefined;
+	if (dryRunJellyfinOnDeck)
+		warnings.push(
+			"This dry run uses verified Jellyfin Continue Watching entries only. Live cleanup still requires complete watch evidence.",
+		);
 	const jellyfinSnapshot =
-		hasJellyfinRules && !dryRunJellyfinOnDeck
-			? await loadJellyfinDataSnapshot(deps, config.userId)
-			: undefined;
+		hasJellyfinRules && !partial ? await loadJellyfinDataSnapshot(deps, config.userId) : undefined;
 	const jellyfinMap = jellyfinSnapshot?.value;
+	// Observed positives stay outside evaluation, selection and action authority.
+	const dryRunFacts = partial?.observations;
+	const enabledTargets = dryRunFacts
+		? new Set(instances.filter((i) => i.enabled).map((i) => i.id))
+		: undefined;
 
 	// Prefetch Plex episode data if episode completion rule is active
 	const hasEpisodeCompletionRules = activeTypes.has("plex_episode_completion");
@@ -7731,10 +7745,12 @@ async function evaluateAllItems(
 			const instanceService = instanceServiceMap.get(item.instanceId);
 			if (!instanceService) continue; // Skip orphaned cache items with no matching instance
 
-			const policy =
-				useCachedQuiSeedingGate && isQuiSeedingState(item.torrentState)
-					? { kind: "no_match" as const }
-					: evaluateItemPolicyState(item, seriesRules, instanceService, batchCtx, failedSources);
+			const seeding = useCachedQuiSeedingGate && isQuiSeedingState(item.torrentState);
+			if (!seeding && dryRunFacts && enabledTargets?.has(item.instanceId))
+				jellyfinSummary?.observe(item, instanceService, dryRunFacts);
+			const policy = seeding
+				? { kind: "no_match" as const }
+				: evaluateItemPolicyState(item, seriesRules, instanceService, batchCtx, failedSources);
 			if (
 				policy.kind === "cleanup" &&
 				!(await revalidateMatchedTargetWatchFacts(
@@ -7807,6 +7823,8 @@ async function evaluateAllItems(
 		if (batch.length < CACHE_QUERY_BATCH_SIZE) break;
 	}
 
+	const summary = jellyfinSummary?.message();
+	if (summary) warnings.push(summary);
 	return {
 		flagged,
 		totalEvaluated,

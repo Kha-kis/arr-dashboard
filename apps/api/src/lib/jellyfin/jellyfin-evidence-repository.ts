@@ -14,6 +14,7 @@ import {
 } from "./jellyfin-episode-catalog-provenance.js";
 import { fingerprintJellyfinEpisodeParentDependency } from "./jellyfin-episode-parent-dependency.js";
 import {
+	DISTINCT_JELLYFIN_GENERATION_PREFIX,
 	decodeJellyfinEpisodeGenerationMetadata,
 	decodeJellyfinLibraryGenerationMetadata,
 	fingerprintJellyfinEpisodeDisplayRows,
@@ -1440,17 +1441,29 @@ export async function validateOwnedJellyfinLibraryDisplaySnapshot(
 	return result ? { ...result, mutationAvailable: false, authority: null } : null;
 }
 
+export type JellyfinDryRunObservation = {
+	readonly favorite: boolean;
+	readonly observedViewerNames: ReadonlySet<string>;
+};
+
 /**
  * A dry run can ask a narrower question than whether all watch data is
  * actionable. Keep the answer separate from JellyfinObservationAuthority.
  * An absent or ambiguously mapped item never means "not on deck".
  */
-export async function readCurrentJellyfinOnDeckPreview(
+export async function readCurrentJellyfinPreview(
 	input: Omit<JellyfinObservationInput, "cacheType" | "mode"> & {
+		purpose: "deck" | "observations";
 		connectionGeneration: number;
 		identityGeneration: number;
 	},
-): Promise<ReadonlyMap<string, boolean> | undefined> {
+): Promise<
+	| {
+			onDeck: ReadonlyMap<string, boolean>;
+			observations?: ReadonlyMap<string, JellyfinDryRunObservation>;
+	  }
+	| undefined
+> {
 	const materialized = await runSerializable<JellyfinLibraryDisplaySnapshot | null>(
 		input.prisma,
 		async (tx) => {
@@ -1523,7 +1536,34 @@ export async function readCurrentJellyfinOnDeckPreview(
 			return;
 		current.set(key, row.onDeck);
 	}
-	return current;
+	if (
+		input.purpose === "deck" ||
+		!observation.generationId.startsWith(DISTINCT_JELLYFIN_GENERATION_PREFIX)
+	)
+		return { onDeck: current };
+	const attributed = observation.providerStatus.domains?.filter(
+		(d) => d.domain === "watch-attribution",
+	);
+	const hasViewers =
+		attributed?.length === 1 &&
+		attributed[0]?.evidence === "positive-only" &&
+		attributed[0]?.valueSemantics === "lower-bound";
+	const observations = new Map<string, JellyfinDryRunObservation>();
+	for (const row of observation.rows) {
+		const names: unknown = JSON.parse(row.watchedByUsers);
+		if (
+			!Array.isArray(names) ||
+			names.some((name) => typeof name !== "string" || !name.trim() || name.trim() !== name)
+		)
+			return { onDeck: current };
+		const favorite = row.userRating === 10;
+		const observedViewerNames = new Set<string>(
+			hasViewers && row.watchCount > 0 ? names.map((name) => name.toLowerCase()) : [],
+		);
+		if (favorite || observedViewerNames.size > 0)
+			observations.set(`${row.mediaType}:${row.tmdbId}`, { favorite, observedViewerNames });
+	}
+	return { onDeck: current, observations };
 }
 
 export async function readOwnedJellyfinObservationInTransaction(

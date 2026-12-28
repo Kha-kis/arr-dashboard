@@ -23,7 +23,7 @@ const schema = new SqliteSchemaFixture();
 beforeAll(() => schema.initialize(), 60_000);
 afterAll(() => schema.dispose());
 
-async function setup() {
+async function setup(version = "12.4.0") {
 	const dir = mkdtempSync(join(tmpdir(), "jellyfin-saved-read-"));
 	const db = join(dir, "config.db");
 	schema.copyTo(db);
@@ -44,13 +44,13 @@ async function setup() {
 		debug: vi.fn(),
 		trace: vi.fn(),
 	} as unknown as FastifyBaseLogger;
-	const server = { Id: "fixture-server", ServerName: "Synthetic", Version: "12.4.0" };
+	const server = { Id: "fixture-server", ServerName: "Synthetic", Version: version };
 	const series = Array.from({ length: 8 }, (_, i) => ({
 		Id: `series-${i}`,
 		Name: `Series ${i}`,
 		Type: "Series",
 		ProviderIds: { Tmdb: String(100 + i) },
-		UserData: { Played: i === 0, PlayCount: i === 0 ? 2 : 0 },
+		UserData: { IsFavorite: i === 0, Played: i === 0, PlayCount: i === 0 ? 2 : 0 },
 	}));
 	const seasons = series.slice(0, 7).map((parent, i) => ({
 		Id: `season-${i}`,
@@ -69,7 +69,12 @@ async function setup() {
 	const page = (Items: unknown[]) => ({ Items, TotalRecordCount: Items.length, StartIndex: 0 });
 	const requests: string[] = [];
 	const rejected: string[] = [];
-	const upstream = { revoked: false, missingParent: false, changedView: false };
+	const upstream = {
+		duplicateName: false,
+		revoked: false,
+		missingParent: false,
+		changedView: false,
+	};
 	const episodeReads: Array<string | null> = [];
 	// The page worker has its own fetch. Keep its sole endpoint on loopback
 	// and verify the same saved authorization as the discovery client.
@@ -121,6 +126,39 @@ async function setup() {
 		const { origin, pathname, searchParams } = new URL(request.url);
 		requests.push(pathname);
 		if (
+			origin === "https://seerr.example.test" &&
+			request.method === "GET" &&
+			pathname === "/api/v1/request" &&
+			request.headers.get("X-Api-Key") === "fake-seerr"
+		) {
+			const dates = {
+				createdAt: "2024-01-01T00:00:00.000Z",
+				updatedAt: "2024-01-02T00:00:00.000Z",
+			};
+			return Response.json({
+				pageInfo: { pages: 1, results: 1, page: 1, pageSize: 100 },
+				results: [
+					{
+						id: 77,
+						type: "tv",
+						is4k: false,
+						media: { id: 77, tmdbId: 100, mediaType: "tv", status: 5, ...dates },
+						status: 5,
+						requestedBy: {
+							id: 9,
+							displayName: "Local",
+							permissions: 0,
+							requestCount: 1,
+							userType: 1,
+							...dates,
+						},
+						...dates,
+					},
+				],
+			});
+		}
+
+		if (
 			origin === "https://sonarr.example.test" &&
 			request.method === "GET" &&
 			pathname === "/api/v3/series/100" &&
@@ -154,11 +192,16 @@ async function setup() {
 		}
 		if (pathname === "/System/Info") return Response.json(server);
 		if (upstream.revoked) return new Response(null, { status: 401 });
-		switch (pathname) {
+		switch (
+			upstream.duplicateName ? pathname.replace("/Users/alias/", "/Users/viewer/") : pathname
+		) {
 			case "/Sessions":
 				return Response.json([]);
 			case "/Users":
-				return Response.json([{ Id: "viewer", Name: "Local" }]);
+				return Response.json([
+					{ Id: "viewer", Name: "Local" },
+					...(upstream.duplicateName ? [{ Id: "alias", Name: "local" }] : []),
+				]);
 			case "/Users/viewer/Views":
 				return Response.json(
 					page([
@@ -197,7 +240,7 @@ async function setup() {
 	});
 	expect(await testServiceConnection(baseUrl, key, "jellyfin")).toMatchObject({
 		success: true,
-		version: "12.4.0",
+		version,
 	});
 	await prisma.user.create({ data: { id: userId, username: "test" } });
 	const credential = encryptor.encrypt(key);
@@ -674,3 +717,157 @@ it.each(["consistent", "different parent", "parent collision", "different child 
 			expect((await read()).filter((row) => row.onDeck).map((row) => row.tmdbId)).toEqual([100]);
 	},
 );
+
+it("shows positive Jellyfin evidence in a configured dry run without selecting incomplete items", async () => {
+	const f = await setup("10.11.11");
+	const { prisma, userId, id } = f;
+	let reads = 0;
+	const counted = prisma.$extends({
+		query: {
+			jellyfinCache: {
+				async findMany({ args, query }) {
+					reads++;
+					return query(args);
+				},
+			},
+		},
+	});
+	const deps = { ...cleanupDeps(f), prisma: counted as unknown as typeof prisma };
+	const saved = await prisma.libraryCleanupRule.findUniqueOrThrow({
+		where: { id: "fixture-deck-rule" },
+	});
+	const configId = saved.configId;
+	const rule = (ruleType: string, parameters: Record<string, unknown>, retentionMode = false) => ({
+		configId,
+		name: ruleType,
+		ruleType,
+		parameters: JSON.stringify(parameters),
+		retentionMode,
+		priority: 1,
+		enabled: true,
+		serviceFilter: JSON.stringify(["SONARR"]),
+		targetScope: "series",
+		action: "unmonitor",
+	});
+	const rating = rule("jellyfin_user_rating", { operator: "greater_than", rating: 9.5 }, true);
+	const viewer = rule("jellyfin_watched_by", { operator: "includes_any", userNames: ["Local"] });
+	const requester = {
+		...rule("seerr_requester_watched", {}),
+		operator: "AND",
+		conditions: JSON.stringify([
+			{ ruleType: "seerr_requester_watched", parameters: {} },
+			{ ruleType: "age", parameters: { operator: "older_than", days: 1 } },
+		]),
+	};
+	const credential = f.encryptor.encrypt("fake-seerr");
+	await prisma.serviceInstance.create({
+		data: {
+			userId,
+			service: "SEERR",
+			label: "Seerr",
+			baseUrl: "https://seerr.example.test",
+			encryptedApiKey: credential.value,
+			encryptionIv: credential.iv,
+		},
+	});
+	const change = async (
+		...rules: Array<
+			typeof viewer & { instanceFilter?: string; operator?: string; conditions?: string }
+		>
+	) => {
+		await prisma.libraryCleanupRule.deleteMany({ where: { configId } });
+		for (const [i, r] of rules.entries())
+			await prisma.libraryCleanupRule.create({ data: { ...r, priority: i + 1 } });
+	};
+	const check = async (run: typeof executeCleanupPreview) => {
+		const result = await run(deps, userId);
+		expect(result).toMatchObject({
+			isDryRun: true,
+			itemsFlagged: 0,
+			itemsRemoved: 0,
+			itemsUnmonitored: 0,
+			itemsFilesDeleted: 0,
+			details: [],
+			prefetchHealth: { plex: "skipped", jellyfin: "failed" },
+		});
+		expect(result.previewSelection?.total).toBe(0);
+		const info = result.warnings?.find((s) => s.startsWith("Jellyfin dry-run evidence"));
+		if (info) expect(info).not.toMatch(/Local|fixture-owner|private-title|api.key/i);
+		return info;
+	};
+	await change(rating);
+	expect(await check(executeCleanupPreview)).toContain("1 with a confirmed favorite");
+	expect(reads).toBe(1);
+	await change(viewer);
+	reads = 0;
+	expect(await check(executeCleanupPreview)).toContain("1 with a matching viewer");
+	expect(reads).toBe(1);
+	const sonarr = await prisma.serviceInstance.findFirstOrThrow({
+		where: { userId, service: "SONARR" },
+	});
+	await prisma.serviceInstance.update({ where: { id: sonarr.id }, data: { enabled: false } });
+	const excluded = await executeCleanupPreview(deps, userId);
+	expect(excluded.warnings?.some((s) => s.startsWith("Jellyfin dry-run evidence")) ?? false).toBe(
+		false,
+	);
+	expect(excluded.itemsFlagged).toBe(0);
+	await prisma.serviceInstance.update({ where: { id: sonarr.id }, data: { enabled: true } });
+	await change(requester);
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	await change(rating, viewer, requester);
+	for (const run of [executeCleanupPreview, executeCleanupRun]) {
+		const info = await check(run);
+		expect(info).toContain("1 with a matching viewer");
+		expect(info).toContain("1 with a confirmed favorite");
+		expect(info).toContain("incomplete");
+	}
+	expect(f.requests.filter((path) => path === "/api/v1/request")).toHaveLength(6);
+	await change(
+		rule("jellyfin_watched_by", { operator: "excludes_all", userNames: ["Missing"] }),
+		rule("jellyfin_user_rating", { operator: "unrated" }, true),
+	);
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	await change(
+		{ ...viewer, instanceFilter: JSON.stringify(["not-in-scope"]) },
+		rule("jellyfin_watched_by", { operator: "includes_any", userNames: ["Other"] }),
+	);
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	await change(viewer);
+	const where = { instanceId_cacheType: { instanceId: id, cacheType: "jellyfin" } };
+	const original = await prisma.cacheRefreshStatus.findUniqueOrThrow({ where });
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: { generationId: "jellyfin-mapped-v2-previous" },
+	});
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: {
+			generationId: original.generationId,
+			lastAttemptAt: new Date(),
+			lastAttemptResult: "failed",
+		},
+	});
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	await prisma.cacheRefreshStatus.update({
+		where,
+		data: { lastAttemptAt: original.lastAttemptAt, lastAttemptResult: original.lastAttemptResult },
+	});
+	expect(await check(executeCleanupPreview)).toBeDefined();
+	f.upstream.duplicateName = true;
+	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	f.upstream.duplicateName = false;
+	f.series.push({ ...f.series[0]!, Id: "same-title-different-edition" });
+	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
+	expect(await check(executeCleanupPreview)).toBeUndefined();
+	f.series.pop();
+	expect(await f.refresh()).toMatchObject({ complete: true, errors: 0 });
+	expect(await check(executeCleanupPreview)).toBeDefined();
+	await prisma.libraryCleanupConfig.update({ where: { userId }, data: { dryRunMode: false } });
+	const livePreview = await executeCleanupPreview(deps, userId);
+	expect(livePreview.itemsFlagged).toBe(0);
+	expect(livePreview.warnings?.some((w) => w.startsWith("Jellyfin dry-run evidence"))).toBe(false);
+	expect(await prisma.libraryCleanupApproval.count()).toBe(0);
+	expect(f.rejected).toEqual([]);
+}, 60_000);

@@ -47,6 +47,7 @@ import {
 	type JellyfinUser,
 } from "./jellyfin-client.js";
 import {
+	DISTINCT_JELLYFIN_GENERATION_PREFIX,
 	encodeJellyfinLibraryGenerationMetadata,
 	fingerprintJellyfinLibraryRows,
 	type JellyfinLibraryGenerationMetadataV1,
@@ -164,6 +165,7 @@ export interface JellyfinCacheSnapshotRow {
 }
 
 export interface JellyfinCacheSnapshot {
+	distinctIdentities?: boolean;
 	rows: JellyfinCacheSnapshotRow[];
 	users: Array<{ id: string; name: string }>;
 	libraries: Array<{
@@ -407,10 +409,10 @@ async function runOwnedJellyfinCacheAttempt(
 					throw new ProviderObservationCoordinatorError("receipt-invalid");
 				}
 				const rows = collected.snapshot.rows;
-				const generationId =
-					provider === "jellyfin"
-						? `${MAPPED_JELLYFIN_GENERATION_PREFIX}${randomUUID()}`
-						: randomUUID();
+				const prefix = collected.snapshot.distinctIdentities
+					? DISTINCT_JELLYFIN_GENERATION_PREFIX
+					: MAPPED_JELLYFIN_GENERATION_PREFIX;
+				const generationId = provider === "jellyfin" ? `${prefix}${randomUUID()}` : randomUUID();
 				let generationMetadata: string;
 				try {
 					const metadata: JellyfinLibraryGenerationMetadataV1 = collected.complete
@@ -701,7 +703,10 @@ export async function collectJellyfinCacheLiveEvidence(
 			return unknown({ errors: 1, errorMessages: ["no-users"], units: [] });
 		}
 		const userIds = new Set<string>();
+		const viewerNames = new Set<string>();
 		for (const user of users) {
+			if (user.name.trim() && user.name === user.name.trim())
+				viewerNames.add(user.name.normalize("NFKC").toLowerCase());
 			if (!user.id.trim() || userIds.has(user.id)) {
 				log.warn(
 					{ category: "invalid-user-identity" },
@@ -1174,6 +1179,10 @@ export async function collectJellyfinCacheLiveEvidence(
 			completedAt,
 			receipt,
 			snapshot: {
+				// sourceIdentity rejects reassignment in the collector. Check its
+				// inverse too, while the per-edition IDs are still available.
+				distinctIdentities:
+					complete && sourceIdentity.size === rows.length && viewerNames.size === users.length,
 				rows,
 				users: users
 					.map((user) => ({ id: user.id, name: user.name }))
