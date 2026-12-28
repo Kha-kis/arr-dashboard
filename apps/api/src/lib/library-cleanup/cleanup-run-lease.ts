@@ -43,21 +43,38 @@ export async function acquireCleanupRunLease(
 	configId: string,
 	now: Date = new Date(),
 	runClaimToken: string = randomUUID(),
+	unclaimedDueAt?: Date,
 ): Promise<string | null> {
 	const claimed = await updateCleanupRunClaim(
 		prisma,
-		{
-			id: configId,
-			userId,
-			OR: [
-				{ runClaimToken: null },
-				{ runClaimedAt: null },
-				{ runClaimedAt: { lt: new Date(now.getTime() - CLEANUP_RUN_LEASE_MS) } },
-			],
-		},
+		// The scheduler may have read this row before a different owner paused.
+		// When exclusive recovery was refused, guard the write itself, even if
+		// that intervening owner's heartbeat is already overdue.
+		unclaimedDueAt
+			? { id: configId, userId, enabled: true, nextRunAt: unclaimedDueAt, runClaimToken: null }
+			: {
+					id: configId,
+					userId,
+					OR: [
+						{ runClaimToken: null },
+						{ runClaimedAt: null },
+						{ runClaimedAt: { lt: new Date(now.getTime() - CLEANUP_RUN_LEASE_MS) } },
+					],
+				},
 		{ runClaimToken, runClaimedAt: now },
 	);
 	return claimed ? runClaimToken : null;
+}
+
+// A settings change can supersede the due time after successful work. A
+// missed comparison preserves the newer schedule and the actual run result.
+export function completeUnclaimedSchedule(
+	prisma: CleanupExecutorDeps["prisma"],
+	slot: { id: string; userId: string; dueAt: Date; runClaimToken: string | null },
+	data: { lastRunAt: Date; nextRunAt: Date },
+): Promise<boolean> {
+	const { id, userId, dueAt, runClaimToken } = slot;
+	return updateCleanupRunClaim(prisma, { id, userId, nextRunAt: dueAt, runClaimToken }, data);
 }
 
 /**
@@ -77,10 +94,8 @@ export async function recoverExpiredCleanupRunLeases(
 	});
 	if (!expired.length) return 0;
 	// An overdue heartbeat can belong to a paused process that has not
-	// settled its provider request. Exclude other local operations and let
-	// the database compare-and-set reject any intervening heartbeat.
-	// Let an occupied gate abort the whole recovery tick. Continuing to
-	// stale approval recovery could clear a claim still held by that owner.
+	// settled its provider request. On conflict the scheduler must leave
+	// claimed configurations and their in-flight approvals alone.
 	return withExclusiveCleanupOperationGuard(async () => {
 		let released = 0;
 		for (const { id, userId, runClaimToken, runClaimedAt } of expired) {
@@ -138,12 +153,19 @@ export interface CleanupRunLease {
 }
 
 export async function startCleanupRunLease(
-	deps: Pick<CleanupExecutorDeps, "prisma" | "log">,
+	deps: Pick<CleanupExecutorDeps, "prisma" | "log" | "unclaimedSchedule">,
 	userId: string,
 	configId: string,
 ): Promise<CleanupRunLease> {
 	const { prisma, log } = deps;
-	const runClaimToken = await acquireCleanupRunLease(prisma, userId, configId);
+	const runClaimToken = await acquireCleanupRunLease(
+		prisma,
+		userId,
+		configId,
+		new Date(),
+		randomUUID(),
+		deps.unclaimedSchedule?.dueAt,
+	);
 	if (!runClaimToken) throw new CleanupRunAlreadyInProgressError();
 
 	let runLeaseLost = false;

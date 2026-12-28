@@ -1516,9 +1516,16 @@ export function createJellyfinEpisodeWorkItemRunner(
 					deferredForReplay = await hasActiveJellyfinEpisodeReplay(replayInput, tx);
 					return !deferredForReplay;
 				};
-				if (invalidateRun)
-					await invalidateJellyfinEpisodeAttempt({ ...replayInput, now, canInvalidate: canSettle });
-				else
+				if (invalidateRun) {
+					const settlement = await invalidateJellyfinEpisodeAttempt({
+						...replayInput,
+						now,
+						canInvalidate: canSettle,
+					});
+					if (!deferredForReplay && settlement === "superseded") {
+						return { ...emptyEpisodeProgress(), superseded: true };
+					}
+				} else
 					await finishProviderCacheRefreshAttemptFailure(
 						context.prisma,
 						"jellyfin_episode",
@@ -1585,7 +1592,11 @@ export function createJellyfinEpisodeWorkItemRunner(
 						"scope-discovery-failed",
 						"scope-viewer-invalid",
 					);
-					return await failFinalization(true);
+					const settled = await failFinalization(true);
+					return !settled.superseded &&
+						(settled.state === "failed" || settled.state === "invalidated")
+						? { ...settled, failureCategory: "scope-viewer-invalid" }
+						: settled;
 				}
 				logJellyfinEpisodePrePageFailure(context.log, classifyJellyfinEpisodeScopeFailure(error));
 				if (isIdentityUnavailable(error)) {

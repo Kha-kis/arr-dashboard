@@ -12,7 +12,7 @@ import type { FastifyBaseLogger } from "fastify";
 import type { ArrClientFactory } from "../arr/client-factory.js";
 import type { Encryptor } from "../auth/encryption.js";
 import type { NotificationPayload } from "../notifications/types.js";
-import type { PrismaClient } from "../prisma.js";
+import type { Prisma, PrismaClient } from "../prisma.js";
 import {
 	passthroughTickWrapper,
 	type TickWrapper,
@@ -38,7 +38,7 @@ import {
 	CleanupMaintenanceConflictError,
 	withCleanupOperationGuard,
 } from "./cleanup-maintenance-gate.js";
-import { recoverExpiredCleanupRunLeases } from "./cleanup-run-lease.js";
+import { completeUnclaimedSchedule, recoverExpiredCleanupRunLeases } from "./cleanup-run-lease.js";
 import {
 	recoverAllPendingTerminalAudits,
 	retryAllPendingMediaServerRescans,
@@ -223,15 +223,8 @@ export class CleanupScheduler {
 
 	private async recoverInterruptedSonarrEpisodePhases(
 		stuckThreshold: Date,
-		staleRunLeaseThreshold: Date,
+		recoverableConfigWhere: Prisma.LibraryCleanupConfigWhereInput,
 	): Promise<void> {
-		const recoverableConfigWhere = {
-			OR: [
-				{ runClaimToken: null },
-				{ runClaimedAt: null },
-				{ runClaimedAt: { lt: staleRunLeaseThreshold } },
-			],
-		};
 		const transitions = [
 			{
 				fromStatus: "executing",
@@ -343,11 +336,14 @@ export class CleanupScheduler {
 	/**
 	 * Check if a cleanup run should execute and run it.
 	 */
-	private async runDueCleanup(onOwnerResolved?: (userId: string) => void): Promise<void> {
+	private async runDueCleanup(
+		onOwnerResolved?: (userId: string) => void,
+		unclaimedOnly = false,
+	): Promise<void> {
 		// Find any user's config that is enabled and due for a run.
 		// (Single-admin app, so there's at most one config.)
 		const config = await this.prisma.libraryCleanupConfig.findFirst({
-			where: { enabled: true },
+			where: { enabled: true, ...(unclaimedOnly && { runClaimToken: null }) },
 		});
 
 		if (!config) return;
@@ -364,6 +360,23 @@ export class CleanupScheduler {
 		);
 
 		try {
+			const dueAt = config.nextRunAt;
+			const nextRunAt = new Date(now.getTime() + config.intervalHours * 60 * 60 * 1000);
+			const dates = { lastRunAt: now, nextRunAt };
+			let advanced = false;
+			const unclaimedSchedule = unclaimedOnly
+				? {
+						configId: config.id,
+						dueAt,
+						complete: async (runClaimToken: string | null) => {
+							advanced = await completeUnclaimedSchedule(
+								this.prisma,
+								{ id: config.id, userId: config.userId, dueAt, runClaimToken },
+								dates,
+							);
+						},
+					}
+				: undefined;
 			const result = await executeCleanupRun(
 				{
 					prisma: this.prisma,
@@ -373,25 +386,23 @@ export class CleanupScheduler {
 					quiFileHashIndexFactory: this.quiFileHashIndexFactory,
 					auditTrigger: "scheduled",
 					skipPendingMediaServerRescanRetry: true,
+					...(unclaimedSchedule && { unclaimedSchedule }),
 					log: this.logger,
 				},
 				config.userId,
 			);
 
-			// Calculate next run time
-			const nextRunAt = new Date(now.getTime() + config.intervalHours * 60 * 60 * 1000);
-
-			await this.prisma.libraryCleanupConfig.update({
-				where: { id: config.id },
-				data: { lastRunAt: now, nextRunAt },
-			});
+			if (!unclaimedOnly) {
+				await this.prisma.libraryCleanupConfig.update({ where: { id: config.id }, data: dates });
+				advanced = true;
+			}
 
 			this.logger.info(
 				{
 					itemsEvaluated: result.itemsEvaluated,
 					itemsFlagged: result.itemsFlagged,
 					itemsRemoved: result.itemsRemoved,
-					nextRunAt: nextRunAt.toISOString(),
+					...(advanced ? { nextRunAt: nextRunAt.toISOString() } : { scheduleAdvanced: false }),
 				},
 				"Scheduled library cleanup completed",
 			);
@@ -467,21 +478,42 @@ export class CleanupScheduler {
 				const staleRunLeaseThreshold = new Date(recoveryNow.getTime() - CLEANUP_RUN_LEASE_MS);
 				// Run even without pending approvals or a scheduled cleanup. Do not
 				// issue a write when the read found no expired token.
+				let unclaimedOnly = false;
 				try {
 					const released = await recoverExpiredCleanupRunLeases(this.prisma, recoveryNow);
 					if (released) this.logger.info({ released }, "Released expired library cleanup leases");
 				} catch (error) {
-					if (error instanceof CleanupMaintenanceConflictError) throw error;
-					this.logger.warn("Expired library cleanup leases could not be reconciled");
-					return;
+					if (!(error instanceof CleanupMaintenanceConflictError)) {
+						// Prisma error messages can contain the query and its values.
+						const code = error instanceof Error && "code" in error ? error.code : undefined;
+						this.logger.warn(
+							{
+								code:
+									typeof code === "string" && /^(?:P\d{4}|SQLITE_[A-Z_]+)$/.test(code)
+										? code
+										: "unknown",
+							},
+							"Expired library cleanup leases could not be reconciled",
+						);
+						return;
+					}
+					// Another local operation may still own an overdue claim. Pending
+					// approvals can expire, but no claimed run or retry may be taken over.
+					unclaimedOnly = true;
 				}
-				const recoverableConfigWhere = {
-					OR: [
-						{ runClaimToken: null },
-						{ runClaimedAt: null },
-						{ runClaimedAt: { lt: staleRunLeaseThreshold } },
-					],
-				};
+				const recoverableConfigWhere = unclaimedOnly
+					? { runClaimToken: null }
+					: {
+							OR: [
+								{ runClaimToken: null },
+								{ runClaimedAt: null },
+								{ runClaimedAt: { lt: staleRunLeaseThreshold } },
+							],
+						};
+				const runDue = () =>
+					this.runDueCleanup((userId) => {
+						notificationOwnerId = userId;
+					}, unclaimedOnly);
 				const dueApproval = await this.prisma.libraryCleanupApproval.findFirst({
 					where: {
 						OR: [
@@ -496,9 +528,7 @@ export class CleanupScheduler {
 					select: { id: true },
 				});
 				if (!dueApproval) {
-					await this.runDueCleanup((userId) => {
-						notificationOwnerId = userId;
-					});
+					await runDue();
 					return;
 				}
 				// Expire stale pending approvals
@@ -628,7 +658,7 @@ export class CleanupScheduler {
 					.catch((err) => {
 						this.logger.warn({ err }, "Failed to recover stuck approved cleanup items");
 					});
-				await this.recoverInterruptedSonarrEpisodePhases(stuckThreshold, staleRunLeaseThreshold);
+				await this.recoverInterruptedSonarrEpisodePhases(stuckThreshold, recoverableConfigWhere);
 				const executingRecoveryAuditRows = cleanupAuditEnabled(this.prisma)
 					? await this.prisma.libraryCleanupApproval.findMany({
 							where: {
@@ -783,9 +813,7 @@ export class CleanupScheduler {
 					.catch((err) => {
 						this.logger.warn({ err }, "Failed to recover stuck record-only cleanup retries");
 					});
-				await this.runDueCleanup((userId) => {
-					notificationOwnerId = userId;
-				});
+				await runDue();
 			});
 		} catch (error) {
 			this._isRunning = false;

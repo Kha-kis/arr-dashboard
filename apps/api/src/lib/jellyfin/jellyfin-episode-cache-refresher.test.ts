@@ -3915,6 +3915,47 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		expect(durable.invalidate).toHaveBeenCalledWith(state.prisma, "run-1", expect.any(Date));
 	});
 
+	it.each(["recorded", "superseded", "replay"] as const)(
+		"reports the final viewer refusal only if invalidation settled (%s)",
+		async (settlement) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			const client = configureDurableRun(state, 2);
+			const context = {
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log,
+				databaseUrl: "file:/config/prod.db",
+			};
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			client.getUsers.mockResolvedValue([
+				{ id: "user-1", name: "A" },
+				{ id: "user-1", name: "B" },
+			]);
+			replay.active.mockResolvedValueOnce(false);
+			if (settlement === "replay") {
+				replay.active.mockResolvedValueOnce(true);
+				durable.invalidateAttempt.mockImplementationOnce(async ({ canInvalidate }) => {
+					expect(await canInvalidate({})).toBe(false);
+					return "superseded";
+				});
+			} else durable.invalidateAttempt.mockResolvedValueOnce(settlement);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+			expect(durable.invalidateAttempt).toHaveBeenCalledOnce();
+			expect(durable.finalize).not.toHaveBeenCalled();
+			expect(result.complete).toBe(false);
+			expect(result.superseded).toBe(settlement === "superseded" ? true : undefined);
+			expect(result.errors).toBe(settlement === "replay" ? 0 : 1);
+			expect(result.errorMessages).toEqual(
+				settlement === "recorded" ? ["scope-viewer-invalid"] : [],
+			);
+			expect(result.failureCategory).toBe(
+				settlement === "recorded" ? "scope-viewer-invalid" : undefined,
+			);
+		},
+	);
+
 	it.each(["unique", "repeated"] as const)(
 		"settles the staged run when final discovery has a %s viewer",
 		async (stateName) => {
@@ -3942,7 +3983,13 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			} else {
 				expect(durable.finalize).not.toHaveBeenCalled();
 				expect(durable.invalidate).toHaveBeenCalledWith(state.prisma, "run-1", expect.any(Date));
-				expect(result).toMatchObject({ complete: false, errors: 1, upserted: 0 });
+				expect(result).toMatchObject({
+					complete: false,
+					errors: 1,
+					upserted: 0,
+					failureCategory: "scope-viewer-invalid",
+					errorMessages: ["scope-viewer-invalid"],
+				});
 			}
 		},
 	);

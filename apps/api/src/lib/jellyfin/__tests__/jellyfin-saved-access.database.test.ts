@@ -12,6 +12,7 @@ import {
 	executeCleanupPreview,
 	executeCleanupRun,
 } from "../../library-cleanup/cleanup-executor.js";
+import { buildCleanupNotification } from "../../library-cleanup/cleanup-scheduler.js";
 import { createArrServiceFingerprint } from "../../library-cleanup/shared-plex-safety.js";
 import { testServiceConnection } from "../../services/connection-tester.js";
 import { refreshOwnedJellyfinCache } from "../jellyfin-cache-refresher.js";
@@ -406,34 +407,34 @@ it("loads saved Jellyfin 12.4 credentials across restart and keeps an unauthoriz
 	const expected = {
 		isDryRun: true,
 		itemsEvaluated: 2,
-		itemsFlagged: 1,
+		itemsFlagged: 0,
 		itemsRemoved: 0,
 		itemsUnmonitored: 0,
 		itemsFilesDeleted: 0,
-		prefetchHealth: { jellyfin: "ok" },
+		details: [],
+		previewSelection: { total: 0, selectedFresh: 0 },
+		prefetchHealth: { jellyfin: "failed" },
 	};
-	expect(healthy).toMatchObject(expected);
-	expect(JSON.stringify(healthy.warnings ?? [])).not.toMatch(
-		/jellyfin.*unavailable|jellyfin.*failed/i,
-	);
-	expect(JSON.stringify(healthy.warnings ?? [])).toMatch(/continue watching/i);
-	expect(await executeCleanupRun(deps, userId)).toMatchObject(expected);
+	for (const result of [healthy, await executeCleanupRun(deps, userId)]) {
+		expect(result).toMatchObject(expected);
+		expect(result.warnings).toContainEqual(expect.stringContaining("1 on Continue Watching"));
+		expect(buildCleanupNotification(result)).toBeUndefined();
+	}
 	expect(await mutation()).toMatchObject({
 		available: false,
 		mutationAvailable: false,
 		authority: null,
 		rows: [],
 	});
-	// Each preview reads the one matched Sonarr target. Neither calls Jellyfin or mutates a provider.
-	expect(requests.slice(reads)).toEqual(["/api/v3/series/100", "/api/v3/series/100"]);
+	// No selection means no need to contact Sonarr, even for the scheduled dry run.
+	expect(requests).toHaveLength(reads);
 
-	const withheld = {
-		isDryRun: true,
-		itemsFlagged: 0,
-		itemsRemoved: 0,
-		itemsUnmonitored: 0,
-		itemsFilesDeleted: 0,
-		prefetchHealth: { jellyfin: "failed" },
+	const withheld = async () => {
+		const result = await preview();
+		expect(result).toMatchObject({ itemsFlagged: 0, prefetchHealth: { jellyfin: "failed" } });
+		expect(
+			result.warnings?.some((text) => text.startsWith("Jellyfin dry-run evidence")) ?? false,
+		).toBe(false);
 	};
 	const changeRule = (ruleType: string, parameters: Record<string, unknown>) =>
 		prisma.libraryCleanupRule.update({
@@ -442,13 +443,13 @@ it("loads saved Jellyfin 12.4 credentials across restart and keeps an unauthoriz
 		});
 	// A missing row in Sonarr's peer library is not a negative on-deck fact.
 	await changeRule("jellyfin_on_deck", { isDeck: false });
-	expect(await preview()).toMatchObject({ ...expected, itemsFlagged: 0 });
+	await withheld();
 	await changeRule("jellyfin_watch_count", { operator: "less_than", count: 2 });
-	expect(await preview()).toMatchObject(withheld);
+	await withheld();
 	await changeRule("jellyfin_on_deck", { isDeck: true });
 	// Even a preview must not predict an eligible live cleanup from this data.
 	await prisma.libraryCleanupConfig.update({ where: { userId }, data: { dryRunMode: false } });
-	expect(await preview()).toMatchObject(withheld);
+	await withheld();
 	await prisma.libraryCleanupConfig.update({ where: { userId }, data: { dryRunMode: true } });
 	const duplicate = await prisma.serviceInstance.create({
 		data: {
@@ -460,7 +461,7 @@ it("loads saved Jellyfin 12.4 credentials across restart and keeps an unauthoriz
 			encryptionIv: credential.iv,
 		},
 	});
-	expect(await preview()).toMatchObject(withheld);
+	await withheld();
 	await prisma.serviceInstance.update({ where: { id: duplicate.id }, data: { enabled: false } });
 	const statusKey = { instanceId_cacheType: { instanceId: id, cacheType: "jellyfin" } };
 	const stored = await prisma.cacheRefreshStatus.findUniqueOrThrow({ where: statusKey });
@@ -468,12 +469,12 @@ it("loads saved Jellyfin 12.4 credentials across restart and keeps an unauthoriz
 		where: statusKey,
 		data: { lastAttemptAt: new Date(stored.lastRefreshedAt!.getTime() - 10) },
 	});
-	expect(await preview()).toMatchObject(withheld);
+	await withheld();
 	await prisma.cacheRefreshStatus.update({
 		where: statusKey,
 		data: { lastAttemptAt: stored.lastAttemptAt },
 	});
-	expect(requests).toHaveLength(reads + 2);
+	expect(requests).toHaveLength(reads);
 	expect(await preview()).toMatchObject(expected);
 
 	// A protected connection check is not a promise that later endpoints allow access.
@@ -493,11 +494,11 @@ it("loads saved Jellyfin 12.4 credentials across restart and keeps an unauthoriz
 		itemsFilesDeleted: 0,
 	});
 	expect(JSON.stringify(unavailable.warnings)).toMatch(/jellyfin/i);
-	expect(unavailable).toMatchObject(withheld);
+	expect(unavailable.prefetchHealth?.jellyfin).toBe("failed");
 	upstream.revoked = false;
 	upstream.missingParent = true;
 	expect((await refresh()).complete).toBe(false);
-	expect(await preview()).toMatchObject(withheld);
+	await withheld();
 	expect(rejected).toEqual([]);
 	expect(JSON.stringify([healthy, unavailable, failure])).not.toContain(key);
 }, 30_000);
@@ -596,9 +597,7 @@ it("retains the ordinary provider evidence when all five domains are complete", 
 				],
 			},
 		});
-		expect(JSON.stringify(result.warnings)).not.toMatch(
-			/verified Jellyfin Continue Watching entries only/i,
-		);
+		expect(JSON.stringify(result.warnings)).not.toMatch(/Jellyfin dry-run evidence/i);
 	}
 });
 
@@ -711,9 +710,12 @@ it.each(["consistent", "different parent", "parent collision", "different child 
 		const preview = await executeCleanupPreview(cleanupDeps(fixture), userId);
 		expect(preview).toMatchObject({
 			isDryRun: true,
-			itemsFlagged: consistent ? 1 : 0,
-			prefetchHealth: { jellyfin: consistent ? "ok" : "failed" },
+			itemsFlagged: 0,
+			prefetchHealth: { jellyfin: "failed" },
 		});
+		expect(preview.warnings?.some((text) => text.includes("1 on Continue Watching")) ?? false).toBe(
+			consistent,
+		);
 		expect(result.complete).toBe(consistent);
 		if (consistent)
 			expect((await read()).filter((row) => row.onDeck).map((row) => row.tmdbId)).toEqual([100]);
@@ -820,6 +822,23 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 		},
 	});
 	expect.soft(await check(executeCleanupPreview), "multiple library copies").toBeUndefined();
+	const deck = rule("jellyfin_on_deck", { isDeck: true });
+	for (const stale of [duplicate, target] as const) {
+		await prisma.libraryCache.update({
+			where: { id: stale.id },
+			data: {
+				data: JSON.stringify({
+					...JSON.parse(stale.data),
+					_arrDashboardSource: { serviceFingerprint: "stale" },
+				}),
+			},
+		});
+		await change(viewer);
+		expect.soft(await check(executeCleanupPreview), "stale viewer copy").toBeUndefined();
+		await change(deck);
+		expect.soft(await check(executeCleanupPreview), "stale Continue Watching copy").toBeUndefined();
+		await prisma.libraryCache.update({ where: { id: stale.id }, data: { data: stale.data } });
+	}
 	const qui = await prisma.serviceInstance.create({
 		data: {
 			userId,
@@ -836,7 +855,10 @@ it("shows positive Jellyfin evidence in a configured dry run without selecting i
 	});
 	for (const torrentState of ["seeding", "downloading"]) {
 		await prisma.libraryCache.update({ where: { id: duplicate.id }, data: { torrentState } });
-		expect.soft(await check(executeCleanupPreview), torrentState).toBeUndefined();
+		for (const candidate of [deck, viewer]) {
+			await change(candidate);
+			expect.soft(await check(executeCleanupPreview), torrentState).toBeUndefined();
+		}
 	}
 	await prisma.serviceInstance.update({ where: { id: qui.id }, data: { enabled: false } });
 	await prisma.libraryCache.delete({ where: { id: duplicate.id } });

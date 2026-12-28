@@ -2964,6 +2964,14 @@ async function executeCleanupRunGuarded(
 		include: { rules: { orderBy: [{ priority: "asc" }, { id: "asc" }] } },
 	});
 
+	if (
+		deps.unclaimedSchedule &&
+		(preLeaseConfig?.id !== deps.unclaimedSchedule.configId ||
+			preLeaseConfig.nextRunAt?.getTime() !== deps.unclaimedSchedule.dueAt.getTime() ||
+			preLeaseConfig.runClaimToken !== null)
+	) {
+		throw new CleanupRunAlreadyInProgressError();
+	}
 	if (!preLeaseConfig?.enabled) {
 		return {
 			isDryRun: preLeaseConfig?.dryRunMode ?? true,
@@ -2979,10 +2987,12 @@ async function executeCleanupRunGuarded(
 		};
 	}
 	if (preLeaseConfig.dryRunMode) {
-		return await executeConfiguredCleanupDryRun(deps, userId, preLeaseConfig, startTime);
+		const preview = await executeConfiguredCleanupDryRun(deps, userId, preLeaseConfig, startTime);
+		await deps.unclaimedSchedule?.complete(null);
+		return preview;
 	}
 	const runLease = await startCleanupRunLease(deps, userId, preLeaseConfig.id);
-	try {
+	const runWhileOwned = async (): Promise<CleanupRunResult> => {
 		// Mutation authority begins only after exclusive run ownership. Re-read
 		// every policy-bearing field under the lease rather than trusting the
 		// identity lookup that preceded acquisition.
@@ -3111,6 +3121,13 @@ async function executeCleanupRunGuarded(
 			runLease.claimToken,
 			providerAuthoritiesByTarget,
 		);
+	};
+	try {
+		const result = await runWhileOwned();
+		// A second owner may acquire immediately after release. Settle this
+		// scheduled slot under the exact token that authorized the work.
+		await deps.unclaimedSchedule?.complete(runLease.claimToken);
+		return result;
 	} finally {
 		await runLease.release();
 	}
@@ -7521,8 +7538,7 @@ async function evaluateAllItems(
 	const jellyfinSummary =
 		dryRun &&
 		!useCachedQuiSeedingGate &&
-		!deckOnly &&
-		(activeTypes.has("jellyfin_watched_by") || activeTypes.has("jellyfin_user_rating"))
+		(deckOnly || activeTypes.has("jellyfin_watched_by") || activeTypes.has("jellyfin_user_rating"))
 			? jellyfinDryRunSummary(seriesRules, instances)
 			: undefined;
 	const loadPreview = async () => {
@@ -7542,20 +7558,14 @@ async function evaluateAllItems(
 			maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
 		});
 	};
-	const preview = dryRun && (deckOnly || jellyfinSummary) ? await loadPreview() : "ordinary";
-	const partial = preview === "ordinary" ? undefined : preview;
-	const dryRunJellyfinOnDeck = deckOnly ? partial?.onDeck : undefined;
-	if (dryRunJellyfinOnDeck)
-		warnings.push(
-			"This dry run uses verified Jellyfin Continue Watching entries only. Live cleanup still requires complete watch evidence.",
-		);
+	const preview = jellyfinSummary ? await loadPreview() : "ordinary";
 	const jellyfinSnapshot =
 		hasJellyfinRules && preview === "ordinary"
 			? await loadJellyfinDataSnapshot(deps, config.userId)
 			: undefined;
 	const jellyfinMap = jellyfinSnapshot?.value;
 	// Observed positives stay outside evaluation, selection and action authority.
-	const dryRunFacts = partial?.observations;
+	const dryRunFacts = preview === "ordinary" ? undefined : preview;
 
 	// Prefetch Plex episode data if episode completion rule is active
 	const hasEpisodeCompletionRules = activeTypes.has("plex_episode_completion");
@@ -7604,8 +7614,7 @@ async function evaluateAllItems(
 				: "skipped",
 		jellyfin:
 			hasJellyfinRules || hasJellyfinEpisodeRules
-				? (!hasJellyfinRules || jellyfinMap || dryRunJellyfinOnDeck) &&
-					(!hasJellyfinEpisodeRules || jellyfinEpisodeMap)
+				? (!hasJellyfinRules || jellyfinMap) && (!hasJellyfinEpisodeRules || jellyfinEpisodeMap)
 					? "ok"
 					: "failed"
 				: "skipped",
@@ -7662,7 +7671,6 @@ async function evaluateAllItems(
 		plexSectionTitles,
 		plexEpisodeMap,
 		jellyfinMap,
-		dryRunJellyfinOnDeck,
 		jellyfinEpisodeMap,
 		providerWatchCountFacts: (() => {
 			const facts = providerWatchCountFacts(plexSnapshot, jellyfinSnapshot);

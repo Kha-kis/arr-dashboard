@@ -1,4 +1,8 @@
-import { jellyfinUserRatingParamsSchema, jellyfinWatchedByParamsSchema } from "@arr/shared";
+import {
+	jellyfinOnDeckParamsSchema,
+	jellyfinUserRatingParamsSchema,
+	jellyfinWatchedByParamsSchema,
+} from "@arr/shared";
 import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import type { JellyfinDryRunObservation } from "../jellyfin/jellyfin-evidence-repository.js";
 import type { LibraryCleanupRule, ServiceInstance } from "../prisma.js";
@@ -14,7 +18,8 @@ export function jellyfinDryRunSummary(
 	instances: readonly ServiceInstance[],
 ) {
 	const viewers: Array<{ rule: LibraryCleanupRule; names: string[] }> = [],
-		favorites: LibraryCleanupRule[] = [];
+		favorites: LibraryCleanupRule[] = [],
+		deck: LibraryCleanupRule[] = [];
 	for (const rule of rules) {
 		if (
 			!rule.enabled ||
@@ -23,7 +28,10 @@ export function jellyfinDryRunSummary(
 			rule.targetScope !== "series"
 		)
 			continue;
-		if (rule.ruleType === "jellyfin_watched_by") {
+		if (rule.ruleType === "jellyfin_on_deck") {
+			const params = jellyfinOnDeckParamsSchema.safeParse(safeJsonParse(rule.parameters));
+			if (params.success && params.data.isDeck) deck.push(rule);
+		} else if (rule.ruleType === "jellyfin_watched_by") {
 			const params = jellyfinWatchedByParamsSchema.safeParse(safeJsonParse(rule.parameters));
 			if (params.success && params.data.operator === "includes_any")
 				viewers.push({ rule, names: params.data.userNames.map((name) => name.toLowerCase()) });
@@ -38,7 +46,7 @@ export function jellyfinDryRunSummary(
 				favorites.push(rule);
 		}
 	}
-	if (!viewers.length && !favorites.length) return;
+	if (!viewers.length && !favorites.length && !deck.length) return;
 	const sources = new Map<string, string>();
 	for (const instance of instances) {
 		if (!instance.enabled || (instance.service !== "RADARR" && instance.service !== "SONARR"))
@@ -50,13 +58,17 @@ export function jellyfinDryRunSummary(
 		}
 	}
 	const seen = new Set<string>();
+	const deckByTitle = new Set<string>();
 	const favoritesByTitle = new Set<string>();
 	const viewersByTitle = new Set<string>();
 	return {
 		observe(
 			item: CacheItemForEval,
 			service: string,
-			facts: ReadonlyMap<string, JellyfinDryRunObservation>,
+			facts: {
+				onDeck: ReadonlyMap<string, boolean>;
+				observations?: ReadonlyMap<string, JellyfinDryRunObservation>;
+			},
 		) {
 			if (
 				!(
@@ -65,8 +77,6 @@ export function jellyfinDryRunSummary(
 				)
 			)
 				return;
-			const fingerprint = sources.get(item.instanceId);
-			if (!fingerprint) return;
 			const data = safeJsonParse(item.data) as {
 				id?: unknown;
 				instanceId?: unknown;
@@ -75,7 +85,24 @@ export function jellyfinDryRunSummary(
 				_arrDashboardSource?: { serviceFingerprint?: unknown };
 				remoteIds?: { tmdbId?: unknown };
 			} | null;
+			const id = data?.remoteIds?.tmdbId;
+			if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return;
+			const key = `${item.itemType}:${id}`;
+			const fact = facts.observations?.get(key);
+			const onDeck = deck.length > 0 && facts.onDeck.get(key) === true;
+			if (!fact && !onDeck) return;
+			// Count collisions before checking a source or filtering the rule.
+			// A repointed or excluded ARR copy still makes attribution ambiguous.
+			if (seen.has(key)) {
+				deckByTitle.delete(key);
+				favoritesByTitle.delete(key);
+				viewersByTitle.delete(key);
+				return;
+			}
+			seen.add(key);
+			const fingerprint = sources.get(item.instanceId);
 			if (
+				!fingerprint ||
 				data?.id !== item.arrItemId ||
 				data.instanceId !== item.instanceId ||
 				data.type !== item.itemType ||
@@ -83,19 +110,9 @@ export function jellyfinDryRunSummary(
 				data._arrDashboardSource?.serviceFingerprint !== fingerprint
 			)
 				return;
-			const id = data?.remoteIds?.tmdbId;
-			if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) return;
-			const key = `${item.itemType}:${id}`;
-			const fact = facts.get(key);
+			if (onDeck && deck.some((rule) => passesCleanupRuleFilters(item, rule, service)))
+				deckByTitle.add(key);
 			if (!fact) return;
-			// Multiple ARR rows can point at the same Jellyfin title. A filter
-			// matching one copy cannot prove that it is the one the viewer saw.
-			if (seen.has(key)) {
-				favoritesByTitle.delete(key);
-				viewersByTitle.delete(key);
-				return;
-			}
-			seen.add(key);
 			if (fact.favorite && favorites.some((rule) => passesCleanupRuleFilters(item, rule, service)))
 				favoritesByTitle.add(key);
 			if (
@@ -111,6 +128,7 @@ export function jellyfinDryRunSummary(
 			const viewerCount = viewersByTitle.size,
 				favoriteCount = favoritesByTitle.size;
 			const matches = [];
+			if (deckByTitle.size) matches.push(`${deckByTitle.size} on Continue Watching`);
 			if (viewerCount) matches.push(`${viewerCount} with a matching viewer`);
 			if (favoriteCount) matches.push(`${favoriteCount} with a confirmed favorite`);
 			if (matches.length)

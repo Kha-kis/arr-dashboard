@@ -31,6 +31,7 @@ import {
 	SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 } from "../cleanup-executor.js";
 import {
+	acquireIndependentCleanupOperationGuard,
 	CleanupMaintenanceConflictError,
 	withCleanupMaintenanceGuard,
 } from "../cleanup-maintenance-gate.js";
@@ -213,6 +214,93 @@ describe("library cleanup scheduler recovery", () => {
 			expect.objectContaining({ auditTrigger: "scheduled" }),
 			"user-1",
 		);
+	});
+
+	it("keeps evaluating an unclaimed due config while another operation blocks lease recovery", async () => {
+		const other = {
+			id: "guarded",
+			userId: "other-owner",
+			runClaimToken: "in-flight",
+			runClaimedAt: new Date(0),
+		};
+		const unclaimed = {
+			id: "unclaimed",
+			userId: "user-1",
+			enabled: true,
+			nextRunAt: new Date(0),
+			intervalHours: 24,
+			dryRunMode: true,
+			runClaimToken: null,
+		};
+		const prisma = {
+			libraryCleanupApproval: { findFirst: vi.fn().mockResolvedValue(null) },
+			libraryCleanupConfig: {
+				findMany: vi.fn().mockResolvedValue([other]),
+				findFirst: vi.fn().mockResolvedValue(unclaimed),
+				update: vi.fn(),
+			},
+		};
+		executorMocks.executeCleanupRun.mockImplementationOnce(async (deps) => {
+			await deps.unclaimedSchedule.complete(null);
+			return {
+				itemsRemoved: 0,
+				itemsUnmonitored: 0,
+				itemsFilesDeleted: 0,
+				itemsFlagged: 0,
+				itemsSkipped: 0,
+				details: [],
+				isDryRun: true,
+			};
+		});
+		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
+		const release = acquireIndependentCleanupOperationGuard();
+		try {
+			await (scheduler as unknown as { checkAndRun: () => Promise<void> }).checkAndRun();
+			expect(prisma.libraryCleanupConfig.findFirst).toHaveBeenCalledWith({
+				where: { enabled: true, runClaimToken: null },
+			});
+			expect(executorMocks.executeCleanupRun).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					unclaimedSchedule: expect.objectContaining({
+						configId: "unclaimed",
+						dueAt: unclaimed.nextRunAt,
+					}),
+				}),
+				"user-1",
+			);
+			expect(prisma.libraryCleanupConfig.update).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					where: {
+						id: "unclaimed",
+						userId: "user-1",
+						nextRunAt: unclaimed.nextRunAt,
+						runClaimToken: null,
+					},
+				}),
+			);
+			expect(log.error).not.toHaveBeenCalled();
+		} finally {
+			release();
+		}
+	});
+
+	it("distinguishes a failed lease query from a busy operation without logging private values", async () => {
+		const err = Object.assign(new Error("private query parameter"), { code: "P2024" });
+		const findFirst = vi.fn();
+		const prisma = {
+			libraryCleanupConfig: { findMany: vi.fn().mockRejectedValue(err), findFirst },
+		};
+		const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+		const scheduler = new CleanupScheduler(prisma as never, {} as never, {} as never, log as never);
+		await (scheduler as unknown as { checkAndRun: () => Promise<void> }).checkAndRun();
+		expect(log.warn).toHaveBeenCalledWith(
+			{ code: "P2024" },
+			"Expired library cleanup leases could not be reconciled",
+		);
+		expect(JSON.stringify(log.warn.mock.calls)).not.toContain("private query parameter");
+		expect(executorMocks.executeCleanupRun).not.toHaveBeenCalled();
+		expect(findFirst).not.toHaveBeenCalled();
 	});
 
 	it("recovers stale execution rows only when their config has no active run lease", async () => {
