@@ -895,6 +895,87 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		expect(JSON.stringify(warn.mock.calls)).not.toContain("private-canary");
 	});
 
+	it.each([
+		["unconfirmed viewer", "scope-viewer-invalid"],
+		["repeated viewer", "scope-viewer-invalid"],
+		["fewer views", "scope-missing-from-discovery"],
+		["new view", "scope-missing-from-parent"],
+		["substituted view", "scope-set-changed"],
+		["empty", "scope-no-targets"],
+	] as const)(
+		"refuses %s before the first episode page with private scope diagnostics",
+		async (kind, reasonCode) => {
+			const state = ownedFixture("JELLYFIN", {
+				v3: true,
+				...(kind === "fewer views" ? { scopeUserIds: ["user-1", "user-2"] } : {}),
+			});
+			const client = configureDurableRun(state);
+			const warn = vi.fn();
+			if (kind === "unconfirmed viewer")
+				client.getUsers.mockResolvedValue([{ id: "  ", name: "private-canary" }]);
+			if (kind === "repeated viewer") {
+				// A duplicate viewer can yield a different view set on the next
+				// read, hiding the duplicate from a pair-only scope comparison.
+				client.getUsers.mockResolvedValue([
+					{ id: "user-1", name: "Alice" },
+					{ id: "user-1", name: "private-canary" },
+				]);
+				client.getLibraries.mockResolvedValueOnce([{ id: "library-1" }]).mockResolvedValueOnce([]);
+			}
+			if (kind === "empty") client.getLibraries.mockResolvedValue([]);
+			if (kind === "new view")
+				client.getLibraries.mockResolvedValue([{ id: "library-1" }, { id: "private-canary" }]);
+			if (kind === "substituted view")
+				client.getLibraries.mockResolvedValue([{ id: "private-canary" }]);
+			const result = await refreshOwnedJellyfinEpisodeCache({
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log: { ...log, warn },
+			});
+			expect(client.getEpisodeItemsPageWithCoverage).not.toHaveBeenCalled();
+			expect(durable.stage).not.toHaveBeenCalled();
+			expect(durable.finalize).not.toHaveBeenCalled();
+			if (reasonCode === "scope-viewer-invalid") expect(client.getLibraries).not.toHaveBeenCalled();
+			expect(result).toMatchObject({
+				errors: 1,
+				complete: false,
+				progressed: false,
+				upserted: 0,
+				errorMessages: [reasonCode],
+			});
+			const category =
+				reasonCode === "scope-viewer-invalid" ? "scope-discovery-failed" : "scope-plan-failed";
+			expect(warn).toHaveBeenCalledWith(
+				{ category, reasonCode },
+				"Jellyfin episode refresh pre-page dependency unavailable",
+			);
+			expect(JSON.stringify([warn.mock.calls, result])).not.toMatch(
+				/private-canary|library-1|user-1|provider\.invalid/,
+			);
+			expect(durable.recordedFailureCount).toBe(1);
+		},
+	);
+
+	it("keeps equally named viewers with different IDs independent when the parent certifies both", async () => {
+		const state = ownedFixture("JELLYFIN", { v3: true, scopeUserIds: ["user-1", "user-2"] });
+		const client = configureDurableRun(state);
+		client.getUsers.mockResolvedValue([
+			{ id: "user-2", name: "Same" },
+			{ id: "user-1", name: "Same" },
+		]);
+		const result = await refreshOwnedJellyfinEpisodeCache({
+			prisma: state.prisma,
+			encryptor: { decrypt: vi.fn() },
+			instance: state.instance,
+			log,
+		});
+		expect(result).toMatchObject({ errors: 0, progressed: true });
+		expect(client.getLibraries).toHaveBeenCalledTimes(2);
+		expect(client.getEpisodeItemsPageWithCoverage).toHaveBeenCalledTimes(1);
+		expect(durable.units.filter((u) => u.phase === "collect")).toHaveLength(2);
+	});
+
 	it("serializes only closed pre-page failure categories", () => {
 		const canaries = [
 			"https://private.invalid/Secret-Show?token=secret",
@@ -3501,6 +3582,9 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			);
 			expect(result).toMatchObject({ complete: false, errors: 1, progressed: false });
 			expect(result.replanRequired).toBe(settlement === "recorded" ? true : undefined);
+			expect(result.errorMessages).toEqual(
+				settlement === "recorded" ? ["scope-saved-plan-invalid"] : [],
+			);
 			expect(result.superseded).toBe(settlement === "superseded" ? true : undefined);
 			expect(durable.run!.parentGenerationId).toBe(originalParent);
 			expect(durable.invalidate).not.toHaveBeenCalled();
@@ -3830,6 +3914,85 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		expect(durable.failUnit).not.toHaveBeenCalled();
 		expect(durable.invalidate).toHaveBeenCalledWith(state.prisma, "run-1", expect.any(Date));
 	});
+
+	it.each(["recorded", "superseded", "replay"] as const)(
+		"reports the final viewer refusal only if invalidation settled (%s)",
+		async (settlement) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			const client = configureDurableRun(state, 2);
+			const context = {
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log,
+				databaseUrl: "file:/config/prod.db",
+			};
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			client.getUsers.mockResolvedValue([
+				{ id: "user-1", name: "A" },
+				{ id: "user-1", name: "B" },
+			]);
+			replay.active.mockResolvedValueOnce(false);
+			if (settlement === "replay") {
+				replay.active.mockResolvedValueOnce(true);
+				durable.invalidateAttempt.mockImplementationOnce(async ({ canInvalidate }) => {
+					expect(await canInvalidate({})).toBe(false);
+					return "superseded";
+				});
+			} else durable.invalidateAttempt.mockResolvedValueOnce(settlement);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+			expect(durable.invalidateAttempt).toHaveBeenCalledOnce();
+			expect(durable.finalize).not.toHaveBeenCalled();
+			expect(result.complete).toBe(false);
+			expect(result.superseded).toBe(settlement === "superseded" ? true : undefined);
+			expect(result.errors).toBe(settlement === "replay" ? 0 : 1);
+			expect(result.errorMessages).toEqual(
+				settlement === "recorded" ? ["scope-viewer-invalid"] : [],
+			);
+			expect(result.failureCategory).toBe(
+				settlement === "recorded" ? "scope-viewer-invalid" : undefined,
+			);
+		},
+	);
+
+	it.each(["unique", "repeated"] as const)(
+		"settles the staged run when final discovery has a %s viewer",
+		async (stateName) => {
+			const state = ownedFixture("JELLYFIN");
+			const client = configureDurableRun(state, 0);
+			const context = {
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log,
+			};
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			expect(client.getEpisodeItemsPageWithCoverage).toHaveBeenCalledTimes(2);
+			if (stateName === "repeated")
+				client.getUsers.mockResolvedValue([
+					{ id: "user-1", name: "A" },
+					{ id: "user-1", name: "B" },
+				]);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+			if (stateName === "unique") {
+				expect(result).toMatchObject({ complete: true, errors: 0 });
+				expect(durable.finalize).toHaveBeenCalledOnce();
+				expect(durable.invalidate).not.toHaveBeenCalled();
+			} else {
+				expect(durable.finalize).not.toHaveBeenCalled();
+				expect(durable.invalidate).toHaveBeenCalledWith(state.prisma, "run-1", expect.any(Date));
+				expect(result).toMatchObject({
+					complete: false,
+					errors: 1,
+					upserted: 0,
+					failureCategory: "scope-viewer-invalid",
+					errorMessages: ["scope-viewer-invalid"],
+				});
+			}
+		},
+	);
 
 	it("invalidates staged evidence when live identity changes immediately before final publication", async () => {
 		const state = ownedFixture("JELLYFIN");

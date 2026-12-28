@@ -37,6 +37,12 @@ export interface CleanupExecutorDeps {
 	auditActorId?: string | null;
 	/** Scheduler already ran the independent ancillary scan worker for this tick. */
 	skipPendingMediaServerRescanRetry?: boolean;
+	/** When another cleanup operation prevents recovery, never take over a claim on this scheduled run. */
+	unclaimedSchedule?: {
+		configId: string;
+		dueAt: Date;
+		complete: (claimToken: string | null) => Promise<void>;
+	};
 	encryptor?: Encryptor;
 	/** Test seam for live deletion-safety checks. */
 	plexClientFactory?: (

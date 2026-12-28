@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -43,6 +43,7 @@ import {
 } from "../../provider-observation/observation-run-types.js";
 import {
 	claimProviderCacheRefreshAttempt,
+	finishProviderCacheRefreshAttemptFailure,
 	reconcileInterruptedProviderCacheRefreshAttempts,
 } from "../../services/provider-cache-status.js";
 import { createProviderPublicationAuthority } from "../../services/provider-identity-guard.js";
@@ -60,12 +61,12 @@ import {
 	buildJellyfinEpisodeCatalogProvenance,
 	jellyfinEpisodeCatalogGenerationKey,
 } from "../jellyfin-episode-catalog-provenance.js";
+import { executeJellyfinEpisodeFinalization } from "../jellyfin-episode-finalizer-worker.js";
 import {
 	acquireJellyfinEpisodePreparation,
 	prepareJellyfinEpisodeGeneration,
 } from "../jellyfin-episode-generation-repository.js";
 import { runJellyfinEpisodePageWorker } from "../jellyfin-episode-page-worker-transport.js";
-import { executeJellyfinEpisodeFinalization } from "../jellyfin-episode-finalizer-worker.js";
 import {
 	fingerprintJellyfinEpisodeParentDependency,
 	jellyfinEpisodeParentGenerationKey,
@@ -6936,7 +6937,7 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 	] as const)(
 		"returns the actual worker result for ordinary V3 %s evidence",
 		async (scenario) => {
-			const prisma = await database();
+			let prisma = await database();
 			const seed = await completeFinalizerFixture(prisma, new Date());
 			await bindV3Fixture(prisma, seed.run.id);
 			const parentRows = await prisma.jellyfinCache.findMany({
@@ -7052,6 +7053,10 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 				createRuntimeClient.mockRestore();
 			}
 
+			const fixture = databases.find((db) => db.prisma === prisma)!;
+			await prisma.$disconnect();
+			prisma = createTestPrismaClient(join(fixture.directory, "test.db"));
+			fixture.prisma = prisma;
 			expect(await prisma.jellyfinCache.findMany({ where: { instanceId: "jellyfin-1" } })).toEqual(
 				parentRows,
 			);
@@ -7206,6 +7211,303 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 			}),
 		]);
 	});
+
+	it.each(["clean", "two-editions", "changed-coordinate"] as const)(
+		"verifies the entire two-library episode publication on a cold read (%s)",
+		async (scenario) => {
+			const prisma = await database();
+			const seed = await completeFinalizerFixture(prisma);
+			const now = seed.attempt.attemptedAt;
+			const parent = await prisma.jellyfinCache.findFirstOrThrow();
+			await prisma.jellyfinCache.create({
+				data: {
+					...parent,
+					id: undefined,
+					jellyfinId: "series-2",
+					tmdbId: 43,
+					libraryId: "library-2",
+					libraryName: "Other Library",
+				},
+			});
+			await rewriteAuthoritativeParent(prisma);
+			const scopes = [
+				...seed.scopes,
+				{ userId: "user-2", userName: "Current User", libraryId: "library-2" },
+			];
+			const played = (jellyfinId: string) => ({
+				jellyfinId,
+				played: true,
+				playCount: 1,
+				lastPlayedAt: now,
+			});
+			const { run } = await replaceRunWithV3Scopes(
+				prisma,
+				scopes,
+				{
+					"user-1":
+						scenario === "two-editions"
+							? [played("episode-1"), played("alternate")]
+							: [played("episode-1")],
+					"user-2": [played("episode-2")],
+				},
+				now,
+			);
+			// This other library has a distinct viewer, series, item and TMDB mapping.
+			await prisma.jellyfinEpisodeObservationStage.updateMany({
+				where: { runId: run.id, jellyfinId: "episode-2" },
+				data: { seriesId: "series-2" },
+			});
+			if (scenario === "two-editions") {
+				await prisma.jellyfinEpisodeObservationStage.updateMany({
+					where: { runId: run.id, jellyfinId: "alternate" },
+					data: { episodeNumber: 1 },
+				});
+			} else if (scenario === "changed-coordinate") {
+				await prisma.jellyfinEpisodeObservationStage.updateMany({
+					where: { runId: run.id, jellyfinId: "episode-1", pass: "verify" },
+					data: { episodeNumber: 3 },
+				});
+			}
+			const instance = await prisma.serviceInstance.update({
+				where: { id: "jellyfin-1" },
+				data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+			});
+			const before = await finalizerState(prisma, run.id);
+			const { attempt } = seed;
+			const published = scenario === "clean";
+			const result = await finalizeJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance,
+				runId: run.id,
+				scopes,
+				attempt,
+				now,
+			});
+			expect(result).toEqual({ published, itemCount: published ? 2 : 0 });
+			if (!published) {
+				expect(
+					await finishProviderCacheRefreshAttemptFailure(
+						prisma,
+						"jellyfin_episode",
+						"coverage-incomplete",
+						createProviderPublicationAuthority({ ...instance, service: "JELLYFIN" }),
+						attempt,
+						{ warn: vi.fn() },
+					),
+				).toBe("recorded");
+			}
+			await cleanupPublishedJellyfinEpisodeArtifacts(prisma, instance.id, run.id, {
+				dbProvider: "sqlite",
+			});
+			const fixture = databases.find((db) => db.prisma === prisma)!;
+			await prisma.$disconnect();
+			const cold = createTestPrismaClient(join(fixture.directory, "test.db"));
+			fixture.prisma = cold;
+			const after = await finalizerState(cold, run.id);
+			expect(after.run).toMatchObject({
+				state: published ? "complete" : "invalidated",
+				activeSlotKey: null,
+			});
+			expect(after.stages).toHaveLength(0);
+			expect(
+				await readCompletedJellyfinEpisodePublication(cold, {
+					userId: "user-1",
+					instanceId: instance.id,
+					runId: run.id,
+					attempt,
+					inlineV3: true,
+				}),
+			).toBe(published ? 2 : null);
+			const read = {
+				prisma: cold,
+				userId: "user-1",
+				instanceId: instance.id,
+				cacheType: "jellyfin_episode" as const,
+				now,
+			};
+			const mutation = await readOwnedJellyfinObservation({ ...read, mode: "mutation" });
+			if (published) {
+				expect(after.rows.map((row) => row.showTmdbId).sort()).toEqual([42, 43]);
+				expect(after.status.lastAttemptResult).toBe("success");
+				expect(
+					(await readOwnedJellyfinObservation({ ...read, mode: "display" }))?.rows,
+				).toHaveLength(2);
+				return;
+			}
+			expect(after.rows).toEqual(before.rows);
+			expect(after.status).toMatchObject({
+				lastRefreshedAt: before.status.lastRefreshedAt,
+				generationId: before.status.generationId,
+				lastAttemptAt: now,
+				lastAttemptResult: "error",
+			});
+			expect(mutation).toMatchObject({
+				available: false,
+				mutationAvailable: false,
+				authority: null,
+			});
+		},
+	);
+
+	it("keeps cache health and Pulse on the same old parent and one manual episode retry", async () => {
+		const prisma = await database();
+		const now = new Date(Date.now() - 60_000);
+		const seed = await completeFinalizerFixture(prisma, now);
+		await bindV3Fixture(prisma, seed.run.id);
+		const instance = await prisma.serviceInstance.update({
+			where: { id: "jellyfin-1" },
+			data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+		});
+		const authority = createProviderPublicationAuthority(instance);
+		const { userId, id: instanceId } = instance;
+		const cacheType = "jellyfin_episode";
+		expect(
+			await finalizeJellyfinEpisodeRun({
+				prisma,
+				userId,
+				instance,
+				runId: seed.run.id,
+				scopes: seed.scopes,
+				attempt: seed.attempt,
+				now,
+			}),
+		).toMatchObject({ published: true, itemCount: 1 });
+		const { default: fastify } = await import("fastify");
+		const { registerCacheRoutes } = await import("../../../routes/jellyfin/cache-routes.js");
+		const { registerPulseRoutes, invalidatePulseCache } = await import("../../../routes/pulse.js");
+		const { pulseCollectors, collectCacheStaleness } = await import("../../pulse/collectors.js");
+		const { ensureEpisodeRefreshScheduler } = await import(
+			"../../services/episode-refresh-scheduler-bridge.js"
+		);
+		const app = fastify({ logger: false });
+		app.decorate("prisma", prisma as never);
+		app.addHook("onRequest", async (request) => {
+			request.currentUser = { id: userId } as never;
+		});
+		app.register(registerCacheRoutes);
+		app.register(registerPulseRoutes);
+		const scheduler = ensureEpisodeRefreshScheduler(app).episodeRefreshScheduler;
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let worker: Promise<void> | undefined;
+		const retry = vi.fn(async () => {
+			const claim = await claimProviderCacheRefreshAttempt(prisma, cacheType, authority);
+			if (claim.status !== "acquired") throw new Error("Episode retry was not admitted");
+			worker = gate.then(async () => {
+				const { run } = await replaceRunWithV3Scopes(
+					prisma,
+					seed.scopes,
+					{
+						"user-1": [{ jellyfinId: "episode-1", played: true, playCount: 1, lastPlayedAt: now }],
+					},
+					claim.attempt.attemptedAt,
+				);
+				const result = await finalizeJellyfinEpisodeRun({
+					prisma,
+					userId,
+					instance,
+					runId: run.id,
+					scopes: seed.scopes,
+					attempt: claim.attempt,
+					now: claim.attempt.attemptedAt,
+				});
+				if (!result.published) throw new Error("Episode control did not publish");
+			});
+			return { status: "accepted" as const, backgroundTask: worker };
+		});
+		scheduler.register(cacheType, retry);
+		// Only cache evidence belongs to this fixture. Other collectors can contact live services.
+		const otherCollectors = pulseCollectors.splice(
+			0,
+			pulseCollectors.length,
+			collectCacheStaleness,
+		);
+		const read = async () => {
+			const health = await app.inject({ url: "/cache/health" });
+			const pulse = await app.inject({ url: "/pulse" });
+			expect([health.statusCode, pulse.statusCode]).toEqual([200, 200]);
+			const item = health
+				.json()
+				.items.find((it: { cacheType: string }) => it.cacheType === cacheType);
+			const warnings = pulse
+				.json()
+				.items.filter((it: { id: string }) => it.id.endsWith("-jellyfin_episode"));
+			return { item, status: item.providerStatus.sources[0].status, warnings };
+		};
+		invalidatePulseCache(userId);
+		try {
+			expect((await read()).status.availability).toBe("current");
+			await prisma.jellyfinCache.updateMany({ where: { instanceId }, data: { tmdbId: 43 } });
+			await rewriteAuthoritativeParent(prisma);
+			await prisma.cacheRefreshStatus.updateMany({
+				where: { instanceId, cacheType: "jellyfin" },
+				data: { generationId: "changed-parent" },
+			});
+			invalidatePulseCache(userId);
+			const stale = await read();
+			expect(stale.status).toMatchObject({
+				availability: "last-known",
+				reasonCodes: expect.arrayContaining(["publication-superseded"]),
+			});
+			const failed = await claimProviderCacheRefreshAttempt(prisma, cacheType, authority, {
+				now: () => new Date(now.getTime() + 30_000),
+			});
+			if (failed.status !== "acquired") throw new Error("Failed-refresh control missing");
+			expect(
+				await finishProviderCacheRefreshAttemptFailure(
+					prisma,
+					cacheType,
+					"coverage-incomplete",
+					authority,
+					failed.attempt,
+					{ warn: vi.fn() },
+				),
+			).toBe("recorded");
+			invalidatePulseCache(userId);
+			const retryable = await read();
+			expect(retryable.status).toMatchObject({
+				availability: "last-known",
+				latestAttempt: "failed",
+			});
+			expect(retryable.warnings).toHaveLength(1);
+			const [warning] = retryable.warnings;
+			expect(warning.action).toMatchObject({
+				kind: "cache.refresh",
+				target: { instanceId, cacheType },
+			});
+			const response = await app.inject({
+				method: "POST",
+				url: `/pulse/${encodeURIComponent(warning.id)}/action`,
+				payload: warning.action,
+			});
+			expect(response.statusCode).toBe(200);
+			expect(retry).toHaveBeenCalledTimes(1);
+			expect(retry).toHaveBeenCalledWith({ userId, instanceId });
+			const running = await read();
+			expect(running.status).toMatchObject({ latestAttempt: "running" });
+			expect(running.warnings.every((it: { action?: unknown }) => !it.action)).toBe(true);
+			release();
+			await worker;
+			const current = await read();
+			expect(current.status).toMatchObject({
+				availability: "current",
+				latestAttempt: "successful",
+			});
+			expect(current.warnings).toHaveLength(0);
+			expect(await prisma.jellyfinEpisodeCache.findMany({ select: { showTmdbId: true } })).toEqual([
+				{ showTmdbId: 43 },
+			]);
+		} finally {
+			release();
+			await worker?.catch(() => undefined);
+			pulseCollectors.splice(0, pulseCollectors.length, ...otherCollectors);
+			invalidatePulseCache(userId);
+			await app.close();
+		}
+	}, 30_000);
 
 	it("keeps V3 fallback when one native ID maps to different canonical shows", async () => {
 		const prisma = await database();

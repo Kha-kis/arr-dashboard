@@ -262,7 +262,19 @@ type JellyfinEpisodeParentRefusal =
 	| "parent-rows-incompatible"
 	| "parent-read-failed";
 
+type ScopePlanRefusal =
+	| "scope-saved-plan-invalid"
+	| "scope-missing-from-parent"
+	| "scope-missing-from-discovery"
+	| "scope-set-changed"
+	| "scope-no-targets"
+	| "scope-plan-invalid";
+
+class EpisodeViewerInventoryError extends Error {}
+
 type JellyfinEpisodeReportedFailure =
+	| "scope-viewer-invalid"
+	| ScopePlanRefusal
 	| JellyfinEpisodeParentRefusal
 	| JellyfinEpisodePrePageFailureCategory
 	| "episode-work-failed";
@@ -270,7 +282,7 @@ type JellyfinEpisodeReportedFailure =
 export function logJellyfinEpisodePrePageFailure(
 	log: Pick<FastifyBaseLogger, "warn">,
 	category: JellyfinEpisodePrePageFailureCategory,
-	reasonCode?: JellyfinEpisodeParentRefusal,
+	reasonCode?: JellyfinEpisodeParentRefusal | ScopePlanRefusal | "scope-viewer-invalid",
 ): void {
 	if (typeof log.warn !== "function") return;
 	log.warn(
@@ -364,6 +376,19 @@ function isJellyfinEpisodeSqliteBusyTimeout(error: unknown): boolean {
 }
 
 function classifyJellyfinEpisodePageFailure(error: unknown): JellyfinEpisodePageFailureCategory {
+	// The worker intentionally replaces exception text. Retain only the
+	// verified page failure category, never the provider payload.
+	if (error instanceof JellyfinEpisodePageWorkerError && error.category === "provider-response") {
+		const kind = error.providerRead?.kind;
+		switch (kind) {
+			case "episode-page-envelope-schema":
+			case "episode-row-schema":
+			case "episode-row-invariant":
+			case "episode-page-coverage":
+			case "episode-page-limit":
+				return kind;
+		}
+	}
 	if (error instanceof UpstreamValidationError) {
 		return error.issues.some((issue) => issue.startsWith("Items.") || issue.startsWith("Items["))
 			? "episode-row-schema"
@@ -1026,7 +1051,18 @@ export function createJellyfinEpisodeWorkItemRunner(
 				context.log,
 				async () => {
 					const discovered: Array<{ userId: string; userName: string; libraryId: string }> = [];
-					for (const user of await client.getUsers()) {
+					const viewers = await client.getUsers();
+					if (current.service === "JELLYFIN") {
+						// Match the parent collector before reading any per-viewer views.
+						// A repeated viewer with disjoint results can have unique pairs.
+						const seen = new Set<string>();
+						for (const { id } of viewers) {
+							if (typeof id !== "string" || !id.trim() || seen.has(id))
+								throw new EpisodeViewerInventoryError();
+							seen.add(id);
+						}
+					}
+					for (const user of viewers) {
 						const libraries =
 							current.service === "JELLYFIN"
 								? await client.getLibraries(user.id, { watchLibrariesOnly: true })
@@ -1069,7 +1105,11 @@ export function createJellyfinEpisodeWorkItemRunner(
 		}
 		if (savedPlan?.kind === "invalid") {
 			markAdmissionStarted();
-			logJellyfinEpisodePrePageFailure(context.log, "scope-plan-failed");
+			logJellyfinEpisodePrePageFailure(
+				context.log,
+				"scope-plan-failed",
+				"scope-saved-plan-invalid",
+			);
 			const settlement = await invalidateJellyfinEpisodeAttempt({
 				prisma: context.prisma,
 				authority,
@@ -1080,7 +1120,9 @@ export function createJellyfinEpisodeWorkItemRunner(
 			});
 			return {
 				...emptyEpisodeProgress(),
-				...(settlement === "recorded" ? { replanRequired: true } : { superseded: true }),
+				...(settlement === "recorded"
+					? { replanRequired: true, failureCategory: "scope-saved-plan-invalid" }
+					: { superseded: true }),
 			};
 		}
 		const activeEpisodeParentGenerationId =
@@ -1201,6 +1243,17 @@ export function createJellyfinEpisodeWorkItemRunner(
 				scopes = await discoverScopes();
 			} catch (error) {
 				if (isEpisodeCancellation(error)) throw error;
+				if (error instanceof EpisodeViewerInventoryError) {
+					logJellyfinEpisodePrePageFailure(
+						context.log,
+						"scope-discovery-failed",
+						"scope-viewer-invalid",
+					);
+					return {
+						...(await failAttempt("coverage-incomplete")),
+						failureCategory: "scope-viewer-invalid",
+					};
+				}
 				logJellyfinEpisodePrePageFailure(context.log, classifyJellyfinEpisodeScopeFailure(error));
 				if (isIdentityUnavailable(error) && activeRunBeforeDiscovery) {
 					return {
@@ -1218,13 +1271,14 @@ export function createJellyfinEpisodeWorkItemRunner(
 						: undefined,
 				);
 			}
-			if (
-				current.service === "JELLYFIN" &&
-				parent.catalogProvenance &&
-				!catalogMatchesPlannedScopes(parent.catalogProvenance, scopes)
-			) {
-				logJellyfinEpisodePrePageFailure(context.log, "scope-plan-failed");
-				return await failAttempt("coverage-incomplete");
+			const refusePlan = async (failureCategory: ScopePlanRefusal) => {
+				logJellyfinEpisodePrePageFailure(context.log, "scope-plan-failed", failureCategory);
+				return { ...(await failAttempt("coverage-incomplete")), failureCategory };
+			};
+			if (scopes.length === 0) return await refusePlan("scope-no-targets");
+			if (current.service === "JELLYFIN" && parent.catalogProvenance) {
+				const mismatch = catalogScopeMismatch(parent.catalogProvenance, scopes);
+				if (mismatch) return await refusePlan(mismatch);
 			}
 			try {
 				plan = buildJellyfinEpisodeScopePlan(
@@ -1240,13 +1294,9 @@ export function createJellyfinEpisodeWorkItemRunner(
 					current.service === "JELLYFIN" ? JELLYFIN_EPISODE_NEW_RUN_PAGE_SIZE : 1_000,
 				);
 			} catch {
-				logJellyfinEpisodePrePageFailure(context.log, "scope-plan-failed");
-				return await failAttempt("coverage-incomplete");
+				return await refusePlan("scope-plan-invalid");
 			}
-			if (plan.targetCount === 0) {
-				logJellyfinEpisodePrePageFailure(context.log, "scope-plan-failed");
-				return await failAttempt("coverage-incomplete");
-			}
+			if (plan.targetCount === 0) return await refusePlan("scope-no-targets");
 			try {
 				run = await createOrLoadObservationRun(context.prisma, {
 					authority: {
@@ -1466,9 +1516,16 @@ export function createJellyfinEpisodeWorkItemRunner(
 					deferredForReplay = await hasActiveJellyfinEpisodeReplay(replayInput, tx);
 					return !deferredForReplay;
 				};
-				if (invalidateRun)
-					await invalidateJellyfinEpisodeAttempt({ ...replayInput, now, canInvalidate: canSettle });
-				else
+				if (invalidateRun) {
+					const settlement = await invalidateJellyfinEpisodeAttempt({
+						...replayInput,
+						now,
+						canInvalidate: canSettle,
+					});
+					if (!deferredForReplay && settlement === "superseded") {
+						return { ...emptyEpisodeProgress(), superseded: true };
+					}
+				} else
 					await finishProviderCacheRefreshAttemptFailure(
 						context.prisma,
 						"jellyfin_episode",
@@ -1527,6 +1584,20 @@ export function createJellyfinEpisodeWorkItemRunner(
 			} catch (error) {
 				if (isEpisodeCancellation(error)) throw error;
 				logAdmission("scope-unavailable");
+				if (error instanceof EpisodeViewerInventoryError) {
+					// A repeated or missing viewer ID invalidates this staged plan.
+					// Do not wait for the same completed scopes to become eligible.
+					logJellyfinEpisodePrePageFailure(
+						context.log,
+						"scope-discovery-failed",
+						"scope-viewer-invalid",
+					);
+					const settled = await failFinalization(true);
+					return !settled.superseded &&
+						(settled.state === "failed" || settled.state === "invalidated")
+						? { ...settled, failureCategory: "scope-viewer-invalid" }
+						: settled;
+				}
 				logJellyfinEpisodePrePageFailure(context.log, classifyJellyfinEpisodeScopeFailure(error));
 				if (isIdentityUnavailable(error)) {
 					return { ...progress, retryableDependencyFailure: true, progressed: false };
@@ -2501,7 +2572,7 @@ async function findSavedJellyfinEpisodeV2Plan(
 			!validated ||
 			(authority.service === "JELLYFIN" &&
 				currentCatalog &&
-				!catalogMatchesPlannedScopes(currentCatalog, validated.scopes))
+				catalogScopeMismatch(currentCatalog, validated.scopes) !== null)
 		) {
 			return { kind: "invalid", run: { id: candidate.id } };
 		}
@@ -2527,17 +2598,19 @@ async function findSavedJellyfinEpisodeV2Plan(
 }
 
 /** Every planned Jellyfin scope needs its own parent inventory proof. */
-function catalogMatchesPlannedScopes(
+function catalogScopeMismatch(
 	catalog: JellyfinEpisodeCatalogProvenance,
 	scopes: ReadonlyArray<{ userId: string; libraryId: string }>,
-): boolean {
-	const supported = new Set(
+): ScopePlanRefusal | null {
+	const remaining = new Set(
 		catalog.scopes.map(({ userId, libraryId }) => JSON.stringify([userId, libraryId])),
 	);
-	return (
-		scopes.length === supported.size &&
-		scopes.every(({ userId, libraryId }) => supported.has(JSON.stringify([userId, libraryId])))
-	);
+	let extra = false;
+	for (const { userId, libraryId } of scopes) {
+		if (!remaining.delete(JSON.stringify([userId, libraryId]))) extra = true;
+	}
+	if (extra) return remaining.size ? "scope-set-changed" : "scope-missing-from-parent";
+	return remaining.size ? "scope-missing-from-discovery" : null;
 }
 
 /** Both catalogs have passed strict decoding and current-parent integrity checks. */

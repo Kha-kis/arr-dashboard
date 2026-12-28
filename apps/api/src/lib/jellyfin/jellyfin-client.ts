@@ -82,6 +82,7 @@ export interface JellyfinItem {
 	seasonNumber?: number;
 	year?: number;
 	tmdbId?: number;
+	invalidTmdbId?: boolean;
 	imdbId?: string;
 	played: boolean;
 	playCount: number;
@@ -656,11 +657,15 @@ export class JellyfinClient {
 		libraryId: string,
 		options?: {
 			includeItemTypes?: string;
+			strictMapping?: boolean;
 			onReadStage?: (stage: JellyfinLibraryReadStage) => void;
 		},
 	): Promise<JellyfinCompleteItemsResult> {
 		const result = await this.getLibraryItemsWithRawCoverage(userId, libraryId, options);
-		const items = result.reason === null ? result.items.map(mapItem) : [];
+		const items =
+			result.reason === null
+				? result.items.map(options?.strictMapping ? mapCanonicalLibraryItem : mapItem)
+				: [];
 		if (result.reason === null) observeLibraryReadStage(options?.onReadStage, "items-mapped");
 		return {
 			items,
@@ -935,23 +940,23 @@ export class JellyfinClient {
 	/**
 	 * Get resume items (continue watching) for a user.
 	 */
-	async getResumeItems(userId: string): Promise<JellyfinItem[]> {
+	async getResumeItems(userId: string, strictMapping = false): Promise<JellyfinItem[]> {
 		const items = await this.getCompleteItems(
 			`/Users/${encodeURIComponent(userId)}/Items/Resume?Fields=ProviderIds`,
 			true,
 		);
-		return items.map(mapItem);
+		return items.map(strictMapping ? mapCanonicalLibraryItem : mapItem);
 	}
 
 	/**
 	 * Get next up episodes for a user (TV shows).
 	 */
-	async getNextUp(userId: string): Promise<JellyfinItem[]> {
+	async getNextUp(userId: string, strictMapping = false): Promise<JellyfinItem[]> {
 		const items = await this.getCompleteItems(
 			`/Shows/NextUp?userId=${encodeURIComponent(userId)}&Fields=ProviderIds`,
 			true,
 		);
-		return items.map(mapItem);
+		return items.map(strictMapping ? mapCanonicalLibraryItem : mapItem);
 	}
 
 	/**
@@ -2151,6 +2156,22 @@ function mapItem(item: {
 		dateCreated: item.DateCreated,
 		imageTags: item.ImageTags,
 	};
+}
+
+// Episode and Season IDs identify the child, not its parent Series. For
+// native library rows distinguish an absent external ID from a malformed one.
+function mapCanonicalLibraryItem(item: Parameters<typeof mapItem>[0]): JellyfinItem {
+	const mapped = mapItem(item);
+	if (mapped.type !== "Movie" && mapped.type !== "Series") return mapped;
+	const ids = item.ProviderIds ?? {};
+	if (!Object.keys(ids).some((key) => key.toLowerCase() === "tmdb")) return mapped;
+	try {
+		mapped.tmdbId = getCanonicalMutationTmdbId(ids);
+	} catch {
+		mapped.tmdbId = undefined;
+		mapped.invalidTmdbId = true;
+	}
+	return mapped;
 }
 
 function getCanonicalMutationTmdbId(providerIds: Record<string, string>): number {

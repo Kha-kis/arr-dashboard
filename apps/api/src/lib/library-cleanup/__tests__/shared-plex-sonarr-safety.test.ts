@@ -934,6 +934,9 @@ function makeSonarrDeps(options: SonarrTestOptions = {}) {
 	return {
 		deps,
 		monitoringRow,
+		replaceClaim: () => {
+			cleanupRunLeaseToken = "successor";
+		},
 		targetInstance,
 		plexInstance,
 		quiInstance,
@@ -4621,6 +4624,49 @@ describe("verified Sonarr mutation handoff", () => {
 		},
 	);
 
+	it("never credits independently missing Sonarr files after pre-send denial", async () => {
+		const action = "delete_files" as const;
+		const fixture = makeSonarrDeps({ action });
+		configureRetryStore(fixture.deps);
+		const currentRule = currentSeriesRule(`series-rule-${action}`, action);
+		const config = {
+			id: "config-1",
+			userId: "user-1",
+			enabled: true,
+			dryRunMode: false,
+			requireApproval: false,
+			maxRemovalsPerRun: 10,
+			respectQuiSeeding: true,
+			rules: [currentRule],
+		} as never;
+		vi.mocked(fixture.deps.prisma.libraryCleanupConfig.findUnique).mockResolvedValue(config);
+
+		let checks = 0;
+		const assertLease = async () => {
+			if (++checks === 3) {
+				fixture.targetClient.episodeFile.getBySeries.mockResolvedValue([]);
+				throw new CleanupRunLeaseLostError();
+			}
+		};
+		await expect(
+			executeDirectRemoval(
+				fixture.deps,
+				config,
+				"user-1",
+				[directSeriesFlaggedItem(fixture, action)],
+				1,
+				1,
+				Date.now(),
+				undefined,
+				undefined,
+				new Map(),
+				assertLease,
+			),
+		).rejects.toBeInstanceOf(CleanupRunLeaseLostError);
+		expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		expect(fixture.deleteSeries).not.toHaveBeenCalled();
+	});
+
 	it.each(["delete", "delete_files"] as const)(
 		"blocks direct whole-series %s when qUI becomes active after preflight",
 		async (action) => {
@@ -4821,6 +4867,83 @@ describe("verified Sonarr mutation handoff", () => {
 		expect(fixture.deleteSeries).not.toHaveBeenCalled();
 		expect(fixture.episodeFileCacheDeleteMany).not.toHaveBeenCalled();
 	});
+
+	it.each(["approved", "direct"] as const)(
+		"checks the %s owner again after storing the episode start and before sending",
+		async (mode) => {
+			const fixture = makeSonarrDeps();
+			const episodeTarget = exactEpisodeTarget();
+			const context = createSharedPlexSafetyContext();
+			await findSharedPlexDeleteBlocks(fixture.deps, "user-1", [episodeTarget], context);
+			const plan = context.plans.get(cleanupDeleteTargetKey(episodeTarget));
+			if (plan?.kind !== "verified_sonarr_episode") {
+				throw new Error("Expected verified Sonarr episode plan");
+			}
+			const storedApproval = {
+				...approval(),
+				targetScope: "episode",
+				arrEpisodeId: 9_001,
+				seasonNumber: 1,
+				episodeNumber: 1,
+				episodeTitle: "Episode 1",
+				safetySnapshot: serializeExecutableSafetyPlan(plan),
+			} as unknown as Record<string, unknown>;
+			const intents = mode === "direct" ? configureRetryStore(fixture.deps) : [storedApproval];
+			const update =
+				mode === "direct"
+					? vi.mocked(fixture.deps.prisma.libraryCleanupApproval.updateMany)
+					: configureApprovalStore(fixture.deps, storedApproval);
+			const baseUpdate = update.getMockImplementation()!;
+			let lost = false;
+			update.mockImplementation((async (args: { data: { lastExecutionError?: string } }) => {
+				const result = await baseUpdate(args as never);
+				if (
+					args.data.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE &&
+					!lost
+				) {
+					fixture.replaceClaim();
+					lost = true;
+				}
+				return result;
+			}) as never);
+			const config = {
+				id: "config-1",
+				maxRemovalsPerRun: 10,
+				respectQuiSeeding: true,
+				rules: [episodeCleanupRule()],
+			} as never;
+			const result =
+				mode === "approved"
+					? executeApprovedItems(fixture.deps, "user-1", ["approval-1"])
+					: executeDirectRemoval(
+							fixture.deps,
+							config,
+							"user-1",
+							[directEpisodeFlaggedItem(fixture)],
+							1,
+							1,
+							Date.now(),
+							undefined,
+							undefined,
+							new Map(),
+							async () => {
+								if (lost) throw new CleanupRunLeaseLostError();
+							},
+							TEST_PLEX_PROVIDER_EVIDENCE,
+						);
+			await expect(result).rejects.toBeInstanceOf(CleanupRunLeaseLostError);
+			expect(lost).toBe(true);
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+			expect(intents).toEqual([
+				expect.objectContaining({
+					status: mode === "approved" ? "pending" : "retry_pending",
+					executionToken: null,
+					lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+				}),
+			]);
+		},
+	);
 
 	it("does not call Sonarr when the episode unmonitor phase cannot be persisted", async () => {
 		const fixture = makeSonarrDeps();

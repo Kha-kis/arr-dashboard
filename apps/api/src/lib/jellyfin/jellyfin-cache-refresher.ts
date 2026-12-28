@@ -47,9 +47,11 @@ import {
 	type JellyfinUser,
 } from "./jellyfin-client.js";
 import {
+	DISTINCT_JELLYFIN_GENERATION_PREFIX,
 	encodeJellyfinLibraryGenerationMetadata,
 	fingerprintJellyfinLibraryRows,
 	type JellyfinLibraryGenerationMetadataV1,
+	MAPPED_JELLYFIN_GENERATION_PREFIX,
 } from "./jellyfin-generation-metadata.js";
 
 export const JELLYFIN_STALE_EVICTION_CHUNK_SIZE = 500;
@@ -132,7 +134,6 @@ interface ItemAggregation {
 	collections: string[];
 	addedAt: Date | null;
 	thumb: string | null;
-	sourceIds: Set<string>;
 }
 
 function isValidWatchCount(value: unknown): value is number {
@@ -164,6 +165,7 @@ export interface JellyfinCacheSnapshotRow {
 }
 
 export interface JellyfinCacheSnapshot {
+	distinctIdentities?: boolean;
 	rows: JellyfinCacheSnapshotRow[];
 	users: Array<{ id: string; name: string }>;
 	libraries: Array<{
@@ -407,7 +409,10 @@ async function runOwnedJellyfinCacheAttempt(
 					throw new ProviderObservationCoordinatorError("receipt-invalid");
 				}
 				const rows = collected.snapshot.rows;
-				const generationId = randomUUID();
+				const prefix = collected.snapshot.distinctIdentities
+					? DISTINCT_JELLYFIN_GENERATION_PREFIX
+					: MAPPED_JELLYFIN_GENERATION_PREFIX;
+				const generationId = provider === "jellyfin" ? `${prefix}${randomUUID()}` : randomUUID();
 				let generationMetadata: string;
 				try {
 					const metadata: JellyfinLibraryGenerationMetadataV1 = collected.complete
@@ -698,7 +703,15 @@ export async function collectJellyfinCacheLiveEvidence(
 			return unknown({ errors: 1, errorMessages: ["no-users"], units: [] });
 		}
 		const userIds = new Set<string>();
+		// Names must be unique under the cleanup rule's exact comparison
+		// and under compatibility normalization. Neither implies the other.
+		const viewerNames = new Set<string>();
+		const normalizedViewerNames = new Set<string>();
 		for (const user of users) {
+			if (user.name.trim() && user.name === user.name.trim()) {
+				viewerNames.add(user.name.toLowerCase());
+				normalizedViewerNames.add(user.name.normalize("NFKC").toLowerCase());
+			}
 			if (!user.id.trim() || userIds.has(user.id)) {
 				log.warn(
 					{ category: "invalid-user-identity" },
@@ -762,6 +775,7 @@ export async function collectJellyfinCacheLiveEvidence(
 					onStage("library-item-collection");
 					pageResult = await client.getLibraryItemsWithCoverage(user.id, library.id, {
 						includeItemTypes,
+						strictMapping: provider === "jellyfin",
 						onReadStage: (stage) => {
 							const phases = {
 								"request-start": "library-page-request",
@@ -889,12 +903,10 @@ export async function collectJellyfinCacheLiveEvidence(
 							collections: [],
 							addedAt: item.dateCreated ? new Date(item.dateCreated) : null,
 							thumb: item.imageTags?.Primary ? `/Items/${item.id}/Images/Primary` : null,
-							sourceIds: new Set([item.id]),
 						};
 						agg = newAggregation;
 						aggregations.set(key, newAggregation);
 					} else {
-						agg.sourceIds.add(item.id);
 						if (library.name.localeCompare(agg.libraryName) < 0) {
 							agg.libraryName = library.name;
 						}
@@ -924,8 +936,8 @@ export async function collectJellyfinCacheLiveEvidence(
 			}
 		}
 
-		const seasonParents = new Map<string, string | null>();
-		const seasonObservations: Array<{
+		const childParents = new Map<string, { id: string; type: string } | null>();
+		const childObservations: Array<{
 			id: string;
 			unit: ProviderCoverageUnitV1;
 			canonicalKeys: Set<string>;
@@ -950,16 +962,17 @@ export async function collectJellyfinCacheLiveEvidence(
 			try {
 				onStage("on-deck-collection");
 				const [resumeItems, nextUp] = await Promise.all([
-					client.getResumeItems(user.id),
-					client.getNextUp(user.id),
+					client.getResumeItems(user.id, provider === "jellyfin"),
+					client.getNextUp(user.id, provider === "jellyfin"),
 				]);
 				onDeckUnit.pagesCompleted = 1;
 				const onDeckCanonicalKeys = new Set<string>();
 				for (const item of [...resumeItems, ...nextUp]) {
 					onDeckUnit.rawObserved++;
-					const jellyfinSeason = provider === "jellyfin" && item.type === "Season";
+					const jellyfinChild =
+						provider === "jellyfin" && (item.type === "Season" || item.type === "Episode");
 					if (
-						!jellyfinSeason &&
+						!jellyfinChild &&
 						item.type !== "Movie" &&
 						item.type !== "Series" &&
 						item.type !== "Episode"
@@ -970,35 +983,40 @@ export async function collectJellyfinCacheLiveEvidence(
 					}
 					const jellyfinId =
 						item.type === "Movie" || item.type === "Series" ? item.id : item.seriesId;
-					if (!jellyfinId?.trim() || (jellyfinSeason && !item.id.trim())) {
+					if (!jellyfinId?.trim() || (jellyfinChild && !item.id.trim())) {
 						complete = false;
 						addCoverageSkip(onDeckUnit, "missing-stable-key");
 						continue;
 					}
-					if (jellyfinSeason) {
-						// A later user may observe a conflicting parent for the same Season.
-						// Apply Season evidence only after all users have been collected.
-						const previousParent = seasonParents.get(item.id);
-						if (previousParent === undefined) {
-							seasonParents.set(item.id, jellyfinId);
-						} else if (previousParent !== jellyfinId) {
-							seasonParents.set(item.id, null);
+					if (jellyfinChild) {
+						// A later viewer or NextUp can contradict Resume. Resolve every
+						// observation only after agreeing on the child type and parent.
+						const previous = childParents.get(item.id);
+						if (previous === undefined) {
+							childParents.set(item.id, { id: jellyfinId, type: item.type });
+						} else if (previous?.id !== jellyfinId || previous.type !== item.type) {
+							childParents.set(item.id, null);
 						}
-						seasonObservations.push({
+						childObservations.push({
 							id: item.id,
 							unit: onDeckUnit,
 							canonicalKeys: onDeckCanonicalKeys,
 						});
 						continue;
 					}
-					let matched = false;
-					for (const agg of aggregations.values()) {
-						if (agg.sourceIds.has(jellyfinId)) {
-							recordOnDeckMatch(agg, onDeckUnit, onDeckCanonicalKeys);
-							matched = true;
-						}
-					}
-					if (!matched) {
+					const key = sourceIdentity.get(jellyfinId);
+					const matched = key ? aggregations.get(key) : undefined;
+					// Resume can omit an external ID. A contradictory ID or a reused
+					// source ID of a different kind can never establish an exact fact.
+					if (
+						matched &&
+						(provider !== "jellyfin" ||
+							(matched.mediaType === (item.type === "Movie" ? "movie" : "series") &&
+								!item.invalidTmdbId &&
+								(item.tmdbId === undefined || item.tmdbId === matched.tmdbId)))
+					) {
+						recordOnDeckMatch(matched, onDeckUnit, onDeckCanonicalKeys);
+					} else {
 						complete = false;
 						addCoverageSkip(onDeckUnit, "missing-supported-mapping");
 					}
@@ -1014,8 +1032,8 @@ export async function collectJellyfinCacheLiveEvidence(
 			}
 		}
 
-		for (const observation of seasonObservations) {
-			const parentId = seasonParents.get(observation.id);
+		for (const observation of childObservations) {
+			const parentId = childParents.get(observation.id)?.id;
 			const parentKey = parentId ? sourceIdentity.get(parentId) : undefined;
 			const parent = parentKey ? aggregations.get(parentKey) : undefined;
 			if (parent?.mediaType !== "series" || sourceIdentity.has(observation.id)) {
@@ -1166,6 +1184,13 @@ export async function collectJellyfinCacheLiveEvidence(
 			completedAt,
 			receipt,
 			snapshot: {
+				// sourceIdentity rejects reassignment in the collector. Check its
+				// inverse too, while the per-edition IDs are still available.
+				distinctIdentities:
+					complete &&
+					sourceIdentity.size === rows.length &&
+					viewerNames.size === users.length &&
+					normalizedViewerNames.size === users.length,
 				rows,
 				users: users
 					.map((user) => ({ id: user.id, name: user.name }))

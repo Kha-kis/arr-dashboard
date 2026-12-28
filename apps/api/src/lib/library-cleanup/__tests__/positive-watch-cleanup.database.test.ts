@@ -11,6 +11,7 @@ import { evidenceFingerprint } from "../../evidence-fingerprint.js";
 import type { PrismaClient, ServiceInstance } from "../../prisma.js";
 import { TargetWatchReadBudget } from "../../tautulli/target-watch-read-budget.js";
 import {
+	CleanupRunLeaseLostError,
 	executeApprovedItems,
 	executeCleanupPreview,
 	executeCleanupRun,
@@ -68,6 +69,7 @@ type Fixture = {
 		monitored: boolean;
 		puts: Array<Record<string, unknown>>;
 		gets: number;
+		beforeRead?: () => Promise<void>;
 	};
 	deps: CleanupExecutorDeps;
 };
@@ -147,6 +149,7 @@ async function startRadarr(state: Fixture["state"]): Promise<{
 		}
 		if (request.method === "GET") {
 			state.gets++;
+			await state.beforeRead?.();
 			response.setHeader("content-type", "application/json");
 			response.end(JSON.stringify(movie(state)));
 			return;
@@ -470,6 +473,68 @@ describe.each(["jellyfin", "tautulli"] as const)(
 			expect(fixture.state.puts).toHaveLength(1);
 		}, 15_000);
 	},
+);
+
+it.each([
+	["direct", "run"],
+	["approved", "run"],
+	["direct", "intent"],
+	["approved", "intent"],
+] as const)(
+	"does not send after the final policy read loses the %s %s lease",
+	async (mode, token) => {
+		const fixture = await createFixture("jellyfin", mode === "approved");
+		configureProvider("jellyfin", async () => true);
+		let approvalId: string | undefined;
+		if (mode === "approved") {
+			await executeCleanupRun(fixture.deps, USER_ID);
+			const approval = await fixture.prisma.libraryCleanupApproval.findFirstOrThrow();
+			approvalId = approval.id;
+			await fixture.prisma.libraryCleanupApproval.update({
+				where: { id: approval.id },
+				data: { status: "approved" },
+			});
+		}
+		let replaced = false;
+		configureProvider("jellyfin", async () => {
+			fixture.state.beforeRead = async () => {
+				if (replaced) return;
+				const result =
+					token === "intent"
+						? await fixture.prisma.libraryCleanupApproval.updateMany({
+								where: {
+									config: { userId: USER_ID },
+									status: { in: ["executing", "retry_executing"] },
+									executionToken: { not: null },
+								},
+								data: { executionToken: "next-intent" },
+							})
+						: await fixture.prisma.libraryCleanupConfig.updateMany({
+								where: { userId: USER_ID, runClaimToken: { not: null } },
+								data: { runClaimToken: "successor", runClaimedAt: new Date() },
+							});
+				replaced = result.count === 1;
+			};
+			return true;
+		});
+		const run = approvalId
+			? executeApprovedItems(fixture.deps, USER_ID, [approvalId])
+			: executeCleanupRun(fixture.deps, USER_ID);
+		await expect(run).rejects.toBeInstanceOf(CleanupRunLeaseLostError);
+		expect(replaced).toBe(true);
+		expect(fixture.state.puts).toHaveLength(0);
+		expect(fixture.state.monitored).toBe(true);
+		if (token === "intent") {
+			expect(await fixture.prisma.libraryCleanupApproval.findFirstOrThrow()).toMatchObject({
+				executionToken: "next-intent",
+			});
+			return;
+		}
+		expect(
+			await fixture.prisma.libraryCleanupConfig.findUnique({ where: { userId: USER_ID } }),
+		).toMatchObject({ runClaimToken: "successor" });
+	},
+	15_000,
 );
 
 it("reports an exhausted provider budget as partial without flagging or mutating unverified items", async () => {

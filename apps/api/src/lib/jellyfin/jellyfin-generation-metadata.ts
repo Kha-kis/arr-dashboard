@@ -1,5 +1,4 @@
 import type { ProviderCoverageReceipt, ProviderCoverageReceiptV1 } from "@arr/shared";
-import { measureJellyfinDisplayReadPhase } from "./jellyfin-display-read-timing.js";
 import {
 	createEvidenceFingerprintArrayAccumulator,
 	evidenceFingerprint,
@@ -8,14 +7,24 @@ import {
 	evaluateProviderCoverageReceipt,
 	evaluateProviderDomainCoverageMap,
 } from "../provider-observation/coverage-receipt.js";
-import {
-	decodeJellyfinEpisodeCatalogProvenance,
-	type JellyfinEpisodeCatalogProvenance,
-} from "./jellyfin-episode-catalog-provenance.js";
+import { measureJellyfinDisplayReadPhase } from "./jellyfin-display-read-timing.js";
 import {
 	createJellyfinDisplayCheckpoint,
 	sortJellyfinDisplayRows,
 } from "./jellyfin-display-work.js";
+import {
+	decodeJellyfinEpisodeCatalogProvenance,
+	type JellyfinEpisodeCatalogProvenance,
+} from "./jellyfin-episode-catalog-provenance.js";
+
+// Generation IDs are opaque to existing consumers. Earlier generations
+// predate strict checks of TMDb IDs and the media type of Resume entries.
+export const MAPPED_JELLYFIN_GENERATION_PREFIX = "jellyfin-mapped-v2-";
+
+// The aggregated rows alone cannot distinguish two people with the same
+// display name or different editions under one provider key. Only a new
+// collection can attest to both properties. This marker grants no authority.
+export const DISTINCT_JELLYFIN_GENERATION_PREFIX = `${MAPPED_JELLYFIN_GENERATION_PREFIX}distinct-`;
 
 interface JellyfinLibraryGenerationMetadataBaseV1 {
 	version: 1;
