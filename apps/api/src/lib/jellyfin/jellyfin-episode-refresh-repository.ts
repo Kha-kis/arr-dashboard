@@ -377,6 +377,8 @@ export interface FinalizeJellyfinEpisodeRunInput {
 	databaseUrl?: string;
 	checkCancellation?: () => void;
 	onInlineProposal?: (proposal: InlineEpisodeProposal) => void;
+	/** Discovery releases the claim lock. Reprove a delayed wake before any publication or invalidation. */
+	canResumePublication?: (tx: Prisma.TransactionClient) => Promise<boolean>;
 	prisma: PrismaClient;
 	/** Existing provider-authority transaction; omitted for direct repository callers. */
 	transaction?: Prisma.TransactionClient;
@@ -1383,6 +1385,8 @@ async function evaluateJellyfinEpisodeRun(
 	const now = input.now ?? new Date();
 	let checkCancellation: (() => void) | undefined;
 	const finalize = async (tx: Prisma.TransactionClient) => {
+		if (input.canResumePublication && !(await input.canResumePublication(tx)))
+			return { published: false, itemCount: 0 };
 		const startedAt = performance.now();
 		const instance = await tx.serviceInstance.findFirst({
 			where: { id: input.instance.id, userId: input.userId, enabled: true },
@@ -1428,6 +1432,8 @@ async function evaluateJellyfinEpisodeRun(
 			guardReason: JellyfinEpisodeFinalizerGuardReason,
 			evidenceConflict?: JellyfinEpisodeEvidenceConflict,
 		) => {
+			// Only an ordinary refresh may revoke or replan durable evidence.
+			if (input.canResumePublication) return { published: false, itemCount: 0 };
 			if (mode === "prepare")
 				return {
 					kind: "invalid" as const,
@@ -1545,6 +1551,7 @@ async function evaluateJellyfinEpisodeRun(
 				...rejectionSnapshot(),
 				verifyUnitId: selected.unit.id,
 			};
+			if (input.canResumePublication) return { published: false, itemCount: 0 };
 			if (mode === "prepare") return rejection;
 			const replayFallback = await settleJellyfinEpisodeFinalizationRejection(tx, input, rejection);
 			return {

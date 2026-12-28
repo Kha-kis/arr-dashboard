@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,8 +18,13 @@ vi.mock("../../services/service-identity.js", async (importOriginal) => ({
 	readProviderIdentity: identityModuleMocks.readProviderIdentity,
 }));
 
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { SqliteSchemaFixture } from "../../__tests__/sqlite-schema-fixture.js";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
+import { seedRuntimeJellyfinFinalization } from "../../backup/__tests__/fixtures/restore-runtime-finalizer-fixture.js";
+import { openRestoreRuntime } from "../../backup/restore-runtime-admission.js";
+import { createRuntimePrismaClient } from "../../backup/restore-runtime-client.js";
 import { jellyfinReaderFromTransaction } from "../../library-cleanup/cleanup-executor.js";
 import {
 	evaluateProviderCoverageReceipt,
@@ -46,6 +51,7 @@ import {
 	finishProviderCacheRefreshAttemptFailure,
 	reconcileInterruptedProviderCacheRefreshAttempts,
 } from "../../services/provider-cache-status.js";
+import * as identityGuard from "../../services/provider-identity-guard.js";
 import { createProviderPublicationAuthority } from "../../services/provider-identity-guard.js";
 import { readOwnedJellyfinCacheHealthSources } from "../jellyfin-cache-health.js";
 import { JellyfinClient, type JellyfinEpisodeItemsPage } from "../jellyfin-client.js";
@@ -55,6 +61,7 @@ import {
 } from "../jellyfin-display-evidence.js";
 import {
 	createJellyfinEpisodeWorkItemRunner as createProductionJellyfinEpisodeWorkItemRunner,
+	type JellyfinEpisodePublicationRetry,
 	type JellyfinEpisodeWorkItemRunnerDependencies,
 } from "../jellyfin-episode-cache-refresher.js";
 import {
@@ -62,6 +69,10 @@ import {
 	jellyfinEpisodeCatalogGenerationKey,
 } from "../jellyfin-episode-catalog-provenance.js";
 import { executeJellyfinEpisodeFinalization } from "../jellyfin-episode-finalizer-worker.js";
+import {
+	type JellyfinEpisodeFinalizationWorkerPayload,
+	runJellyfinEpisodeFinalizerWorker,
+} from "../jellyfin-episode-finalizer-worker-transport.js";
 import {
 	acquireJellyfinEpisodePreparation,
 	prepareJellyfinEpisodeGeneration,
@@ -71,6 +82,7 @@ import {
 	fingerprintJellyfinEpisodeParentDependency,
 	jellyfinEpisodeParentGenerationKey,
 } from "../jellyfin-episode-parent-dependency.js";
+import * as episodeRepository from "../jellyfin-episode-refresh-repository.js";
 import {
 	buildJellyfinEpisodeScopePlan,
 	claimJellyfinEpisodeReplayPage,
@@ -6490,6 +6502,592 @@ async function replaceRunWithScopes(
 	});
 	return { plan, run };
 }
+
+type WorkerInvocation = (
+	payload: JellyfinEpisodeFinalizationWorkerPayload,
+) => ReturnType<typeof runJellyfinEpisodeFinalizerWorker>;
+
+async function withRecoveryWorker(
+	databaseUrl: string,
+	db: ReturnType<typeof createTestPrismaClient>,
+	verify: (
+		prisma: ReturnType<typeof createTestPrismaClient>,
+		invoke: WorkerInvocation,
+	) => Promise<void>,
+	direct = false,
+) {
+	const actor = !direct && process.env.SQLITE_RESTORE_ACTUAL_FINALIZER_FILE;
+	if (actor) {
+		// The native SQLite CI launcher supplies the production worker bundle.
+		await db.$disconnect();
+		const runtime = await openRestoreRuntime({ databaseUrl });
+		try {
+			await runtime.bindDestination("worker-recovery-fixture");
+			await runtime.activate();
+			const client = createRuntimePrismaClient(runtime);
+			try {
+				await runtime.runOperation(() =>
+					verify(client.prisma, (payload) =>
+						runJellyfinEpisodeFinalizerWorker(payload, {
+							createWorker: (_url, workerData, transferList) =>
+								new Worker(pathToFileURL(actor), { workerData, transferList }),
+						}),
+					),
+				);
+			} finally {
+				await client.close();
+			}
+		} finally {
+			await runtime.close();
+		}
+		return;
+	}
+	// Direct unit runs lack the native launcher's storage owner and bundled actor.
+	// Exercise the same worker entry against SQLite, substituting only its runtime and identity.
+	const admission = await import("../../backup/restore-runtime-admission.js");
+	const runtimeClient = await import("../../backup/restore-runtime-client.js");
+	const open = vi.spyOn(admission, "openRestoreRuntimeWorker").mockResolvedValue({
+		runOperation: (operation: () => unknown) => operation(),
+		close: async () => {},
+	} as never);
+	const client = vi
+		.spyOn(runtimeClient, "createRuntimePrismaClient")
+		.mockReturnValue({ prisma: db } as never);
+	identityModuleMocks.readProviderIdentity.mockResolvedValue({
+		service: "JELLYFIN",
+		identityKind: "jellyfin-server-id",
+		rawIdentity: "synthetic-server",
+		confirmationDigest: "a".repeat(64),
+		fingerprint: "a".repeat(12),
+	});
+	try {
+		await verify(db, (payload) =>
+			executeJellyfinEpisodeFinalization({
+				...payload,
+				runtimeBinding: { record: { phase: "running" } } as never,
+			}),
+		);
+	} finally {
+		client.mockRestore();
+		open.mockRestore();
+	}
+}
+
+describe("SQLite v4 publication recovery transport", { timeout: 60_000 }, () => {
+	it.each([
+		"ordinary",
+		"recovery",
+		"lease",
+		"episode-stage",
+		"watch-stage",
+		"between-batches",
+		"absent",
+	] as const)("checks %s against same-time takeover before and after staging", async (mode) => {
+		const directory = mkdtempSync(join(tmpdir(), "jellyfin-recovery-worker-"));
+		const path = join(directory, "worker.db");
+		schemaFixture.copyTo(path);
+		chmodSync(path, 0o600);
+		const databaseUrl = `file:${path}`;
+		const requests: string[] = [];
+		const server = createServer((req, res) => {
+			requests.push(`${req.method} ${req.url}`);
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ Id: "synthetic-server", ServerName: "Synthetic", Version: "1.0" }));
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		if (!address || typeof address === "string") throw Error("Missing test listener");
+		const db = createTestPrismaClient(path);
+		databases.push({ directory, prisma: db });
+		try {
+			const seed = await seedRuntimeJellyfinFinalization(db, `http://127.0.0.1:${address.port}`);
+			const where = {
+				instanceId_cacheType: { instanceId: seed.instance.id, cacheType: "jellyfin_episode" },
+			};
+			const attempt = {
+				...seed.attempt,
+				resultMarker: "in_progress:11111111-1111-4111-8111-111111111111",
+			};
+			await db.cacheRefreshStatus.update({
+				where,
+				data: { lastAttemptResult: attempt.resultMarker },
+			});
+			const direct = mode !== "ordinary" && mode !== "recovery";
+			await withRecoveryWorker(
+				databaseUrl,
+				db,
+				async (prisma, invoke) => {
+					const state = async () => ({
+						status: await prisma.cacheRefreshStatus.findUniqueOrThrow({ where }),
+						run: await prisma.providerObservationRun.findUniqueOrThrow({
+							where: { id: seed.runId },
+						}),
+						stages: await prisma.jellyfinEpisodeObservationStage.findMany({
+							where: { runId: seed.runId },
+							orderBy: { id: "asc" },
+						}),
+						units: await prisma.providerObservationUnit.findMany({
+							where: { runId: seed.runId },
+							orderBy: { id: "asc" },
+						}),
+						pointer: await prisma.jellyfinNativeWatchPublication.findUnique({
+							where: { instanceId: seed.instance.id },
+						}),
+						exclusions: await prisma.jellyfinEpisodeObservationExclusion.findMany({
+							where: { runId: seed.runId },
+						}),
+						lease: await prisma.jellyfinEpisodePreparation.findUnique({
+							where: { runId: seed.runId },
+						}),
+						watches: await prisma.jellyfinNativeWatchRow.findMany({ where: { runId: seed.runId } }),
+						rows: await prisma.jellyfinEpisodeGenerationRow.findMany(),
+						showReceipts: await prisma.jellyfinEpisodeGenerationShowReceipt.findMany(),
+						scopeReceipts: await prisma.jellyfinNativeWatchScopeReceipt.findMany(),
+					});
+					const before = await state();
+					const wake = { ...seed, databaseUrl, attempt, recoveryOnly: true as const };
+					if (direct) {
+						const episode = await import("../jellyfin-episode-generation-repository.js");
+						const watch = await import("../jellyfin-native-watch-repository.js");
+						let replaced: Awaited<ReturnType<typeof state>> | undefined;
+						const takeover = async () => {
+							await prisma.cacheRefreshStatus.update({
+								where,
+								data:
+									mode === "episode-stage"
+										? { lastAttemptAt: new Date(attempt.attemptedAt.getTime() + 1) }
+										: { lastAttemptResult: "in_progress:33333333-3333-4333-8333-333333333333" },
+							});
+							replaced = await state();
+						};
+						if (mode === "between-batches" || mode === "absent") {
+							// After the row transaction commits, displace the claim before receipts.
+							const transactions = prisma as unknown as {
+								$transaction: (...args: unknown[]) => Promise<unknown>;
+							};
+							const transaction = transactions.$transaction.bind(prisma);
+							const spy = vi
+								.spyOn(transactions, "$transaction")
+								.mockImplementation(async (...args) => {
+									const result = await transaction(...args);
+									if (
+										!replaced &&
+										(await prisma.jellyfinNativeWatchRow.count({ where: { runId: seed.runId } }))
+									) {
+										if (mode === "absent") {
+											await prisma.cacheRefreshStatus.delete({ where });
+											const lease = await prisma.jellyfinEpisodePreparation.findUniqueOrThrow({
+												where: { runId: seed.runId },
+											});
+											replaced = { ...before, lease };
+										} else await takeover();
+									}
+									return result;
+								});
+							try {
+								expect((await invoke(wake)).status).not.toBe("published");
+								expect(replaced?.lease?.state).toBe("verified");
+								expect(await prisma.jellyfinNativeWatchScopeReceipt.count()).toBe(0);
+								expect(await prisma.jellyfinNativeWatchRow.count()).toBe(1);
+								expect(
+									await prisma.jellyfinEpisodePreparation.findUnique({
+										where: { runId: seed.runId },
+									}),
+								).toEqual(replaced!.lease);
+								if (mode === "absent") {
+									expect(await prisma.cacheRefreshStatus.findUnique({ where })).toBeNull();
+									return;
+								}
+								expect(await state()).toEqual(replaced);
+							} finally {
+								spy.mockRestore();
+							}
+							// A stale worker cannot release this lease. Only its existing expiry
+							// lets the new owner reset the partial generation and finish normally.
+							const next = {
+								...seed,
+								databaseUrl,
+								attempt: { ...attempt, resultMarker: replaced!.status.lastAttemptResult! },
+							};
+							expect(await invoke(next)).toMatchObject({
+								status: "not-published",
+								reason: "lease-busy",
+							});
+							expect(await state()).toEqual(replaced);
+							await prisma.jellyfinEpisodePreparation.update({
+								where: { runId: seed.runId },
+								data: { leaseExpiresAt: new Date(0) },
+							});
+							expect(await invoke(next)).toMatchObject({
+								status: "published",
+								itemCount: 1,
+								cleanupFailed: false,
+							});
+							const complete = await state();
+							expect(complete.lease?.token).not.toBe(replaced!.lease?.token);
+							expect(complete.watches).toHaveLength(1);
+							expect(complete.scopeReceipts).toHaveLength(1);
+							expect(complete.stages).toHaveLength(0);
+							expect(complete.run.state).toBe("complete");
+							return;
+						}
+						const acquire = episode.acquireJellyfinEpisodePreparation;
+						const prepare = episode.prepareJellyfinEpisodeGeneration;
+						const native = watch.prepareNativeWatchGeneration;
+						const boundary =
+							mode === "lease"
+								? vi
+										.spyOn(episode, "acquireJellyfinEpisodePreparation")
+										.mockImplementationOnce(async (...args) => {
+											await takeover();
+											return acquire(...args);
+										})
+								: mode === "episode-stage"
+									? vi
+											.spyOn(episode, "prepareJellyfinEpisodeGeneration")
+											.mockImplementationOnce(async (...args) => {
+												await takeover();
+												return prepare(...args);
+											})
+									: vi
+											.spyOn(watch, "prepareNativeWatchGeneration")
+											.mockImplementationOnce(async (...args) => {
+												await takeover();
+												return native(...args);
+											});
+						try {
+							const declined = await invoke(wake);
+							expect(boundary).toHaveBeenCalledTimes(1);
+							expect(replaced).toBeDefined();
+							expect(declined.status).not.toBe("published");
+							expect(await state()).toEqual(replaced);
+						} finally {
+							boundary.mockRestore();
+						}
+						return;
+					}
+					const refusal = await invoke({ ...wake, scopes: [] });
+					expect(refusal).toMatchObject({ status: "not-published" });
+					expect(await state()).toEqual(before);
+					const successor = {
+						...attempt,
+						resultMarker: "in_progress:22222222-2222-4222-8222-222222222222",
+					};
+					await prisma.cacheRefreshStatus.update({
+						where,
+						data: { lastAttemptResult: successor.resultMarker },
+					});
+					const result = await invoke({
+						...seed,
+						databaseUrl,
+						attempt: successor,
+						...(mode === "recovery" && { recoveryOnly: true as const }),
+					});
+					expect(result).toMatchObject({ status: "published", itemCount: 1, cleanupFailed: false });
+					const committed = await state();
+					expect(committed.run.state).toBe("complete");
+					expect(committed.stages).toEqual([]);
+					expect(committed.status.lastAttemptAt).toEqual(attempt.attemptedAt);
+					expect(JSON.parse(committed.status.generationMetadata!).version).toBe(4);
+					expect(committed.pointer?.activeRunId).toBe(seed.runId);
+					expect(committed.watches).toHaveLength(1);
+					expect(committed.lease?.state).toBe("published");
+					// The same timestamp identifies a winning generation but cannot attribute it to this wake.
+					expect(
+						await readCompletedJellyfinEpisodePublication(prisma, {
+							userId: seed.userId,
+							instanceId: seed.instance.id,
+							runId: seed.runId,
+							attempt,
+						}),
+					).toBe(1);
+					const calls = requests.length;
+					expect(await invoke(wake)).toMatchObject({ status: "superseded" });
+					expect(await state()).toEqual(committed);
+					expect(requests).toHaveLength(calls);
+					if (process.env.SQLITE_RESTORE_ACTUAL_FINALIZER_FILE)
+						expect(requests.length).toBeGreaterThan(0);
+					expect(requests.every((request) => request.startsWith("GET /System/Info"))).toBe(true);
+				},
+				direct,
+			);
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
+});
+
+describe("publication-only recovery after a lost reply", { timeout: 30_000 }, () => {
+	it.each(["acquired", "adopted"] as const)(
+		"refuses a second publication after a committed %s attempt",
+		async (mode) => {
+			await checkRecovery(mode, "committed");
+		},
+	);
+	it.each(["acquired", "adopted"] as const)(
+		"finishes only the preserved %s attempt after rollback with a fresh client",
+		async (mode) => {
+			await checkRecovery(mode, "rollback");
+		},
+	);
+	it.each([
+		"marker",
+		"time",
+		"cleared",
+		"owner",
+		"generation",
+		"scope",
+		"during discovery",
+		"restart",
+		"unfinished",
+		"removed",
+		"superseded",
+	] as const)("withholds the rollback wake after %s changes", async (change) => {
+		await checkRecovery("adopted", change);
+	});
+
+	async function checkRecovery(
+		mode: "acquired" | "adopted",
+		outcome:
+			| "committed"
+			| "rollback"
+			| "marker"
+			| "time"
+			| "cleared"
+			| "owner"
+			| "generation"
+			| "scope"
+			| "during discovery"
+			| "restart"
+			| "unfinished"
+			| "removed"
+			| "superseded",
+	) {
+		const prisma = await database();
+		const now = new Date("2026-09-07T12:00:00Z");
+		const { run } = await completeFinalizerFixture(prisma, now);
+		await bindV3Fixture(prisma, run.id);
+		const instance = await prisma.serviceInstance.update({
+			where: { id: "jellyfin-1" },
+			data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+		});
+		const where = {
+			instanceId_cacheType: { instanceId: instance.id, cacheType: "jellyfin_episode" },
+		};
+		await prisma.cacheRefreshStatus.update({ where, data: { lastAttemptResult: "success" } });
+		if (mode === "adopted") {
+			const acquired = await claimProviderCacheRefreshAttempt(
+				prisma,
+				"jellyfin_episode",
+				createProviderPublicationAuthority(instance),
+				{ now: () => now },
+			);
+			expect(acquired.status).toBe("acquired");
+		}
+		identityModuleMocks.readProviderIdentity.mockResolvedValue({
+			service: "JELLYFIN",
+			identityKind: "jellyfin-server-id",
+			rawIdentity: "verified-provider",
+			confirmationDigest: "a".repeat(64),
+			fingerprint: "a".repeat(12),
+		});
+		let libraryId = "library-1";
+		let duringDiscovery: (() => Promise<void>) | undefined;
+		const page = vi.fn();
+		const createClient = vi.fn(
+			() =>
+				({
+					getUsers: async () => {
+						await duringDiscovery?.();
+						return [{ id: "user-1", name: "Current User" }];
+					},
+					getLibraries: async () => [{ id: libraryId }],
+					getEpisodeItemsPageWithCoverage: page,
+				}) as never,
+		);
+		const context = {
+			prisma,
+			instance,
+			encryptor: { decrypt: () => "plaintext" },
+			log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never,
+			now: new Date(now.getTime() + 100),
+		};
+		const entered = vi.fn<(binding: JellyfinEpisodePublicationRetry) => void>();
+		const guarded = identityGuard.withGuardedProviderPublication;
+		let reachedPublication = false;
+		const fault = vi
+			.spyOn(identityGuard, "withGuardedProviderPublication")
+			.mockImplementationOnce(async (db, snapshot, log, collect, publish, options) => {
+				await guarded(
+					db,
+					snapshot,
+					log,
+					collect,
+					async (tx, data) => {
+						const result = await publish(tx, data);
+						expect(result).toMatchObject({ published: true });
+						reachedPublication = true;
+						if (outcome !== "committed") throw new Error("rollback after publication writes");
+						return result;
+					},
+					options,
+				);
+				throw new Error("lost commit acknowledgement");
+			});
+		const lostRead = vi
+			.spyOn(episodeRepository, "readCompletedJellyfinEpisodePublication")
+			.mockRejectedValueOnce(new Error("receipt unavailable"));
+		try {
+			const work = createJellyfinEpisodeWorkItemRunner({ createClient });
+			const initial = await work({ ...context, onPublicationEntry: entered });
+			expect(initial).toMatchObject({
+				state: "running",
+				progressed: false,
+				retryableDependencyFailure: true,
+			});
+			expect(initial).not.toHaveProperty("publishedItemCount");
+			expect(fault).toHaveBeenCalledOnce();
+			expect(reachedPublication).toBe(true);
+			expect(lostRead).toHaveBeenCalledOnce();
+			expect(entered).toHaveBeenCalledOnce();
+		} finally {
+			fault.mockRestore();
+			lostRead.mockRestore();
+		}
+		const retry = entered.mock.calls[0]![0];
+		expect(retry).toMatchObject({
+			runId: run.id,
+			attemptedAt: mode === "acquired" ? context.now.getTime() : now.getTime(),
+			resultMarker: expect.stringMatching(/^in_progress:[a-f0-9-]{36}$/),
+		});
+		const status = await prisma.cacheRefreshStatus.findUniqueOrThrow({ where });
+		if (outcome === "committed") expect(status.lastAttemptResult).toBe("success");
+		else {
+			expect(status.lastAttemptResult).toBe(retry.resultMarker);
+			expect(status.lastAttemptAt?.getTime()).toBe(retry.attemptedAt);
+			expect(status.generationId).toBe("old");
+		}
+		if (outcome === "marker")
+			await prisma.cacheRefreshStatus.update({
+				where,
+				data: { lastAttemptResult: "in_progress:11111111-1111-4111-8111-111111111111" },
+			});
+		if (outcome === "time")
+			await prisma.cacheRefreshStatus.update({
+				where,
+				data: { lastAttemptAt: new Date(retry.attemptedAt + 1) },
+			});
+		if (outcome === "cleared")
+			await prisma.cacheRefreshStatus.update({
+				where,
+				data: { lastAttemptResult: "error", lastAttemptErrorMessage: "interrupted" },
+			});
+		if (outcome === "generation")
+			await prisma.cacheRefreshStatus.update({ where, data: { identityGeneration: 0 } });
+		if (outcome === "owner") {
+			await prisma.user.create({ data: { id: "other", username: "other" } });
+			await prisma.serviceInstance.update({
+				where: { id: instance.id },
+				data: { userId: "other" },
+			});
+		}
+		if (outcome === "unfinished")
+			await prisma.providerObservationUnit.updateMany({
+				where: { runId: run.id, phase: "verify" },
+				data: { state: "pending" },
+			});
+		if (outcome === "removed")
+			await prisma.providerObservationRun.delete({ where: { id: run.id } });
+		if (outcome === "superseded")
+			await prisma.providerObservationRun.update({
+				where: { id: run.id },
+				data: { activeSlotKey: null, state: "invalidated" },
+			});
+		const later = new Date(now.getTime() + 30_100);
+		// A new client and runner have no process-local observations of the transaction.
+		const directory = databases.find((entry) => entry.prisma === prisma)!.directory;
+		await prisma.$disconnect();
+		const db = createTestPrismaClient(join(directory, "test.db"));
+		try {
+			if (outcome === "restart" || outcome === "committed")
+				await reconcileInterruptedProviderCacheRefreshAttempts(db, { now: () => later });
+			const read = async () => ({
+				status: await db.cacheRefreshStatus.findUnique({ where }),
+				runs: await db.providerObservationRun.findMany(),
+				units: await db.providerObservationUnit.findMany({ orderBy: { id: "asc" } }),
+				stages: await db.jellyfinEpisodeObservationStage.findMany({ orderBy: { id: "asc" } }),
+				episodes: await db.jellyfinEpisodeCache.findMany(),
+				watches: await db.jellyfinNativeWatchRow.findMany(),
+				receipts: await db.jellyfinNativeWatchScopeReceipt.findMany(),
+				pointer: await db.jellyfinNativeWatchPublication.findUnique({
+					where: { instanceId: instance.id },
+				}),
+			});
+			const before = await read();
+			if (outcome === "scope") libraryId = "changed-library";
+			if (outcome === "during discovery") {
+				duringDiscovery = async () => {
+					// A new claimant owns this same run between the two provider locks.
+					before.status = await db.cacheRefreshStatus.update({
+						where,
+						data: { lastAttemptResult: "in_progress:22222222-2222-4222-8222-222222222222" },
+					});
+				};
+			}
+			if (outcome === "restart") {
+				// Startup settles a fully staged attempt without an outstanding replay.
+				// It leaves the saved progress for ordinary admission, never this stale wake.
+				expect(before.status?.lastAttemptResult).toBe("error");
+				expect(before.runs).toMatchObject([{ id: run.id, state: "running", completedUnits: 2 }]);
+				expect(before.stages).toHaveLength(2);
+			}
+			const resume = createJellyfinEpisodeWorkItemRunner({ createClient });
+			const recover = () =>
+				resume({
+					...context,
+					prisma: db,
+					now: later,
+					expectedCompletedRunId: retry.runId,
+					publicationRetry: retry,
+				});
+			createClient.mockClear();
+			const result = await recover();
+			if (outcome === "rollback") {
+				expect(result).toMatchObject({ state: "complete", publishedItemCount: 1 });
+				expect(createClient).toHaveBeenCalledOnce();
+			} else {
+				expect(result).toMatchObject({ superseded: true, progressed: false });
+				expect(result.state).not.toBe("complete");
+				expect(await read()).toEqual(before);
+				expect(createClient).toHaveBeenCalledTimes(
+					outcome === "during discovery" || outcome === "scope" ? 1 : 0,
+				);
+			}
+			if (outcome === "committed" || outcome === "rollback") {
+				const after = await read();
+				expect(after.runs).toMatchObject([{ id: run.id, activeSlotKey: null, state: "complete" }]);
+				expect(after.status).toMatchObject({ lastAttemptResult: "success", itemCount: 1 });
+				expect(after.pointer).toMatchObject({
+					activeRunId: run.id,
+					activeCacheGenerationId: after.status!.generationId,
+				});
+				expect(after.episodes).toMatchObject([{ jellyfinId: "episode-1" }]);
+				expect(after.watches).toMatchObject([{ runId: run.id, jellyfinId: "episode-1" }]);
+				expect(after.receipts).toHaveLength(1);
+				expect(JSON.parse(after.status!.generationMetadata!).coverageReceipt.attemptStartedAt).toBe(
+					new Date(retry.attemptedAt).toISOString(),
+				);
+				expect(await recover()).toMatchObject({ superseded: true });
+				expect(await read()).toEqual(after);
+			}
+			expect(page).not.toHaveBeenCalled();
+		} finally {
+			await db.$disconnect();
+		}
+	}
+});
 
 describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () => {
 	it.each(["unchanged", "automatic", "explicit"])(

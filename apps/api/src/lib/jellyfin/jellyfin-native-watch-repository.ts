@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { type JellyfinNativeWatchRow, Prisma, type PrismaClient } from "../prisma.js";
-import { JELLYFIN_EPISODE_PREPARATION_LEASE_MS } from "./jellyfin-episode-generation-repository.js";
+import {
+	JELLYFIN_EPISODE_PREPARATION_LEASE_MS,
+	type JellyfinPreparationRecovery,
+	preparationRecoveryPredicate,
+} from "./jellyfin-episode-generation-repository.js";
 import { parseNativeWatchScopeDiagnostics } from "./jellyfin-native-watch-diagnostics.js";
 import type { NativeWatchCandidate } from "./jellyfin-native-watch-projection.js";
 import { writePostgresWatches } from "./jellyfin-publication-postgres.js";
@@ -161,6 +165,7 @@ export type NativeWatchPublicationInput = {
 };
 
 type OwnedNativeWatchPreparation = NativeWatchPublicationInput & {
+	recovery?: JellyfinPreparationRecovery;
 	userId: string;
 	preparationToken: string;
 };
@@ -306,6 +311,7 @@ async function acquireNativeWatchStagingWriteIntent(
 			AND "token" = ${input.preparationToken}
 			AND "state" = 'verified'
 			AND "leaseExpiresAt" > ${leaseNow}
+		${preparationRecoveryPredicate(input)}
 			AND EXISTS (
 				SELECT 1 FROM "ServiceInstance"
 				WHERE "id" = ${input.instanceId} AND "userId" = ${input.userId}
@@ -382,6 +388,7 @@ export async function prepareNativeWatchGeneration(
 							AND preparation."token" = ${input.preparationToken}
 							AND preparation."state" = 'verified'
 							AND preparation."leaseExpiresAt" > ${leaseNow}
+					${preparationRecoveryPredicate(input)}
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM "jellyfin_native_watch_publications" AS pointer
@@ -424,6 +431,7 @@ export async function prepareNativeWatchGeneration(
 							AND preparation."token" = ${input.preparationToken}
 							AND preparation."state" = 'verified'
 							AND preparation."leaseExpiresAt" > ${leaseNow}
+					${preparationRecoveryPredicate(input)}
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM "jellyfin_native_watch_publications" AS pointer

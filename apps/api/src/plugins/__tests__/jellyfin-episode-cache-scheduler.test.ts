@@ -1587,6 +1587,69 @@ describe("Jellyfin episode cache scheduler lifecycle", () => {
 		},
 	);
 
+	it.each(["running", "missing", "unreadable", "busy", "closed", "lost-again"] as const)(
+		"keeps finalization bound when the continuation state is %s and never starts another chain",
+		async (outcome) => {
+			const stored = instance("JELLYFIN");
+			findInstances.mockResolvedValue([stored]);
+			findRetryInstance.mockResolvedValue(stored);
+			if (outcome === "unreadable" || outcome === "lost-again")
+				findFailedRun.mockRejectedValueOnce(new Error("active run unavailable"));
+			else if (outcome !== "missing")
+				findFailedRun.mockResolvedValue({ state: "running", nextAttemptAt: null });
+			const binding = {
+				runId: "staged-run",
+				instanceId: stored.id,
+				userId: stored.userId,
+				attemptedAt: Date.now(),
+				resultMarker: "in_progress:11111111-1111-4111-8111-111111111111",
+			};
+			const unresolved = {
+				complete: false,
+				progressed: false,
+				errors: 1,
+				upserted: 0,
+				retryableDependencyFailure: true,
+			};
+			mocks.refresh.mockImplementation(async (context) => {
+				context.onPublicationEntry(binding);
+				if (outcome === "lost-again" && context.publicationRetry)
+					throw new Error("second reply unavailable");
+				return unresolved;
+			});
+			await app.register(jellyfinEpisodeCacheSchedulerPlugin);
+			await app.ready();
+			await vi.advanceTimersByTimeAsync(360_000);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			expect(findFailedRun).toHaveBeenCalledOnce();
+			if (outcome === "closed") await app.close();
+			if (outcome === "busy")
+				vi.spyOn(cleanupGate, "withIndependentCleanupOperationGuard").mockRejectedValueOnce(
+					mocks.contention,
+				);
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1);
+			if (outcome === "busy") {
+				expect(mocks.refresh).toHaveBeenCalledOnce();
+				await vi.advanceTimersByTimeAsync(30_000);
+			}
+			if (outcome !== "closed" && outcome !== "missing") {
+				expect(mocks.refresh).toHaveBeenCalledTimes(2);
+				expect(mocks.refresh.mock.lastCall?.[0]).toMatchObject({
+					expectedCompletedRunId: "staged-run",
+					publicationRetry: binding,
+					resumeFailed: false,
+				});
+			}
+			await vi.advanceTimersByTimeAsync(900_000);
+			expect(mocks.refresh).toHaveBeenCalledTimes(
+				outcome === "closed" || outcome === "missing" ? 1 : 2,
+			);
+			expect(findFailedRun).toHaveBeenCalledOnce();
+		},
+	);
+
 	it.each(["recovered", "still refused", "finalizer deferred", "replay reserved", "busy"] as const)(
 		"bounds delayed publication recovery when the claim is %s",
 		async (outcome) => {

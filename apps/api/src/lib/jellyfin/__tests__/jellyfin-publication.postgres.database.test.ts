@@ -7,12 +7,17 @@ import { openRestoreRuntime } from "../../backup/restore-runtime-admission.js";
 import { createRuntimePrismaClient } from "../../backup/restore-runtime-client.js";
 import type { PrismaClient } from "../../prisma.js";
 import { createOrLoadObservationRun } from "../../provider-observation/observation-run-repository.js";
+import * as cacheStatus from "../../services/provider-cache-status.js";
 import { claimProviderCacheRefreshAttempt } from "../../services/provider-cache-status.js";
 import {
 	createProviderPublicationAuthority,
 	withGuardedProviderPublication,
 } from "../../services/provider-identity-guard.js";
 import { JELLYFIN_CACHE_PUBLICATION_TRANSACTION_TIMEOUT_MS } from "../jellyfin-cache-refresher.js";
+import {
+	createJellyfinEpisodeWorkItemRunner,
+	type JellyfinEpisodePublicationRetry,
+} from "../jellyfin-episode-cache-refresher.js";
 import {
 	buildJellyfinEpisodeCatalogProvenance,
 	jellyfinEpisodeCatalogGenerationKey,
@@ -188,11 +193,14 @@ async function stage(
 		now: () => start,
 	});
 	if (claim.status !== "acquired") throw new Error("Expected new claim");
+	let attempt = claim.attempt;
 	if (adopt) {
 		const second = await claimProviderCacheRefreshAttempt(prisma, "jellyfin_episode", authority, {
 			now: () => new Date(start.getTime() + 20),
 		});
 		expect(second).toEqual({ status: "already-running", attempt: claim.attempt });
+		if (second.status !== "already-running") throw Error("Expected adoption");
+		attempt = second.attempt;
 	}
 	const run = await createOrLoadObservationRun(prisma, {
 		authority: {
@@ -238,7 +246,7 @@ FROM generate_series(${offset}::integer,${offset + count - 1}::integer) AS k`;
 	});
 	return {
 		runId: run.id,
-		attempt: claim.attempt,
+		attempt,
 		authority: { ...authority, apiKey: "synthetic" },
 	};
 }
@@ -294,6 +302,25 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 				}),
 				pointer: await prisma.jellyfinNativeWatchPublication.findUnique({ where: { instanceId } }),
 			});
+			const page = vi.fn();
+			const createClient = vi.fn(
+				() =>
+					({
+						getUsers: async () => scopes.map((s) => ({ id: s.userId, name: s.userName })),
+						getLibraries: async () => [{ id: "library-1" }],
+					}) as never,
+			);
+			const recover = (db: PrismaClient, retry: JellyfinEpisodePublicationRetry) =>
+				createJellyfinEpisodeWorkItemRunner({ createClient, readPage: page })({
+					prisma: db,
+					databaseUrl: url,
+					instance: fixture.instance,
+					encryptor: { decrypt: () => "synthetic" },
+					log,
+					now: new Date(start.getTime() + 8000),
+					expectedCompletedRunId: retry.runId,
+					publicationRetry: retry,
+				});
 			async function publish(offset: number, adopt: boolean, fail = false) {
 				const claimTime = new Date(start.getTime() + offset);
 				const now = new Date(claimTime.getTime() + (offset === 0 ? 0 : 125));
@@ -305,6 +332,23 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 					18,
 					true,
 				);
+				const staged = await prisma.providerObservationRun.findUniqueOrThrow({
+					where: { id: runId },
+				});
+				const retry: JellyfinEpisodePublicationRetry = {
+					userId,
+					instanceId,
+					...provenance,
+					runId,
+					authorityKey: staged.authorityKey,
+					activeSlotKey: staged.activeSlotKey,
+					parentGenerationId: staged.parentGenerationId,
+					targetDigest: staged.targetDigest,
+					totalUnits: staged.totalUnits,
+					totalWork: staged.totalWork,
+					attemptedAt: attempt.attemptedAt.getTime(),
+					resultMarker: attempt.resultMarker,
+				};
 				const input = {
 					prisma,
 					userId,
@@ -472,7 +516,7 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 							proposal: proposed,
 						}),
 					).toBeNull();
-					return;
+					return retry;
 				}
 				await expect(
 					publishOnce().then(() => {
@@ -484,6 +528,11 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 				const fresh = createRuntimePrismaClient(runtime);
 				try {
 					const db = fresh.prisma;
+					// Even a caller without the completed receipt must be denied before acquiring or collecting.
+					const published = await before();
+					expect(await recover(db, retry)).toMatchObject({ superseded: true, progressed: false });
+					expect(createClient).not.toHaveBeenCalled();
+					expect(await before()).toEqual(published);
 					const ack = () => readCompletedJellyfinEpisodePublication(db, { ...readback, proposal });
 					if (competing) {
 						expect(competing.generationId).not.toBe(proposal.generationId);
@@ -667,8 +716,68 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 			await publish(2000, true);
 			await publish(2500, false);
 			const original = await before();
-			await publish(3000, false, true);
+			const rollback = await publish(3000, false, true);
+			if (!rollback) throw Error("missing rollback");
 			expect(await before()).toEqual(original);
+			const other = createRuntimePrismaClient(runtime);
+			try {
+				const db = other.prisma;
+				const where = { instanceId_cacheType: { instanceId, cacheType: "jellyfin_episode" } };
+				const prior = await db.cacheRefreshStatus.findUniqueOrThrow({ where });
+				for (const stale of [
+					{ ...rollback, resultMarker: `in_progress:${randomUUID()}` },
+					{ ...rollback, attemptedAt: rollback.attemptedAt + 1 },
+				]) {
+					expect(await recover(db, stale)).toMatchObject({ superseded: true });
+					expect(await db.cacheRefreshStatus.findUniqueOrThrow({ where })).toEqual(prior);
+					expect(await before()).toEqual(original);
+				}
+				expect(createClient).not.toHaveBeenCalled();
+				// Startup reconciliation does not take the publication lock. A concurrent
+				// writer must be unable to replace this marker between the locked
+				// precondition and the claim service's second status read.
+				const observer = new Client({ connectionString: url });
+				await observer.connect();
+				const claim = cacheStatus.claimProviderCacheRefreshAttempt;
+				let contention: string | undefined;
+				const spy = vi
+					.spyOn(cacheStatus, "claimProviderCacheRefreshAttempt")
+					.mockImplementationOnce((prisma, cacheType, instance, options, precondition) =>
+						claim(prisma, cacheType, instance, options, async (tx) => {
+							if (!precondition || !(await precondition(tx))) return false;
+							try {
+								await observer.query(
+									"SELECT id FROM cache_refresh_status WHERE id=$1 FOR UPDATE NOWAIT",
+									[prior.id],
+								);
+								contention = "unlocked";
+							} catch (error) {
+								contention = (error as { code?: string }).code;
+							}
+							return true;
+						}),
+					);
+				try {
+					expect(await recover(db, rollback)).toMatchObject({
+						state: "complete",
+						publishedItemCount: 3,
+					});
+					expect(contention).toBe("55P03");
+				} finally {
+					spy.mockRestore();
+					await observer.end();
+				}
+				const winner = await before();
+				expect(winner.pointer?.activeRunId).toBe(rollback.runId);
+				expect(winner.episodes).toHaveLength(3);
+				expect(winner.watches.filter((row) => row.runId === rollback.runId)).toHaveLength(18);
+				expect(await recover(db, rollback)).toMatchObject({ superseded: true });
+				expect(createClient).toHaveBeenCalledOnce();
+				expect(page).not.toHaveBeenCalled();
+				expect(await before()).toEqual(winner);
+			} finally {
+				await other.close();
+			}
 			await integrated.close();
 		});
 	} finally {

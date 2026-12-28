@@ -25,6 +25,7 @@ import {
 	acquireJellyfinEpisodePreparation,
 	cleanupObsoleteJellyfinEpisodeGenerations,
 	cleanupUnpublishedJellyfinEpisodeGeneration,
+	type JellyfinPreparationRecovery,
 	prepareJellyfinEpisodeGeneration,
 	releaseJellyfinEpisodePreparation,
 	renewJellyfinEpisodePreparation,
@@ -110,7 +111,9 @@ async function finalizeAdmitted(
 	};
 	let failurePhase: "connection" | "publication" = "connection";
 	let failureStage: JellyfinEpisodeFinalizerFailureStage = "connect";
-	let ownedPreparation: { generationId: string; token: string } | undefined;
+	let ownedPreparation:
+		| { generationId: string; token: string; recovery?: JellyfinPreparationRecovery }
+		| undefined;
 	let nativeWatchStage:
 		| { stage: NativeWatchPreparationStage; startedAt: number; count?: number }
 		| undefined;
@@ -137,6 +140,8 @@ async function finalizeAdmitted(
 			attempt: payload.attempt,
 		});
 		if (completedCount !== null) {
+			// V4 identifies the winning run, not the UUID of a same-time claimant.
+			if (payload.recoveryOnly) return { status: "superseded" };
 			const cleanupStartedAt = performance.now();
 			let cleanupFailed = false;
 			try {
@@ -185,13 +190,17 @@ async function finalizeAdmitted(
 					scopes: payload.scopes,
 					attempt: payload.attempt,
 					now: payload.now,
-					allowScopeReplay: payload.allowScopeReplay,
+					allowScopeReplay: payload.recoveryOnly ? undefined : payload.allowScopeReplay,
 					recordTiming: (value, raw) => {
 						timing = value;
 						rawPrepareMs = raw;
 					},
 				});
 				checkCancellation();
+				if (payload.recoveryOnly && (prepared.kind !== "ready" || prepared.replayEligible)) {
+					nonPublicationReason = "run-not-ready";
+					return { kind: "not-published" as const };
+				}
 				if (prepared.kind !== "ready") {
 					if (prepared.kind === "not-published") {
 						nonPublicationReason = "run-not-ready";
@@ -200,8 +209,20 @@ async function finalizeAdmitted(
 					return prepared;
 				}
 				if (prepared.replayEligible) return prepared;
+				const binding = payload.recoveryOnly
+					? {
+							recovery: {
+								attempt: payload.attempt,
+								statusId: prepared.statusId,
+								priorCacheGenerationId: prepared.priorCacheGenerationId,
+								connectionGeneration: prepared.authority.connectionGeneration,
+								identityGeneration: prepared.authority.identityGeneration,
+							},
+						}
+					: {};
 				failureStage = "acquire-lease";
 				const lease = await acquireJellyfinEpisodePreparation(prisma as never, {
+					...binding,
 					userId: payload.userId,
 					instanceId: payload.instance.id,
 					runId: payload.runId,
@@ -212,10 +233,15 @@ async function finalizeAdmitted(
 					nonPublicationReason = "lease-busy";
 					return { kind: "not-published" as const };
 				}
-				ownedPreparation = { generationId: prepared.cacheGenerationId, token: lease.token };
+				ownedPreparation = {
+					...binding,
+					generationId: prepared.cacheGenerationId,
+					token: lease.token,
+				};
 				checkCancellation();
 				failureStage = "episode-stage";
 				await prepareJellyfinEpisodeGeneration(prisma as never, {
+					...binding,
 					userId: payload.userId,
 					instanceId: payload.instance.id,
 					runId: payload.runId,
@@ -240,6 +266,7 @@ async function finalizeAdmitted(
 						prisma as never,
 						{
 							...prepared.nativePublication,
+							...binding,
 							userId: payload.userId,
 							preparationToken: lease.token,
 						},
@@ -282,6 +309,7 @@ async function finalizeAdmitted(
 				failureStage = "renew-lease";
 				const live = await prisma!.$transaction((tx) =>
 					renewJellyfinEpisodePreparation(tx, {
+						...binding,
 						userId: payload.userId,
 						instanceId: payload.instance.id,
 						runId: payload.runId,
@@ -492,8 +520,7 @@ async function finalizeAdmitted(
 					userId: payload.userId,
 					instanceId: payload.instance.id,
 					runId: payload.runId,
-					generationId: ownedPreparation.generationId,
-					token: ownedPreparation.token,
+					...ownedPreparation,
 					now: new Date(),
 				});
 			} catch {

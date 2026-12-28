@@ -10,7 +10,10 @@ import fastifyPlugin from "fastify-plugin";
 import { isRestoreRuntimeContention } from "../lib/backup/restore-runtime-admission.js";
 import { withIsolatedRuntimePrismaReadClient } from "../lib/backup/restore-runtime-client.js";
 import { runJellyfinCacheRefreshSingleFlight } from "../lib/jellyfin/jellyfin-cache-singleflight.js";
-import { refreshOwnedJellyfinEpisodeCache } from "../lib/jellyfin/jellyfin-episode-cache-refresher.js";
+import {
+	type JellyfinEpisodePublicationRetry,
+	refreshOwnedJellyfinEpisodeCache,
+} from "../lib/jellyfin/jellyfin-episode-cache-refresher.js";
 import { cleanupObsoleteJellyfinEpisodeGenerations } from "../lib/jellyfin/jellyfin-episode-generation-repository.js";
 import {
 	JELLYFIN_EPISODE_PARENT_REFRESH_CONTINUATION_DELAY_MS,
@@ -42,7 +45,11 @@ const CLAIM_CONTENTION_RETRY_DELAY_MS = 10_000;
 const MAX_CATALOG_REPLANS_PER_CHAIN = 1;
 const COMPLETED_RUN_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const;
 
-type CompletedRunRetry = { runId: string; index: number };
+type CompletedRunRetry = {
+	runId: string;
+	index: number;
+	publication?: JellyfinEpisodePublicationRetry;
+};
 
 export async function refreshScheduledJellyfinEpisodeCacheInstance(
 	app: Pick<FastifyInstance, "encryptor" | "prisma" | "log" | "config">,
@@ -51,6 +58,8 @@ export async function refreshScheduledJellyfinEpisodeCacheInstance(
 	automaticRenewal: AutomaticObservationRenewalMode | "none" = "none",
 	signal?: AbortSignal,
 	expectedCompletedRunId?: string,
+	publicationRetry?: JellyfinEpisodePublicationRetry,
+	onPublicationEntry?: (retry: JellyfinEpisodePublicationRetry) => void,
 ): Promise<Awaited<ReturnType<typeof refreshOwnedJellyfinEpisodeCache>> | null> {
 	try {
 		const authority = createProviderPublicationAuthority(instance);
@@ -70,6 +79,8 @@ export async function refreshScheduledJellyfinEpisodeCacheInstance(
 					resumeFailed,
 					...(automaticRenewal !== "none" ? { automaticRenewal } : {}),
 					...(expectedCompletedRunId ? { expectedCompletedRunId } : {}),
+					...(publicationRetry ? { publicationRetry } : {}),
+					...(onPublicationEntry ? { onPublicationEntry } : {}),
 				}),
 		);
 		app.log.info(
@@ -181,6 +192,23 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			completedRunRetry?: CompletedRunRetry,
 		) {
 			if (closing) return;
+			let publication: JellyfinEpisodePublicationRetry | undefined;
+			const readActiveRun = () =>
+				withIsolatedRuntimePrismaReadClient(
+					app.prisma,
+					(reader) =>
+						reader.providerObservationRun.findFirst({
+							where: {
+								instanceId: instance.id,
+								provider: "jellyfin_episode",
+								cacheType: "jellyfin_episode",
+								state: { in: ["running", "failed"] },
+								activeSlotKey: { not: null },
+							},
+							select: { state: true, nextAttemptAt: true },
+						}),
+					{ maxWait: 5_000, signal: cancellation.signal },
+				);
 			let effectiveTransientIdentityRetry = transientIdentityRetry;
 			let retryAfterOuterRefusal = false;
 			let retryAfterLocalRefusal = false;
@@ -192,8 +220,30 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 					automaticRenewal,
 					cancellation.signal,
 					completedRunRetry?.runId,
+					completedRunRetry?.publication,
+					(binding) => {
+						publication = binding;
+					},
 				);
-				if (closing) return;
+				// A post-entry wake has one chance to finish its original staged run.
+				// It can never turn into a general refresh, even after another lost reply.
+				if (closing || completedRunRetry?.publication) return;
+				if (publication && !result?.progressed) {
+					if (result && !result.retryableDependencyFailure) return;
+					// The advisory read can suppress a needless wake. Losing this read
+					// must not lose the claim or authorize a fresh attempt.
+					const active = await readActiveRun().catch(() => undefined);
+					if (closing || active === null || active?.state === "failed") return;
+					return planContinuation(
+						instance,
+						COMPLETED_RUN_RETRY_DELAYS_MS[0],
+						transientIdentityRetry,
+						catalogReplans,
+						automaticRenewal,
+						false,
+						{ runId: publication.runId, index: 0, publication },
+					);
+				}
 				if (completedRunRetry) {
 					if (result?.progressed && !result.complete) {
 						return planContinuation(
@@ -264,24 +314,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 				if (result.progressed) effectiveTransientIdentityRetry = 0;
 				retryAfterOuterRefusal = result.retryableOuterAttemptContention === true;
 				retryAfterLocalRefusal = retryAfterOuterRefusal || result.retryableClaimContention === true;
-				const activeRun =
-					result.errors > 0
-						? await withIsolatedRuntimePrismaReadClient(
-								app.prisma,
-								(reader) =>
-									reader.providerObservationRun.findFirst({
-										where: {
-											instanceId: instance.id,
-											provider: "jellyfin_episode",
-											cacheType: "jellyfin_episode",
-											state: { in: ["running", "failed"] },
-											activeSlotKey: { not: null },
-										},
-										select: { state: true, nextAttemptAt: true },
-									}),
-								{ maxWait: 5_000, signal: cancellation.signal },
-							)
-						: null;
+				const activeRun = result.errors > 0 ? await readActiveRun() : null;
 				if (closing) return;
 				let nextTransientIdentityRetry = effectiveTransientIdentityRetry;
 				let nextCatalogReplans = catalogReplans;
@@ -378,6 +411,7 @@ const jellyfinEpisodeCacheSchedulerPlugin = fastifyPlugin(
 					{ category: "episode-continuation-state-failed" },
 					"Jellyfin episode cache continuation state unavailable",
 				);
+				if (publication || completedRunRetry?.publication) return;
 				const transientDelay = TRANSIENT_IDENTITY_RETRY_DELAYS_MS[effectiveTransientIdentityRetry];
 				if (transientDelay !== undefined) {
 					return planContinuation(

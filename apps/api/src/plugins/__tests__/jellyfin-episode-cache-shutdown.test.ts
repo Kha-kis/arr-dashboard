@@ -587,7 +587,16 @@ async function boot(
 		const { sql, values } = statement(args);
 		const instanceId = instanceFor(values);
 		expect(sql).toContain("DELETE FROM");
-		expect(sql).not.toContain("observation_stage");
+		if (sql.includes("observation_stage")) {
+			expect(native.engine).toBe("postgresql");
+			expect(sql).toContain('SELECT stage."id"');
+			expect(sql).toContain('AND run."instanceId" = ?');
+			expect(sql).toContain("'complete', 'invalidated'");
+			const graph = owned.graphs.find((row) => row.runId === values[0]);
+			expect(graph?.instanceId).toBe(instanceId);
+			expect(graph?.role).toMatch(/^(retired|active|previous|status)$/);
+			expect(values).toEqual([graph!.runId, instanceId, 5000]);
+		}
 		expect(sql).toContain("LIMIT");
 		expect(values.at(-1)).toBe(5000);
 		return phase(
@@ -598,11 +607,13 @@ async function boot(
 				expect(count).toBeLessThanOrEqual(5000);
 				deletions.push({
 					instanceId,
-					kind: sql.includes("observation_exclusions")
-						? "exclusions"
-						: sql.includes("scope_receipts")
-							? "receipts"
-							: "retired-rows",
+					kind: sql.includes("observation_stage")
+						? "staging"
+						: sql.includes("observation_exclusions")
+							? "exclusions"
+							: sql.includes("scope_receipts")
+								? "receipts"
+								: "retired-rows",
 					count,
 				});
 				return count;
@@ -739,6 +750,7 @@ async function boot(
 				instance: expect.anything(),
 				log: app.log,
 				resumeFailed: expect.any(Boolean),
+				onPublicationEntry: expect.any(Function),
 				...(context.automaticRenewal !== undefined
 					? { automaticRenewal: "provider-unavailable-cooldown" }
 					: {}),
@@ -1213,7 +1225,9 @@ describe("Jellyfin and Emby episode scheduler accepted lifetimes", { timeout: 30
 				expect(f.state.afterTeardown).toBe(0);
 				expect(f.counts.page).toBe(0);
 				await f.native.run(async () => {
-					await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, f.request.instanceId);
+					await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, f.request.instanceId, {
+						dbProvider: f.native.engine as FastifyInstance["dbProvider"],
+					});
 					await cleanupObsoleteJellyfinEpisodeGenerations(f.native.prisma, f.request);
 				});
 				await f.assertArtifacts([f.request.instanceId]);
@@ -1447,7 +1461,9 @@ describe("Jellyfin and Emby episode scheduler accepted lifetimes", { timeout: 30
 					where: { instanceId: f.request.instanceId },
 				}),
 			).toBe(6);
-			await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, f.request.instanceId);
+			await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, f.request.instanceId, {
+				dbProvider: f.native.engine as FastifyInstance["dbProvider"],
+			});
 			await cleanupObsoleteJellyfinEpisodeGenerations(f.native.prisma, f.request);
 		});
 		await f.assertArtifacts([f.request.instanceId]);
@@ -1652,7 +1668,9 @@ describe("Jellyfin and Emby episode scheduler accepted lifetimes", { timeout: 30
 				}),
 			).toBe(6);
 			for (const instance of f.instances) {
-				await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, instance.id);
+				await cleanupCompletedJellyfinEpisodeArtifacts(f.native.prisma, instance.id, {
+					dbProvider: f.native.engine as FastifyInstance["dbProvider"],
+				});
 				await cleanupObsoleteJellyfinEpisodeGenerations(f.native.prisma, {
 					userId: instance.userId,
 					instanceId: instance.id,

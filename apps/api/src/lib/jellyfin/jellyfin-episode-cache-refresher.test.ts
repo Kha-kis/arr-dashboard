@@ -21,6 +21,7 @@ import type { JellyfinClient } from "./jellyfin-client.js";
 import {
 	classifyJellyfinEpisodeScopeFailure,
 	createJellyfinEpisodeWorkItemRunner,
+	type JellyfinEpisodePublicationRetry,
 	logJellyfinEpisodePrePageFailure,
 	refreshOwnedJellyfinEpisodeCache,
 } from "./jellyfin-episode-cache-refresher.js";
@@ -1502,6 +1503,71 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			else expect(timingLogs[0]?.[0]).not.toHaveProperty("nativeWatchPreparationTiming");
 			expect(JSON.stringify(timingLogs)).not.toContain("must-not-cross");
 			expect(getter).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["unreadable", "lost", "acknowledged", "lease-lost"] as const)(
+		"binds the SQLite worker retry and withholds ambiguous results when %s",
+		async (outcome) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			const client = configureDurableRun(state, 2);
+			const binding = vi.fn<(retry: JellyfinEpisodePublicationRetry) => void>();
+			const context = {
+				prisma: state.prisma,
+				instance: state.instance,
+				log,
+				encryptor: { decrypt: vi.fn() },
+				databaseUrl: "file:/config/prod.db",
+				onPublicationEntry: binding,
+			};
+			const attempt = {
+				attemptedAt: new Date("2026-09-07T00:00:00.000Z"),
+				resultMarker: "in_progress:11111111-1111-4111-8111-111111111111",
+			};
+			durable.outer = { status: "already-running", attempt };
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			finalizerWorker.run.mockClear();
+			finalizerWorker.run.mockRejectedValueOnce(new Error("lost worker reply"));
+			durable.readCompleted.mockRejectedValueOnce(new Error("unavailable"));
+			expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+				complete: false,
+				retryableDependencyFailure: true,
+			});
+			expect(binding).toHaveBeenCalledOnce();
+			const retry = binding.mock.calls[0]![0];
+			expect(finalizerWorker.run.mock.calls[0]?.[0]).not.toHaveProperty("recoveryOnly");
+			durable.readCompleted.mockClear();
+			durable.readCompleted.mockResolvedValue(42);
+			finalizerWorker.run.mockImplementationOnce(async () => {
+				if (outcome === "unreadable") return { status: "failed", failureStage: "read-completed" };
+				if (outcome === "lease-lost") return { status: "not-published", reason: "lease-lost" };
+				if (durable.run) durable.run.state = "complete";
+				if (outcome === "lost") throw Error("same-time winner");
+				return { status: "published", itemCount: 2 };
+			});
+			const result = await refreshOwnedJellyfinEpisodeCache({
+				...context,
+				publicationRetry: retry,
+				expectedCompletedRunId: retry.runId,
+			});
+			expect(finalizerWorker.run).toHaveBeenCalledTimes(2);
+			expect(finalizerWorker.run.mock.lastCall?.[0]).toMatchObject({
+				runId: retry.runId,
+				attempt,
+				recoveryOnly: true,
+			});
+			expect(finalizerWorker.run.mock.lastCall?.[0]).not.toHaveProperty("allowScopeReplay");
+			expect(result).toMatchObject(
+				outcome === "acknowledged"
+					? { complete: true, upserted: 2 }
+					: { complete: false, upserted: 0, superseded: true },
+			);
+			expect(durable.readCompleted).not.toHaveBeenCalled();
+			expect(durable.finishFailure).not.toHaveBeenCalled();
+			expect(durable.invalidate).not.toHaveBeenCalled();
+			expect(durable.invalidateAttempt).not.toHaveBeenCalled();
+			expect(client.getEpisodeItemsPageWithCoverage).toHaveBeenCalledTimes(2);
 		},
 	);
 
