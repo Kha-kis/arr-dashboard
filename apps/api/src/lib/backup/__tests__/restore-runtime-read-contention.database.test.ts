@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { assertRestoreRuntimeOperation, openRestoreRuntime } from "../restore-runtime-admission.js";
+import {
+	assertRestoreRuntimeOperation,
+	isRestoreRuntimeContention,
+	openRestoreRuntime,
+	RestoreRuntimeAdmissionError,
+} from "../restore-runtime-admission.js";
 import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
 
 async function fixture(mode: "DELETE" | "WAL" = "DELETE") {
@@ -110,10 +115,14 @@ describe("native SQLite read-proof contention recovery", () => {
 		try {
 			f.writer.exec("BEGIN EXCLUSIVE");
 			const started = performance.now();
-			await expect(f.runtime.runOperation(() => ++calls)).rejects.toMatchObject({
-				statusCode: 503,
-			});
+			const refusal = await f.runtime.runOperation(() => ++calls).catch((error: unknown) => error);
 			const elapsed = performance.now() - started;
+			expect(refusal).toMatchObject({ statusCode: 503 });
+			expect(isRestoreRuntimeContention(refusal)).toBe(true);
+			expect(isRestoreRuntimeContention(new RestoreRuntimeAdmissionError())).toBe(false);
+			expect(
+				isRestoreRuntimeContention({ name: "RestoreRuntimeContentionError", statusCode: 503 }),
+			).toBe(false);
 			expect(elapsed).toBeGreaterThanOrEqual(90);
 			expect(elapsed).toBeLessThan(1000);
 			expect(calls).toBe(0);
@@ -148,9 +157,9 @@ describe("native SQLite read-proof contention recovery", () => {
 				});
 				// Exhaustion can refuse before the other actor changes its record.
 				await changedPromise;
-				await expect(f.runtime.runOperation(() => ++calls)).rejects.toMatchObject({
-					statusCode: 503,
-				});
+				const fenced = await f.runtime.runOperation(() => ++calls).catch((error: unknown) => error);
+				expect(fenced).toMatchObject({ statusCode: 503 });
+				expect(isRestoreRuntimeContention(fenced)).toBe(false);
 				expect(f.losses).toEqual(["runtime-record-check-failed"]);
 				expect(calls).toBe(0);
 			} finally {
