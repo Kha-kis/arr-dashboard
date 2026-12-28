@@ -161,6 +161,47 @@ def summarize(log):
     )
 
 
+def failure_counts(log):
+    # These are line counts for the tail, not a diagnosis of one request.
+    # Count Prisma codes only at their first log site, before generic handling.
+    counts = dict(
+        unmappedPrisma=0,
+        readTimeout=0,
+        P1008=0,
+        P2010=0,
+        P2028=0,
+        P2024=0,
+        session=0,
+        history=0,
+        requestFailed=0,
+        admission=0,
+    )
+    for line in log.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        message = event.get("msg")
+        error = event.get("err")
+        if message == "unmapped Prisma error":
+            counts["unmappedPrisma"] += 1
+            for code in ("P1008", "P2010", "P2028", "P2024"):
+                counts[code] += int(event.get("prismaCode") == code)
+            meta = error.get("meta") if isinstance(error, dict) else None
+            if isinstance(meta, dict):
+                counts["session"] += int(meta.get("modelName") == "Session")
+                counts["history"] += int(meta.get("modelName") == "QueueCleanerLog")
+        elif message == "SQLite read admission timed out":
+            counts["readTimeout"] += int(event.get("prismaCode") in ("P1008", "P2010"))
+        elif message == "request failed":
+            counts["requestFailed"] += 1
+        elif message == "application error" and isinstance(error, dict):
+            counts["admission"] += int(error.get("type") == "RestoreRuntimeAdmissionError")
+    return counts
+
+
 def cold_copy(volume, image):
     script = (HERE / "stopped.mjs").read_text()
     return docker(
@@ -285,6 +326,7 @@ def run(journal, image, opts, arch, rev):
         began = time.monotonic()
         emit(journal, step=phase, startMs=time.time_ns() // 1_000_000)
         docker("start", cid)
+        verified = False
         try:
             probe = "fetch('http://127.0.0.1:3001/health').then(async r=>{if(r.ok && (await r.json()).status==='ok')console.log('ok')}).catch(()=>{})"
             # The API can be healthy before the packaged web → /live proxy.
@@ -308,12 +350,27 @@ def run(journal, image, opts, arch, rev):
             emit(journal, step=phase, readyMs=round((time.monotonic() - began) * 1000))
             result = exercise(cid, journal, phase, arch, data)
             assert current()["Running"] and ready()
+            verified = True
         finally:
             if current()["Running"]:
                 docker("stop", "--time", "30", cid)
             state = current()
             emit(journal, step=phase, taskExit=state["ExitCode"], oom=state["OOMKilled"])
             assert state["Status"] == "exited" and state["ExitCode"] == 0 and not state["OOMKilled"]
+            if not verified:
+                # Never mask a failed workload, retry a request, or emit raw logs.
+                try:
+                    tail = subprocess.run(
+                        ["docker", "logs", "--tail", "256", cid],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=15,
+                        check=True,
+                    ).stdout.decode(errors="replace")
+                    counts = failure_counts(tail)
+                except (OSError, subprocess.SubprocessError, TimeoutError):
+                    counts = None
+                emit(journal, step=phase, failureTail=counts)
         # Read both streams locally, publish only the allowlisted numeric summary.
         log = subprocess.run(
             ["docker", "logs", cid],

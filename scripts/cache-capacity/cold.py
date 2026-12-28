@@ -135,15 +135,21 @@ def verify_inventory(db, expected, owner):
     ]
     assert digest([runs, heads]) == expected["inventory"]
     live = len(runs) == 7
-    for table, expected_count in (
-        ("stage_items", 24000),
-        ("seen_items", 24000),
-        ("page_receipts", 48),
-        ("passes", 2),
-        ("items", 0),
-    ):
-        count = db.execute(f"SELECT COUNT(*) FROM provider_native_inventory_{table}").fetchone()[0]
-        assert count == (expected_count if live else 0)
+    assert db.execute("SELECT COUNT(*) FROM provider_native_inventory_stage_items").fetchone()[0] == (
+        24000 if live else 0
+    )
+    assert db.execute("SELECT COUNT(*) FROM provider_native_inventory_seen_items").fetchone()[0] == (
+        24000 if live else 0
+    )
+    assert db.execute("SELECT COUNT(*) FROM provider_native_inventory_page_receipts").fetchone()[0] == (
+        48 if live else 0
+    )
+    assert db.execute("SELECT COUNT(*) FROM provider_native_inventory_passes").fetchone()[0] == (
+        2 if live else 0
+    )
+    assert db.execute("SELECT COUNT(*) FROM provider_native_inventory_items").fetchone()[0] == (
+        0 if live else 0
+    )
     if not live:
         assert not heads
         return
@@ -181,14 +187,16 @@ def verify_inventory(db, expected, owner):
                 (k, 500, 500, int(k + 500 == count)) for k in range(0, count, 500)
             ]
             check_payload(db, params, offset, count)
-            for table in ("stage_items", "seen_items"):
-                actual = db.execute(
-                    f"""
-                    SELECT nativeId FROM provider_native_inventory_{table}
-                    WHERE passId=? AND domain=? ORDER BY CAST(nativeId AS INTEGER)
-                """,
+            for actual in (
+                db.execute(
+                    """SELECT nativeId FROM provider_native_inventory_stage_items WHERE passId=? AND domain=? ORDER BY CAST(nativeId AS INTEGER)""",
                     params,
-                )
+                ),
+                db.execute(
+                    """SELECT nativeId FROM provider_native_inventory_seen_items WHERE passId=? AND domain=? ORDER BY CAST(nativeId AS INTEGER)""",
+                    params,
+                ),
+            ):
                 assert [r[0] for r in actual] == [str(offset + k) for k in range(count)]
 
 

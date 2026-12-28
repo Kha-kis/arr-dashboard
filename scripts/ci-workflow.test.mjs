@@ -695,11 +695,14 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 	assert.equal(
 		job.if,
 		[
-			"github.event_name == 'pull_request' && github.event.action == 'opened'",
+			"github.event_name == 'pull_request' && github.event.action == 'synchronize'",
+			"github.event.number == 1100 && github.event.pull_request.draft",
 			"github.repository == 'Kha-kis/arr-dashboard'",
 			"github.event.pull_request.head.repo.full_name == github.repository",
-			"github.head_ref == 'codex/cache-packaged-comparison'",
-			"github.base_ref == 'main' && github.event.pull_request.draft",
+			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
+			"github.event.before == '3a41ed56c37d2ce6bd527a3097ff8eeefff30e06'",
+			"github.event.after == github.event.pull_request.head.sha",
+			"github.event.pull_request.base.sha == '4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c'",
 			"github.run_attempt == '1'",
 		].join(" && "),
 	);
@@ -714,14 +717,9 @@ test("the draft comparison cannot replace a smoke job or publish an image", () =
 	]);
 	assert.deepEqual(job.strategy.matrix.source, [
 		{
-			name: "baseline",
-			sha: "76e5c9212676d46dc0e40c8d7f8bac0019f17690",
-			tree: "fd8e4dcb998d3dad1225b99b7edd2f586f5fa5d3",
-		},
-		{
 			name: "candidate",
-			sha: "ca9d3a284c0a36428ec9ba707eb2665856dc0811",
-			tree: "67a6c4a0392e13dfad69365977cd586d8e811437",
+			sha: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c",
+			tree: "2d59a294f17ec83914c50391bfac0cb047e9cbdb",
 		},
 	]);
 	assert.equal(job.steps.length, 6);
