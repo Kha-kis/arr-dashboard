@@ -434,11 +434,15 @@ describe("watch-provider publication authority", () => {
 				data: Record<string, unknown>;
 			};
 			expect(successInput.data.lastAttemptResult).toBe("success");
-			expect(successInput.data.generationId).toEqual(
-				expect.stringMatching(
-					/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+			// Only Jellyfin's verified, distinct mapping carries the new marker.
+			// Keep the UUID v4 assertion for both providers and reject crossovers.
+			const prefix = service === "JELLYFIN" ? "jellyfin-mapped-v2-distinct-" : "";
+			expect(successInput.data.generationId).toMatch(
+				new RegExp(
+					`^${prefix}[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 				),
 			);
+			expect(state.status.generationId).toBe(successInput.data.generationId);
 			expect(typeof successInput.data.generationMetadata).toBe("string");
 			const decoded = decodeJellyfinLibraryGenerationMetadata(successInput.data.generationMetadata);
 			expect(decoded.ok).toBe(true);
