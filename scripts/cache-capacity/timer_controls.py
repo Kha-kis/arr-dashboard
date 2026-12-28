@@ -212,7 +212,7 @@ class TimerControls(unittest.TestCase):
                 timer.witness(wire(rows), wire(bad), "contended", "amd64")
 
     def test_single_lifetime_and_uncertain_exit(self):
-        for fault in ("none", "changed", "lost", "stop", "cold"):
+        for fault in ("none", "changed", "lost", "stop", "wrong-id", "cold"):
             with self.subTest(fault=fault):
                 self.lifecycle(fault)
 
@@ -226,6 +226,7 @@ class TimerControls(unittest.TestCase):
         payload, seal = stopped()
         rows[2]["seal"] = seal
         actions = []
+        stop_args = []
 
         def inspect(kind, ref):
             if kind == "volume":
@@ -247,9 +248,12 @@ class TimerControls(unittest.TestCase):
             if cmd == "start":
                 state.update(Status="running", Running=True, StartedAt="before")
             if cmd == "stop":
+                stop_args.append(args)
                 state.update(
                     Status="exited", Running=False, ExitCode=int(fault == "stop")
                 )
+                if fault == "wrong-id":
+                    return "d" * 64
             if cmd == "exec":
                 return "ok"
             if cmd == "ps":
@@ -290,7 +294,9 @@ class TimerControls(unittest.TestCase):
                 with self.assertRaises((AssertionError, RuntimeError)):
                     timer.run("contended", IMAGE, "amd64", timer.REVISION)
             self.assertEqual(actions.count("work"), 1)
-            self.assertEqual(actions.count("stop"), 1)
+            self.assertEqual(stop_args, [("stop", "--timeout", "30", C_ID)])
+            if fault == "wrong-id":
+                self.assertNotIn("rm", actions)
             self.assertEqual(actions.count("start"), 1)
             self.assertEqual(
                 sum(c.kwargs.get("passed", False) for c in emitted.call_args_list),

@@ -346,7 +346,7 @@ def run(arm, image, arch, rev):
         assert ready()
     finally:
         if current()["Running"]:
-            assert docker("stop", "--time", "30", cid) == cid
+            assert docker("stop", "--timeout", "30", cid) == cid
         state = current()
         emit("delete", arm=arm, exit=state["ExitCode"], oom=state["OOMKilled"])
         assert (
