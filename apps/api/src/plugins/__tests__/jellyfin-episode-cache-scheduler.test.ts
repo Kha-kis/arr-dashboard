@@ -1,17 +1,31 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RestoreRuntimeAdmissionError } from "../../lib/backup/restore-runtime-admission.js";
 import * as runtimeClient from "../../lib/backup/restore-runtime-client.js";
 import {
 	JELLYFIN_EPISODE_PARENT_REFRESH_CONTINUATION_DELAY_MS,
 	JELLYFIN_EPISODE_SUCCESSFUL_PROGRESS_CONTINUATION_DELAY_MS,
 } from "../../lib/jellyfin/jellyfin-episode-refresh-policy.js";
+import * as cleanupGate from "../../lib/library-cleanup/cleanup-maintenance-gate.js";
 
 const mocks = vi.hoisted(() => ({
+	contention: new Error("synthetic refused proof"),
 	refresh: vi.fn(),
 	runSingleFlight: vi.fn(),
 	cleanupEpisodeGenerations: vi.fn(),
 }));
+
+// Exercise scheduler policy independently of the actor's native classifier test.
+vi.mock("../../lib/backup/restore-runtime-admission.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../lib/backup/restore-runtime-admission.js")>();
+	return {
+		...actual,
+		isRestoreRuntimeContention: (error: unknown) =>
+			error === mocks.contention || actual.isRestoreRuntimeContention(error),
+	};
+});
 
 vi.mock("../../lib/jellyfin/jellyfin-episode-cache-refresher.js", () => ({
 	refreshOwnedJellyfinEpisodeCache: mocks.refresh,
@@ -271,6 +285,394 @@ describe("Jellyfin episode cache scheduler lifecycle", () => {
 				{ name: "scheduler-registry" },
 			),
 		);
+	});
+
+	function manual(stored: { userId: string; id: string }) {
+		return (app as FastifyWithEpisodeRefreshScheduler).episodeRefreshScheduler.retry(
+			"jellyfin_episode",
+			{ userId: stored.userId, instanceId: stored.id },
+		);
+	}
+
+	function hold() {
+		let release!: () => void;
+		const wait = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		return { wait, release };
+	}
+
+	async function pendingPage(recovery: boolean, service: "EMBY" | "JELLYFIN" = "JELLYFIN") {
+		const stored = instance(service);
+		findInstances.mockResolvedValue([stored]);
+		findRetryInstance.mockResolvedValue(stored);
+		const delay = recovery ? 90_000 : JELLYFIN_EPISODE_SUCCESSFUL_PROGRESS_CONTINUATION_DELAY_MS;
+		mocks.refresh
+			.mockResolvedValueOnce(
+				recovery
+					? { complete: false, errors: 1, renewalDeadline: new Date(Date.now() + 360_000 + delay) }
+					: { complete: false, errors: 0, progressed: true },
+			)
+			.mockResolvedValue({ complete: true, errors: 0 });
+		await app.register(jellyfinEpisodeCacheSchedulerPlugin);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(360_000);
+		expect(mocks.refresh).toHaveBeenCalledOnce();
+		return { stored, delay, guard: vi.spyOn(cleanupGate, "withIndependentCleanupOperationGuard") };
+	}
+
+	it.each([
+		["JELLYFIN", false],
+		["JELLYFIN", true],
+		["EMBY", false],
+		["EMBY", true],
+	] as const)(
+		"defers detached admission after contention on %s (recovery %s)",
+		async (service, recovery) => {
+			const { guard, delay } = await pendingPage(recovery, service);
+			guard.mockRejectedValueOnce(mocks.contention);
+			await vi.advanceTimersByTimeAsync(delay);
+			expect(guard).toHaveBeenCalledOnce();
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(29_999);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(guard).toHaveBeenCalledTimes(2);
+			expect(mocks.refresh).toHaveBeenCalledTimes(2);
+			expect(mocks.refresh.mock.calls[1]?.[0]).toMatchObject({
+				resumeFailed: false,
+				automaticRenewal: "provider-unavailable-cooldown",
+				instance: expect.objectContaining({ service }),
+			});
+		},
+	);
+
+	it.each([false, true])(
+		"coalesces manual and scheduled work during proof while a sibling can proceed (recovery %s)",
+		async (recovery) => {
+			const { guard, delay, stored } = await pendingPage(recovery);
+			const sibling = { ...stored, id: "sibling" };
+			findInstances.mockResolvedValue([stored, sibling]);
+			const proof = hold();
+			guard.mockImplementationOnce(async (run) => {
+				await proof.wait;
+				return run();
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(delay);
+				expect(guard).toHaveBeenCalledOnce();
+				expect(await manual(stored)).toEqual({ status: "accepted" });
+				await vi.advanceTimersByTimeAsync(6 * 3_600_000 - delay);
+				expect(mocks.refresh).toHaveBeenCalledTimes(2);
+				expect(mocks.refresh.mock.lastCall?.[0].instance.id).toBe(sibling.id);
+			} finally {
+				proof.release();
+			}
+			await vi.advanceTimersByTimeAsync(0);
+			expect(mocks.refresh).toHaveBeenCalledTimes(3);
+			expect(mocks.refresh.mock.lastCall?.[0].instance.id).toBe(stored.id);
+		},
+	);
+
+	it.each([false, true])(
+		"joins a pending proof on close and fences callback entry (recovery %s)",
+		async (recovery) => {
+			const { guard, delay, stored } = await pendingPage(recovery);
+			const proof = hold();
+			guard.mockImplementationOnce(async (run) => {
+				await proof.wait;
+				return run();
+			});
+			await vi.advanceTimersByTimeAsync(delay);
+			let done = false;
+			const close = app.close().then(() => {
+				done = true;
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(done).toBe(false);
+				expect(await manual(stored)).toEqual({ status: "unavailable" });
+			} finally {
+				proof.release();
+				await close;
+			}
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(guard).toHaveBeenCalledOnce();
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+		},
+	);
+
+	it.each([false, true])(
+		"revalidates delayed ownership without consuming a replacement owner retry (recovery %s)",
+		async (recovery) => {
+			const { guard, delay, stored } = await pendingPage(recovery);
+			const replacement = { ...stored, userId: "replacement" };
+			guard
+				.mockRejectedValueOnce(mocks.contention)
+				.mockRejectedValueOnce(mocks.contention)
+				.mockRejectedValueOnce(new cleanupGate.CleanupMaintenanceConflictError());
+			await vi.advanceTimersByTimeAsync(delay + 89_999);
+			expect(guard).toHaveBeenCalledTimes(3);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			if (!recovery) expect(await manual(stored)).toEqual({ status: "accepted" });
+			findRetryInstance.mockResolvedValue(replacement);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+			const next = await manual(replacement);
+			expect(next.status).toBe("accepted");
+			if (next.status === "accepted") await next.backgroundTask;
+			expect(mocks.refresh).toHaveBeenCalledTimes(2);
+			expect(mocks.refresh.mock.lastCall?.[0].instance).toBe(replacement);
+		},
+	);
+
+	it.each([false, true])(
+		"contains permanent loss and even a failed diagnostic (recovery %s)",
+		async (recovery) => {
+			const { guard, delay } = await pendingPage(recovery);
+			guard.mockRejectedValueOnce(new RestoreRuntimeAdmissionError());
+			const info = vi.spyOn(app.log, "info");
+			const diagnostic = vi.spyOn(app.log, "error").mockImplementationOnce(() => {
+				throw new Error("diagnostic failure");
+			});
+			await vi.advanceTimersByTimeAsync(delay + 120_000);
+			expect(info).not.toHaveBeenCalled();
+			expect(diagnostic).toHaveBeenCalledWith(
+				{
+					category: "jellyfin-episode-cache-timer-failed",
+					phase: recovery ? "recovery" : "continuation",
+				},
+				expect.any(String),
+			);
+			expect(guard).toHaveBeenCalledOnce();
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+		},
+	);
+
+	it.each([false, true])(
+		"discards an unconfirmed successor after a counted page (recovery %s)",
+		async (recovery) => {
+			const { guard, delay } = await pendingPage(recovery);
+			guard.mockImplementationOnce(async (run) => {
+				await run();
+				throw mocks.contention;
+			});
+			mocks.refresh.mockResolvedValueOnce({ complete: false, errors: 0, progressed: true });
+			await vi.advanceTimersByTimeAsync(delay + 120_000);
+			expect(guard).toHaveBeenCalledOnce();
+			expect(mocks.refresh).toHaveBeenCalledTimes(2);
+		},
+	);
+
+	it("ignores a stale recovery callback after manual replacement and on close", async () => {
+		const timers = vi.spyOn(globalThis, "setTimeout");
+		const { stored, delay, guard } = await pendingPage(true);
+		const stale = timers.mock.calls.find(([, ms]) => ms === delay)?.[0] as () => void;
+		mocks.refresh.mockResolvedValueOnce({
+			complete: false,
+			errors: 1,
+			renewalDeadline: new Date(Date.now() + 120_000),
+		});
+		const next = await manual(stored);
+		if (next.status === "accepted") await next.backgroundTask;
+		expect(mocks.refresh).toHaveBeenCalledTimes(2);
+		const replacement = timers.mock.calls.find(([, ms]) => ms === 120_000)?.[0] as () => void;
+		guard.mockClear();
+		stale();
+		await vi.advanceTimersByTimeAsync(119_999);
+		expect(guard).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(mocks.refresh).toHaveBeenCalledTimes(3);
+		await app.close();
+		replacement();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(guard).toHaveBeenCalledOnce();
+	});
+
+	it.each([false, true])(
+		"joins cancelled work and a held release without arming a successor (recovery %s)",
+		async (recovery) => {
+			const { guard, delay } = await pendingPage(recovery, "EMBY");
+			const release = hold();
+			guard.mockImplementationOnce(async (run) => {
+				const result = await run();
+				await release.wait;
+				return result;
+			});
+			mocks.refresh.mockImplementationOnce(
+				({ signal }: { signal: AbortSignal }) =>
+					new Promise((_resolve, reject) => {
+						signal.addEventListener(
+							"abort",
+							() => reject(new ProviderIdentityGuardError("PUBLICATION_CANCELLED", "private")),
+							{ once: true },
+						);
+					}),
+			);
+			await vi.advanceTimersByTimeAsync(delay);
+			let done = false;
+			const close = app.close().then(() => {
+				done = true;
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(mocks.refresh.mock.lastCall?.[0].signal.aborted).toBe(true);
+				expect(done).toBe(false);
+			} finally {
+				release.release();
+				await close;
+			}
+			await vi.advanceTimersByTimeAsync(600_000);
+			expect(guard).toHaveBeenCalledOnce();
+			expect(mocks.refresh).toHaveBeenCalledTimes(2);
+		},
+	);
+
+	it.each([
+		null,
+		{ identityGeneration: 4 },
+		{ connectionGeneration: 8 },
+		{ enabled: false },
+		{ service: "EMBY" },
+	])("fences removed or changed authority after a delayed recovery (%j)", async (change) => {
+		const { stored, delay, guard } = await pendingPage(true);
+		guard.mockRejectedValueOnce(mocks.contention);
+		findRetryInstance.mockResolvedValue(change && { ...stored, ...change });
+		await vi.advanceTimersByTimeAsync(delay + 120_000);
+		expect(findRetryInstance).toHaveBeenCalledWith({
+			where: {
+				id: stored.id,
+				userId: stored.userId,
+				enabled: true,
+				service: { in: ["JELLYFIN", "EMBY"] },
+			},
+		});
+		expect(guard).toHaveBeenCalledTimes(2);
+		expect(mocks.refresh).toHaveBeenCalledOnce();
+	});
+
+	it("does not leave a second cooldown after a maintenance-deferred manual replacement", async () => {
+		const { stored, guard, delay } = await pendingPage(true);
+		guard
+			.mockImplementationOnce(async (run) => run())
+			.mockRejectedValueOnce(new cleanupGate.CleanupMaintenanceConflictError());
+		const result = await manual(stored);
+		if (result.status !== "accepted") throw new Error("Expected accepted retry");
+		await result.backgroundTask;
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mocks.refresh.mock.lastCall?.[0]).toMatchObject({ resumeFailed: true });
+		await vi.advanceTimersByTimeAsync(delay);
+		expect(guard).toHaveBeenCalledTimes(3);
+		expect(mocks.refresh).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(["busy", "entered", "lost", "release failed", "close"] as const)(
+		"settles a cooldown due during a competing proof (%s)",
+		async (outcome) => {
+			const { guard, stored, delay } = await pendingPage(true, "EMBY");
+			const proof = hold();
+			await vi.advanceTimersByTimeAsync(delay - 50);
+			guard
+				.mockImplementationOnce(async (run) => run())
+				.mockImplementationOnce(async (run) => {
+					await proof.wait;
+					if (outcome === "busy" || outcome === "close") throw mocks.contention;
+					if (outcome === "lost") throw new RestoreRuntimeAdmissionError();
+					const result = await run();
+					if (outcome === "release failed") throw mocks.contention;
+					return result;
+				});
+			const ack = await manual(stored);
+			if (ack.status !== "accepted" || !ack.backgroundTask) throw new Error("Expected manual task");
+			const task = ack.backgroundTask.catch((error: unknown) => error);
+			let close: Promise<void> | undefined;
+			try {
+				await vi.advanceTimersByTimeAsync(60);
+				expect(guard).toHaveBeenCalledTimes(2);
+				expect(mocks.refresh).toHaveBeenCalledOnce();
+				if (outcome === "close") {
+					close = app.close();
+					await vi.advanceTimersByTimeAsync(0);
+				}
+			} finally {
+				proof.release();
+			}
+			const result = await task;
+			await close;
+			await vi.advanceTimersByTimeAsync(120_000);
+			if (outcome === "busy") {
+				expect(result).toBe(mocks.contention);
+				expect(guard).toHaveBeenCalledTimes(3);
+				expect(mocks.refresh.mock.lastCall?.[0]).toMatchObject({
+					resumeFailed: false,
+					automaticRenewal: "provider-unavailable-cooldown",
+				});
+			} else {
+				expect(guard).toHaveBeenCalledTimes(2);
+			}
+			expect(mocks.refresh).toHaveBeenCalledTimes(
+				outcome === "lost" || outcome === "close" ? 1 : 2,
+			);
+		},
+	);
+
+	it("retains manual supersession while recovery admission is deferred", async () => {
+		const { guard, stored, delay } = await pendingPage(true);
+		guard.mockRejectedValueOnce(mocks.contention);
+		await vi.advanceTimersByTimeAsync(delay);
+		const ack = await manual(stored);
+		if (ack.status !== "accepted") throw new Error("Expected manual retry");
+		expect(ack.backgroundTask).toBeInstanceOf(Promise);
+		await ack.backgroundTask;
+		expect(mocks.refresh.mock.lastCall?.[0]).toMatchObject({ resumeFailed: true });
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(mocks.refresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps the maintenance wake even when debug logging throws", async () => {
+		const { guard, delay } = await pendingPage(false);
+		guard.mockRejectedValueOnce(new cleanupGate.CleanupMaintenanceConflictError());
+		const debug = vi.spyOn(app.log, "debug").mockImplementationOnce(() => {
+			throw new Error("diagnostic failure");
+		});
+		await vi.advanceTimersByTimeAsync(delay + 30_000);
+		expect(debug).toHaveBeenCalledOnce();
+		expect(guard).toHaveBeenCalledTimes(2);
+		expect(mocks.refresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("reports only confirmed busy deferrals once per minute even if info logging fails", async () => {
+		const { guard, delay } = await pendingPage(true, "EMBY");
+		const info = vi.spyOn(app.log, "info");
+		guard
+			.mockRejectedValueOnce(new cleanupGate.CleanupMaintenanceConflictError())
+			.mockRejectedValueOnce(mocks.contention)
+			.mockRejectedValueOnce(mocks.contention)
+			.mockRejectedValueOnce(mocks.contention);
+		await vi.advanceTimersByTimeAsync(delay);
+		expect(info).not.toHaveBeenCalled();
+		info.mockImplementationOnce((fields: unknown) => {
+			if (fields && typeof fields === "object" && "category" in fields)
+				throw new Error("diagnostic failure");
+		});
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(info.mock.calls).toEqual([
+			[
+				{
+					category: "jellyfin-episode-cache-admission-deferred",
+					reason: "database-busy",
+				},
+				expect.any(String),
+			],
+		]);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(info).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(info).toHaveBeenCalledTimes(2);
+		expect(mocks.refresh).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(mocks.refresh).toHaveBeenCalledTimes(2);
+		expect(guard).toHaveBeenCalledTimes(5);
 	});
 
 	it("routes Jellyfin Pulse Retry into the continuation chain with a fresh owner lookup", async () => {
@@ -1185,7 +1587,7 @@ describe("Jellyfin episode cache scheduler lifecycle", () => {
 		},
 	);
 
-	it.each(["recovered", "still refused", "finalizer deferred", "replay reserved"] as const)(
+	it.each(["recovered", "still refused", "finalizer deferred", "replay reserved", "busy"] as const)(
 		"bounds delayed publication recovery when the claim is %s",
 		async (outcome) => {
 			findInstances.mockResolvedValue([instance("JELLYFIN")]);
@@ -1232,6 +1634,14 @@ describe("Jellyfin episode cache scheduler lifecycle", () => {
 
 			await vi.advanceTimersByTimeAsync(6 * 60_000 + 22_000);
 			expect(mocks.refresh).toHaveBeenCalledTimes(4);
+			if (outcome === "busy") {
+				findRetryInstance.mockResolvedValue(instance("JELLYFIN"));
+				vi.spyOn(cleanupGate, "withIndependentCleanupOperationGuard").mockRejectedValueOnce(
+					mocks.contention,
+				);
+				await vi.advanceTimersByTimeAsync(30_000);
+				expect(mocks.refresh).toHaveBeenCalledTimes(4);
+			}
 			await vi.advanceTimersByTimeAsync(29_999);
 			expect(mocks.refresh).toHaveBeenCalledTimes(4);
 			await vi.advanceTimersByTimeAsync(1);

@@ -8,6 +8,7 @@
 
 import type { FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
+import { isRestoreRuntimeContention } from "../lib/backup/restore-runtime-admission.js";
 import {
 	CleanupMaintenanceConflictError,
 	withIndependentCleanupOperationGuard,
@@ -24,6 +25,10 @@ import {
 	ensureEpisodeRefreshScheduler,
 } from "../lib/services/episode-refresh-scheduler-bridge.js";
 import type { PlexCacheRefreshAttempt } from "../lib/services/provider-cache-status.js";
+import {
+	createProviderPublicationAuthority,
+	sameProviderPublicationAuthority,
+} from "../lib/services/provider-identity-guard.js";
 
 const INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const STARTUP_DELAY_MS = 5 * 60_000; // 5 minutes — staggered well after plex-cache (30s) + tautulli (2min) to avoid overlapping memory peaks
@@ -144,8 +149,7 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 		let isRunning = false;
 		let closed = false;
 		const runningInstances = new Set<string>();
-		const pendingInstanceIds = new Set<string>();
-		const continuationHandles = new Set<ReturnType<typeof setTimeout>>();
+		const continuationHandles = new Map<string, ReturnType<typeof setTimeout>>();
 		const pendingOperations = new Set<Promise<void>>();
 		type DurableProgress = { runId: string; refreshedShows: number };
 		const retainedAttempts = new Map<
@@ -197,15 +201,48 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			}
 		}
 
+		let nextBusyLogAt = 0;
+		function logDeferral(busy: boolean) {
+			// Limit sustained contention to one event per scheduler per minute.
+			// Diagnostics are best-effort and run only after the wake is registered.
+			try {
+				if (!busy) {
+					app.log.debug("Plex episode cache page paused for database maintenance");
+					return;
+				}
+				const now = Date.now();
+				if (now < nextBusyLogAt) return;
+				nextBusyLogAt = now + 60_000;
+				app.log.info(
+					{ category: "plex-episode-cache-admission-deferred", reason: "database-busy" },
+					"Plex episode cache admission deferred",
+				);
+			} catch {
+				// Do not let diagnostic failure change either the timer or the caller's result.
+			}
+		}
+
+		function observeTimer(task: Promise<void>) {
+			// Join the terminal handler too. A failed diagnostic must not reject a detached task.
+			const settled = task
+				.catch(() => {
+					app.log.error(
+						{ category: "plex-episode-cache-timer-failed", phase: "continuation" },
+						"Plex episode cache timer failed",
+					);
+				})
+				.catch(() => undefined);
+			pendingOperations.add(settled);
+			void settled.then(() => pendingOperations.delete(settled));
+		}
+
 		async function refreshInstance(
 			instance: Awaited<ReturnType<typeof app.prisma.serviceInstance.findMany>>[number],
 			resumeFailed: boolean,
 			dependencyRetry = 0,
 			exceptionRetry = 0,
 		) {
-			if (closed || runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id))
-				return;
-			runningInstances.add(instance.id);
+			if (closed) return;
 			let phase: "runner" | "retry-state-read" = "runner";
 			const diagnostics: PlexEpisodeWorkDiagnostics = { stage: "not-started" };
 			try {
@@ -253,13 +290,12 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 				);
 				if (result.superseded) return;
 				if (result.retryCategory === "parent-refresh-in-progress") {
-					scheduleContinuation(instance, DEPENDENCY_RETRY_DELAYS_MS[0], 0, exceptionRetry);
-					return;
+					return planContinuation(instance, DEPENDENCY_RETRY_DELAYS_MS[0], 0, exceptionRetry);
 				}
 				if (result.retryCategory) {
 					const dependencyRetryDelay = DEPENDENCY_RETRY_DELAYS_MS[dependencyRetry];
 					if (dependencyRetryDelay !== undefined) {
-						scheduleContinuation(
+						return planContinuation(
 							instance,
 							dependencyRetryDelay,
 							dependencyRetry + 1,
@@ -286,7 +322,7 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 					: 30_000;
 				if (closed) return;
 				if (!result.complete && (result.errors === 0 || failedRun?.nextAttemptAt)) {
-					scheduleContinuation(instance, delay, 0, madeProgress ? 0 : exceptionRetry);
+					return planContinuation(instance, delay, 0, madeProgress ? 0 : exceptionRetry);
 				}
 			} catch (error) {
 				const errorCategory = classifyRefreshError(error);
@@ -319,57 +355,100 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						"Plex episode cache refresh failed",
 					);
 					if (!closed) {
-						scheduleContinuation(instance, retryDelay, dependencyRetry, exceptionRetry + 1);
+						return planContinuation(instance, retryDelay, dependencyRetry, exceptionRetry + 1);
 					}
 				}
-			} finally {
-				runningInstances.delete(instance.id);
 			}
 		}
 
-		function scheduleContinuation(
-			instance: Awaited<ReturnType<typeof app.prisma.serviceInstance.findMany>>[number],
+		type Instance = Awaited<ReturnType<typeof app.prisma.serviceInstance.findMany>>[number];
+		type Timer = { delay: number; recheckOwner: boolean };
+
+		// Arm only after the guard releases successfully, keeping the original due time.
+		function planContinuation(
+			instance: Instance,
 			delay: number,
 			dependencyRetry = 0,
 			exceptionRetry = 0,
 			resumeFailed = false,
+			recheckOwner = false,
 		) {
-			if (closed || pendingInstanceIds.has(instance.id)) return;
-			pendingInstanceIds.add(instance.id);
-			const handle = setTimeout(() => {
-				continuationHandles.delete(handle);
-				pendingInstanceIds.delete(instance.id);
-				void admitRefreshInstance(instance, resumeFailed, dependencyRetry, exceptionRetry, delay);
-			}, delay);
-			continuationHandles.add(handle);
+			const dueAt = Date.now() + delay;
+			return () => {
+				if (closed || continuationHandles.has(instance.id)) return false;
+				const handle = setTimeout(
+					() => {
+						if (continuationHandles.get(instance.id) !== handle) return;
+						continuationHandles.delete(instance.id);
+						observeTimer(
+							admitRefreshInstance(instance, resumeFailed, dependencyRetry, exceptionRetry, {
+								delay,
+								recheckOwner,
+							}),
+						);
+					},
+					Math.max(0, dueAt - Date.now()),
+				);
+				continuationHandles.set(instance.id, handle);
+				return true;
+			};
 		}
 
 		async function admitRefreshInstance(
-			instance: Awaited<ReturnType<typeof app.prisma.serviceInstance.findMany>>[number],
+			instance: Instance,
 			resumeFailed: boolean,
 			dependencyRetry = 0,
 			exceptionRetry = 0,
-			admissionRetryDelay: number = DEPENDENCY_RETRY_DELAYS_MS[0],
+			timer?: Timer,
 		): Promise<void> {
-			if (closed || runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id))
+			if (closed || runningInstances.has(instance.id) || continuationHandles.has(instance.id))
 				return;
+			// Reserve through proof and release, including when a manual request races the timer.
+			runningInstances.add(instance.id);
+			let entered = false;
+			let busy = false;
+			let arm: (() => boolean) | undefined;
 			try {
-				// Detached pages retain a lease independently from their request or round.
-				await runAccepted(() =>
-					refreshInstance(instance, resumeFailed, dependencyRetry, exceptionRetry),
-				);
+				arm = await runAccepted(async () => {
+					entered = true;
+					if (closed) return;
+					if (timer?.recheckOwner) {
+						const current = await app.prisma.serviceInstance.findFirst({
+							where: { id: instance.id, userId: instance.userId, service: "PLEX", enabled: true },
+						});
+						if (closed) return;
+						if (
+							!current ||
+							!sameProviderPublicationAuthority(
+								createProviderPublicationAuthority(instance),
+								createProviderPublicationAuthority(current),
+							)
+						) {
+							retainedAttempts.delete(instance.id);
+							return;
+						}
+					}
+					return refreshInstance(instance, resumeFailed, dependencyRetry, exceptionRetry);
+				});
 			} catch (error) {
-				if (!(error instanceof CleanupMaintenanceConflictError)) throw error;
-				// No provider work ran. Preserve both budgets, the attempt and resume intent.
-				scheduleContinuation(
+				if (entered) throw error;
+				if (!(error instanceof CleanupMaintenanceConflictError)) {
+					if (!timer || !isRestoreRuntimeContention(error)) throw error;
+					busy = true;
+				}
+				arm = planContinuation(
 					instance,
-					Math.max(DEPENDENCY_RETRY_DELAYS_MS[0], admissionRetryDelay),
+					Math.max(DEPENDENCY_RETRY_DELAYS_MS[0], timer?.delay ?? 0),
 					dependencyRetry,
 					exceptionRetry,
 					resumeFailed,
+					true,
 				);
-				app.log.debug("Plex episode cache page paused for database maintenance");
+			} finally {
+				runningInstances.delete(instance.id);
 			}
+			const armed = arm?.();
+			if (armed && !entered) logDeferral(busy);
 		}
 
 		async function refreshAllEpisodeCaches(resumeFailed: boolean, roundRetry = 0) {
@@ -494,7 +573,7 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						});
 						if (!instance) return { status: "ineligible" };
 						if (closed) return { status: "unavailable" };
-						if (runningInstances.has(instance.id) || pendingInstanceIds.has(instance.id)) {
+						if (runningInstances.has(instance.id) || continuationHandles.has(instance.id)) {
 							return { status: "accepted" };
 						}
 						const backgroundTask = admitRefreshInstance(instance, true);
@@ -534,10 +613,9 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 			if (timeoutHandle) clearTimeout(timeoutHandle);
 			if (intervalHandle) clearInterval(intervalHandle);
 			if (roundRetryHandle) clearTimeout(roundRetryHandle);
-			for (const handle of continuationHandles) clearTimeout(handle);
+			for (const handle of continuationHandles.values()) clearTimeout(handle);
 			continuationHandles.clear();
 			retainedAttempts.clear();
-			pendingInstanceIds.clear();
 			timeoutHandle = null;
 			intervalHandle = null;
 			roundRetryHandle = null;

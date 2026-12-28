@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import Fastify, { type FastifyInstance } from "fastify";
 import fp from "fastify-plugin";
@@ -5,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, vi } from
 import { registerSchedulers } from "../../bootstrap/schedulers.js";
 import { nativeLifecycleTest } from "../../lib/__tests__/native-lifecycle-test.js";
 import { SqliteSchemaFixture } from "../../lib/__tests__/sqlite-schema-fixture.js";
+import { getRestoreRuntimeShutdownStatus } from "../../lib/backup/restore-runtime-admission.js";
 import {
 	registerRestoreBootstrapPlugin,
 	registerRestoreRuntimeActivation,
@@ -766,17 +768,20 @@ beforeEach(() => {
 	vi.stubGlobal("setTimeout", ((callback: () => void, delay?: number, ...args: unknown[]) => {
 		if (!schedulerCallsite())
 			return Reflect.apply(realTimeout, globalThis, [callback, delay, ...args]);
+		// Node timers inherit the installer's async context. Preserve it for
+		// fresh independent admission even when another context advances time.
+		const invoke = AsyncResource.bind(() => Reflect.apply(callback, globalThis, args));
 		let handle: ReturnType<typeof setTimeout>;
 		const forward = () => {
 			activeTimers.delete(handle);
-			Reflect.apply(callback, globalThis, args);
+			invoke();
 		};
 		handle = Reflect.apply(virtualTimeout, globalThis, [forward, delay]);
 		const record: TimerRecord = {
 			kind: "timeout",
 			delay: delay ?? 0,
 			dueAt: Date.now() + Math.max(0, delay ?? 0),
-			callback: () => Reflect.apply(callback, globalThis, args),
+			callback: invoke,
 			handle,
 		};
 		installed.push(record);
@@ -793,17 +798,18 @@ beforeEach(() => {
 	vi.stubGlobal("setInterval", ((callback: () => void, delay?: number, ...args: unknown[]) => {
 		if (!schedulerCallsite())
 			return Reflect.apply(realInterval, globalThis, [callback, delay, ...args]);
+		const invoke = AsyncResource.bind(() => Reflect.apply(callback, globalThis, args));
 		let record: TimerRecord;
 		const forward = () => {
 			record.dueAt += record.delay;
-			Reflect.apply(callback, globalThis, args);
+			invoke();
 		};
 		const handle = Reflect.apply(virtualInterval, globalThis, [forward, delay]);
 		record = {
 			kind: "interval",
 			delay: delay ?? 0,
 			dueAt: Date.now() + Math.max(0, delay ?? 0),
-			callback: () => Reflect.apply(callback, globalThis, args),
+			callback: invoke,
 			handle,
 		};
 		installed.push(record);
@@ -1192,6 +1198,75 @@ describe("Plex episode scheduler accepted lifetimes", () => {
 				},
 			);
 		}
+	nativeLifecycleTest(
+		"rejects a maintenance-deferred page when its instance has changed owners",
+		async () => ({ f: await boot({ failure: "parent" }) }),
+		async ({ f }) => {
+			const first = await f.retry();
+			if (first.status !== "accepted") throw new Error("Synthetic page not admitted");
+			await first.backgroundTask;
+			await withCleanupMaintenanceGuard(() => f.advance(30_000));
+			expect(f.counts.owner).toBe(1);
+			const { instanceId, userId } = f.request;
+			const other = f.ownerRows[1]!.userId;
+			const transfer = (from: string, to: string) =>
+				f.native.run(() =>
+					f.native.prisma.serviceInstance.update({
+						where: { id: instanceId, userId: from },
+						data: { userId: to },
+					}),
+				);
+			await transfer(userId, other);
+			try {
+				await f.advance(30_000);
+				expect(f.counts.owner).toBe(2);
+				const reads = vi.mocked(f.prisma.serviceInstance.findFirst);
+				expect(reads.mock.settledResults.at(-1)).toEqual({ type: "fulfilled", value: null });
+				expect(boundaries.refresh).toHaveBeenCalledOnce();
+				expect(f.timerCount()).toBe(1);
+				expect(f.retryDelay()).toBe(STARTUP_MS);
+			} finally {
+				await transfer(other, userId);
+			}
+		},
+	);
+	nativeLifecycleTest(
+		"joins the independently admitted owner recheck across manual competition and close",
+		async () => {
+			const gate = deferred();
+			const f = await boot({
+				failure: "parent",
+				hold: { phase: "owner", call: 2, gate: gate.promise },
+			});
+			return { gate, f };
+		},
+		async ({ gate, f }) => {
+			const first = await f.retry();
+			if (first.status !== "accepted") throw new Error("Synthetic page not admitted");
+			await first.backgroundTask;
+			await withCleanupMaintenanceGuard(() => f.advance(30_000));
+			expect(getRestoreRuntimeShutdownStatus(f.native.runtime).activeOperations).toBe(0);
+			await f.advance(30_000);
+			expect(await f.waitUntilHeld()).toBe(true);
+			expect(
+				getRestoreRuntimeShutdownStatus(f.native.runtime).activeOperationGroups,
+			).toContainEqual(
+				expect.objectContaining({ source: "cleanup-independent", stage: "callback", count: 1 }),
+			);
+			await expect(withCleanupMaintenanceGuard(async () => undefined)).rejects.toMatchObject({
+				statusCode: 409,
+			});
+			await expect(f.retry()).resolves.toEqual({ status: "accepted" });
+			const closing = await f.closePending();
+			expect(closing.settled()).toBe(false);
+			gate.resolve();
+			await closing.promise;
+			expect(boundaries.refresh).toHaveBeenCalledOnce();
+			expect(f.state.pendingAtTeardown).toBe(0);
+			expect(f.state.afterTeardown).toBe(0);
+			expect(f.timerCount()).toBe(0);
+		},
+	);
 	nativeLifecycleTest(
 		"uses a positive delay when maintenance denies an already-due persisted retry",
 		async () => {
