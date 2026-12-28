@@ -1,11 +1,11 @@
 import { NotFoundError } from "arr-sdk";
 import { describe, expect, it, vi } from "vitest";
-import { Prisma } from "../../prisma.js";
 import {
 	encodeJellyfinLibraryGenerationMetadata,
 	fingerprintJellyfinLibraryRows,
 } from "../../jellyfin/jellyfin-generation-metadata.js";
 import { createPlexTargetLedgerBinding } from "../../plex/plex-generation-target-ledger.js";
+import { Prisma } from "../../prisma.js";
 
 const jellyfinRefresh = vi.hoisted(() => ({
 	library: vi.fn(),
@@ -685,6 +685,7 @@ function makeDeps(options: TestOptions = {}) {
 	};
 	const deps: CleanupExecutorDeps = {
 		prisma: {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			libraryCleanupConfig: {
 				findUnique: vi.fn(async () => ({
 					id: "config-1",
@@ -6052,6 +6053,30 @@ describe("shared Plex deletion safety", () => {
 			await executeRetryItems(fixture.deps, "user-1", [intents[0]!.id as string]),
 		).toMatchObject({ removed: 0, reconciled: 0, failed: 1 });
 		expect(fixture.targetClient.movie.update).toHaveBeenCalledOnce();
+	});
+
+	it("does not overwrite a pending Label Sync change through a queued Radarr unmonitor", async () => {
+		const fixture = makeDeps({ action: "unmonitor" });
+		fixture.setLiveMovieMonitored(true);
+		configureApprovalStore(
+			fixture.deps,
+			approvalRecord({
+				action: "unmonitor",
+				safetySnapshot: radarrTargetOnlySnapshot(),
+			}),
+		);
+		setRadarrMutationRules(fixture.deps, [monitoredUnmonitorRule()]);
+		const lookup = vi.mocked(fixture.deps.prisma.labelSyncMutationAttempt.findMany);
+		lookup.mockResolvedValueOnce([{ destinationInstanceId: "radarr-4k" }] as never);
+		const result = await executeApprovedItems(fixture.deps, "user-1", ["approval-1"]);
+		expect(lookup).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: expect.objectContaining({ provider: "radarr", targetItemId: "101" }),
+			}),
+		);
+		expect(result).toMatchObject({ failed: 1 });
+		expect(fixture.targetClient.movie.update).not.toHaveBeenCalled();
+		expect(fixture.monitoringRow(101).monitored).toBe(true);
 	});
 
 	it("reconciles a queued Radarr unmonitor when the successful PUT response is lost", async () => {

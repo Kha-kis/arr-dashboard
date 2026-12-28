@@ -5,25 +5,36 @@
  * to the local cache database.
  */
 
+import { createHash } from "node:crypto";
+import { setImmediate as yieldLoop } from "node:timers/promises";
 import type { LibraryItem, LibraryService } from "@arr/shared";
 import { LidarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
 import type { FastifyBaseLogger } from "fastify";
-import type { Prisma, PrismaClient, ServiceInstance } from "../../lib/prisma.js";
+import type { PrismaClient, ServiceInstance } from "../../lib/prisma.js";
 import type { ArrClientFactory } from "../arr/client-factory.js";
 import { streamLibraryItems as defaultStreamLibraryItems } from "../arr/library-stream.js";
 import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import type { Encryptor } from "../auth/encryption.js";
 import { withIsolatedRuntimePrismaTransaction } from "../backup/restore-runtime-client.js";
-import { triggerLabelSyncForItem } from "../label-sync/trigger-for-item.js";
 import { buildLibraryItem } from "../library/library-item-builder.js";
 import { toNumber } from "../library/type-converters.js";
 import { arrPolicyEvidenceFromRaw } from "../library-cleanup/arr-policy-evidence.js";
+import type { LibraryNotificationPublication } from "../notifications/notification-service.js";
 import { withSqliteTransactionWriteIntent } from "../sqlite-transaction-intent.js";
 import { getErrorMessage } from "../utils/error-message.js";
 import {
 	extractMovieFingerprint,
 	movieCorrelationFingerprintChanged,
 } from "./infohash-backfill-by-path.js";
+import { LibraryStage } from "./library-stage.js";
+import {
+	dispatchTags,
+	planTags,
+	readPrior,
+	sourceMatches,
+	tagPolicy,
+} from "./library-tag-transition.js";
+import { publishLibrary } from "./publish-library.js";
 
 // ============================================================================
 // Types
@@ -65,6 +76,11 @@ export type LibraryStreamFn = (
 
 export interface SyncExecutorDeps {
 	prisma: PrismaClient;
+	dbProvider?: "sqlite" | "postgresql";
+	admitDownloads?: (
+		result: Pick<SyncResult, "newDownloads">,
+		publication: LibraryNotificationPublication,
+	) => Promise<void>;
 	arrClientFactory: ArrClientFactory;
 	encryptor: Encryptor;
 	log: FastifyBaseLogger;
@@ -76,59 +92,51 @@ export interface SyncExecutorDeps {
 	streamLibraryItems?: LibraryStreamFn;
 }
 
-/**
- * One tag-list change detected during a sync run. We collect these inside
- * the per-batch transaction (cheap — just a JSON parse + array diff) and
- * process them AFTER all transactions complete, so Label Sync's external
- * HTTP calls don't hold DB connections open.
- */
-interface TagDelta {
-	arrItemId: number;
-	itemType: "movie" | "series" | "artist" | "author";
-	tmdbId: number | null;
-	addedTagIds: number[];
-	removedTagIds: number[];
+function countValue(value: unknown) {
+	const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+	return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-/** Parse the tag id list out of a LibraryCache.data blob. Tolerant of malformed JSON. */
-function parseTagsFromCacheData(data: string | null | undefined): number[] {
-	if (!data) return [];
-	try {
-		const parsed = JSON.parse(data) as { tags?: unknown };
-		return coerceTagIds(parsed.tags);
-	} catch {
-		return [];
+// The display normalizers deliberately tolerate missing provider fields. A
+// bulk replacement cannot treat those defaults as evidence of a transition.
+function validateInventoryFacts(raw: Record<string, unknown>, service: LibraryService) {
+	const title =
+		service === "lidarr"
+			? (raw.artistName ?? raw.title)
+			: service === "readarr"
+				? (raw.authorName ?? raw.title)
+				: raw.title;
+	if (typeof title !== "string" || !title.trim() || typeof raw.monitored !== "boolean")
+		throw new Error("Incomplete provider library item");
+	if (service === "sonarr" || service === "radarr") {
+		if (!Array.isArray(raw.tags) || raw.tags.some((tag) => !countValue(tag)))
+			throw new Error("Incomplete provider tag list");
 	}
-}
-
-/**
- * The shared `LibraryItem.tags` schema is `z.array(z.string())` (each tag id
- * stored as a string), but the *arr-sdk's raw movie/series resource returns
- * `tags: number[]`. The library item builder may pass either through
- * depending on the path. Normalize both to a number list for diffing.
- */
-function coerceTagIds(value: unknown): number[] {
-	if (!Array.isArray(value)) return [];
-	const out: number[] = [];
-	for (const v of value) {
-		if (typeof v === "number" && Number.isFinite(v)) out.push(v);
-		else if (typeof v === "string" && v.length > 0) {
-			const n = Number.parseInt(v, 10);
-			if (Number.isFinite(n)) out.push(n);
-		}
+	if (service === "radarr") {
+		const file = countValue(raw.movieFileId);
+		if (
+			(typeof raw.hasFile !== "boolean" && file === null) ||
+			(raw.hasFile !== undefined && typeof raw.hasFile !== "boolean") ||
+			(raw.movieFileId != null && file === null) ||
+			(typeof raw.hasFile === "boolean" && file !== null && raw.hasFile !== file > 0)
+		)
+			throw new Error("Inconsistent provider movie file evidence");
+		// Avoid truthiness of a numeric string such as "0".
+		if (file !== null) raw.movieFileId = file;
+		return;
 	}
-	return out;
-}
-
-/** Diff old vs new tag ids; returns added + removed (set arithmetic). */
-function diffTags(oldTags: number[], newTags: number[]): { added: number[]; removed: number[] } {
-	const oldSet = new Set(oldTags);
-	const newSet = new Set(newTags);
-	const added: number[] = [];
-	const removed: number[] = [];
-	for (const t of newTags) if (!oldSet.has(t)) added.push(t);
-	for (const t of oldTags) if (!newSet.has(t)) removed.push(t);
-	return { added, removed };
+	const key =
+		service === "sonarr"
+			? "episodeFileCount"
+			: service === "readarr"
+				? "bookFileCount"
+				: "trackFileCount";
+	const nested = (raw.statistics as Record<string, unknown> | undefined)?.[key];
+	if (
+		countValue(nested ?? raw[key]) === null ||
+		(nested != null && raw[key] != null && countValue(nested) !== countValue(raw[key]))
+	)
+		throw new Error("Incomplete provider file count");
 }
 
 /** Returns true for service types that need tag-delta detection + a stored data blob. */
@@ -180,40 +188,6 @@ function extractCacheFields(
 }
 
 /**
- * Builds cache entry create data from a LibraryItem.
- * Always includes the full normalized JSON in `data` for /library response serving.
- */
-function buildCacheCreate(
-	instanceId: string,
-	item: LibraryItem,
-	serializedItem: string,
-): Omit<Prisma.LibraryCacheCreateInput, "data"> & { data: string } {
-	const arrItemId = typeof item.id === "string" ? Number.parseInt(item.id, 10) : item.id;
-	const fields = extractCacheFields(item);
-
-	return {
-		instance: { connect: { id: instanceId } },
-		arrItemId,
-		itemType: item.type,
-		...fields,
-		data: serializedItem,
-	};
-}
-
-function serializeCacheItem(
-	item: LibraryItem,
-	raw: Record<string, unknown>,
-	service: LibraryService,
-	serviceFingerprint: string,
-): string {
-	return JSON.stringify({
-		...item,
-		_arrDashboardSource: { serviceFingerprint },
-		_arrDashboardEvidence: arrPolicyEvidenceFromRaw(raw, service),
-	});
-}
-
-/**
  * Logs process memory usage at debug level for monitoring heap during sync phases.
  */
 function logMemoryPhase(log: FastifyBaseLogger, instanceId: string, phase: string): void {
@@ -259,19 +233,17 @@ export async function syncInstance(
 	deps: SyncExecutorDeps,
 	instance: ServiceInstance,
 ): Promise<SyncResult> {
-	const {
-		prisma,
-		arrClientFactory,
-		encryptor,
-		log,
-		streamLibraryItems: streamLibraryItemsOverride,
-	} = deps;
+	const { prisma, arrClientFactory, log, streamLibraryItems: streamLibraryItemsOverride } = deps;
 	const streamLibraryItems = streamLibraryItemsOverride ?? defaultStreamLibraryItems;
 	const startTime = Date.now();
 	// This timestamp represents the service configuration/source snapshot used
 	// for the whole sync. Never replace it with a later batch-write timestamp:
 	// a service can be repointed while a long stream is still in flight.
 	const sourceCapturedAt = new Date(startTime);
+	instance = { ...instance };
+	let stage: LibraryStage | undefined;
+	let attempt: Date | undefined;
+	let admitted = false;
 	const sourceServiceFingerprint = createArrServiceFingerprint(instance);
 	const tagDeltaService = isTagDeltaService(instance.service);
 
@@ -288,8 +260,11 @@ export async function syncInstance(
 	};
 
 	try {
+		// Include persisted ownership as well as the scheduler's in-memory
+		// reservation. A second worker cannot replace a current owner, even
+		// if two starts fall within the same timestamp precision.
 		const syncStatus = await prisma.librarySyncStatus.upsert({
-			where: { instanceId: instance.id },
+			where: { instanceId: instance.id, syncInProgress: false },
 			create: {
 				instanceId: instance.id,
 				syncInProgress: true,
@@ -299,7 +274,19 @@ export async function syncInstance(
 				lastError: null,
 			},
 		});
+		attempt = syncStatus.updatedAt;
+		admitted = true;
 		const previousFullSync = syncStatus.lastFullSync;
+		// The provider can take its snapshot before a long response finishes.
+		// Only a previously absent item needs this overlap window. The prior
+		// row and the atomic outbox receipt prevent repeat announcements.
+		const since =
+			previousFullSync &&
+			new Date(previousFullSync.getTime() - Math.max(0, syncStatus.lastSyncDurationMs ?? 0));
+		// Older builds could advance some rows and fail before committing the
+		// status. Rebuild that mixed starting point without inventing events.
+		let trustedBaseline = !!previousFullSync;
+		stage = new LibraryStage();
 
 		const client = arrClientFactory.create(instance);
 		const service = instance.service.toLowerCase() as LibraryService;
@@ -318,11 +305,37 @@ export async function syncInstance(
 			throw new Error(`Unsupported service type: ${instance.service}`);
 		}
 
-		// The bulk-list endpoint is consumed via a streaming JSON parser.
-		// Items yield one at a time; we accumulate into per-transaction
-		// batches below. Peak memory during streaming is bounded by the
-		// batch size, not the library size — the win for issue #427.
-		const itemStream = streamLibraryItems(arrClientFactory, instance, log);
+		const policy = tagDeltaService ? await tagPolicy(prisma, instance) : null;
+		// Capture versions before any remote call. An intervening local edit or
+		// deletion must invalidate this scan rather than be overwritten by it.
+		let cursor: string | undefined;
+		for (;;) {
+			const page = await prisma.libraryCache.findMany({
+				where: { instanceId: instance.id },
+				select: {
+					id: true,
+					updatedAt: true,
+					cachedAt: true,
+					monitored: true,
+					infoHash: true,
+					infoHashSource: true,
+					arrItemId: true,
+					itemType: true,
+					hasFile: true,
+					...(tagDeltaService ? { data: true } : {}),
+				},
+				take: 500,
+				...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
+				orderBy: { id: "asc" },
+			});
+			for (const row of page) {
+				if (previousFullSync && row.cachedAt > previousFullSync) trustedBaseline = false;
+				stage.remember(row);
+			}
+			if (page.length < 500) break;
+			cursor = page[page.length - 1]!.id;
+			await yieldLoop();
+		}
 
 		const cutoffUnmetIds = new Set<number>();
 		if (client instanceof SonarrClient || client instanceof RadarrClient) {
@@ -356,339 +369,206 @@ export async function syncInstance(
 			}
 		}
 
-		// Only pull the `data` column for Sonarr/Radarr (tag-delta detection).
-		// Readarr/Lidarr skip it to avoid loading every cached JSON blob.
-		//
-		// Cursor-paginate at SYNC_QUERY_BATCH_SIZE rows. The previous shape
-		// loaded every row at once; for a 100k Sonarr/Radarr library with
-		// the data JSON column included that easily exceeds the 768 MB
-		// container heap (issue #427). Used both for the existing-item map
-		// AND the deletion-id list at end of sync, so we collect the minimal
-		// fields for both passes here.
-		const SYNC_QUERY_BATCH_SIZE = 500;
-		// Parse the old JSON while each cursor page is in scope. Retain only the
-		// metadata needed for tag deltas and movie-file correlation.
-		const existingMap = new Map<
-			string,
-			{
-				id: string;
-				hasFile: boolean;
-				oldTags?: number[];
-				movieFingerprint?: ReturnType<typeof extractMovieFingerprint>;
-			}
-		>();
-		// Mirrors `existingItems` from the prior shape — the post-sync
-		// deletion pass at the bottom of this function reads
-		// (id, arrItemId, itemType) to compute the stale-row diff.
-		const existingForDeletion: Array<{ id: string; arrItemId: number; itemType: string }> = [];
-		{
-			let cursor: string | undefined;
-			while (true) {
-				const batch = await prisma.libraryCache.findMany({
-					where: { instanceId: instance.id },
-					select: {
-						id: true,
-						arrItemId: true,
-						itemType: true,
-						hasFile: true,
-						...(tagDeltaService ? { data: true } : {}),
-					},
-					take: SYNC_QUERY_BATCH_SIZE,
-					...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-					orderBy: { id: "asc" },
-				});
-				if (batch.length === 0) break;
-				for (const item of batch) {
-					const oldData = "data" in item ? ((item as { data: string | null }).data ?? null) : null;
-					existingMap.set(`${item.arrItemId}-${item.itemType}`, {
-						id: item.id,
-						hasFile: item.hasFile,
-						...(tagDeltaService ? { oldTags: parseTagsFromCacheData(oldData) } : {}),
-						...(instance.service === "RADARR"
-							? { movieFingerprint: oldData ? extractMovieFingerprint(oldData) : null }
-							: {}),
-					});
-					existingForDeletion.push({
-						id: item.id,
-						arrItemId: item.arrItemId,
-						itemType: item.itemType,
-					});
-				}
-				cursor = batch[batch.length - 1]!.id;
-				if (batch.length < SYNC_QUERY_BATCH_SIZE) break;
-			}
-		}
-
 		const tagIdToName = new Map<number, string>();
 		if (client instanceof SonarrClient || client instanceof RadarrClient) {
 			try {
 				const tags = (await client.tag.getAll()) as Array<{ id?: number; label?: string }>;
 				for (const t of tags) {
 					if (typeof t.id === "number" && typeof t.label === "string" && t.label.length > 0) {
+						if (tagIdToName.has(t.id)) throw new Error("Ambiguous provider tag dictionary");
 						tagIdToName.set(t.id, t.label);
 					}
 				}
 			} catch (err) {
+				tagIdToName.clear();
 				log.warn(
 					{ err, instanceId: instance.id },
-					"Tag list fetch failed — Label Sync delta detection will be skipped this run",
+					"Tag list unavailable. Retaining label transitions for reconciliation",
 				);
 			}
 		}
 
-		const tagDeltas: TagDelta[] = [];
-		const seenKeys = new Set<string>();
-		const BATCH_SIZE = 100;
+		const downloads: NewDownloadItem[] = [];
+		// The committed parent distinguishes a later repeat. An interrupted
+		// collect of the same set still names the same logical change, even if
+		// the provider returns the items in a different order.
+		const transitions: string[] = [];
 
-		// Accumulate streamed items into BATCH_SIZE-sized batches and process
-		// each batch in its own transaction. Peak memory during this loop is
-		// one batch plus the streaming parser's small internal buffer —
-		// independent of total library size (issue #427).
-		let rawBatch: Array<Record<string, unknown>> = [];
-		let streamedItemCount = 0;
-
-		// Inline helper so we don't duplicate the transaction body for the
-		// final partial-batch case below.
-		const processBatch = async (batch: Array<Record<string, unknown>>): Promise<void> => {
-			if (batch.length === 0) return;
-			const effects = await withSqliteTransactionWriteIntent(() =>
-				withIsolatedRuntimePrismaTransaction(prisma, async (tx) => {
-					const batchEffects = {
-						itemsProcessed: 0,
-						itemsAdded: 0,
-						itemsUpdated: 0,
-						newDownloads: [] as NewDownloadItem[],
-						tagDeltas: [] as TagDelta[],
-						seenKeys: new Set<string>(),
-					};
-					for (const raw of batch) {
-						const item = buildLibraryItem(instance, service, raw);
-						const arrItemId = typeof item.id === "string" ? Number.parseInt(item.id, 10) : item.id;
-						const key = `${arrItemId}-${item.type}`;
-						batchEffects.seenKeys.add(key);
-
-						const existing = existingMap.get(key);
-						const fields = extractCacheFields(item, cutoffUnmetIds);
-						const serializedItem = serializeCacheItem(item, raw, service, sourceServiceFingerprint);
-
-						if (existing) {
-							const updateData: Prisma.LibraryCacheUpdateInput = {
-								...fields,
-								data: serializedItem,
-								cachedAt: sourceCapturedAt,
-								updatedAt: new Date(),
-							};
-							if (
-								service === "radarr" &&
-								item.type === "movie" &&
-								movieCorrelationFingerprintChanged(
-									existing.movieFingerprint ?? null,
-									serializedItem,
-								)
-							) {
-								updateData.infoHash = null;
-								updateData.infoHashSource = null;
-								updateData.pathBackfillRetryAfter = null;
-								updateData.torrentState = null;
-								updateData.torrentRatio = null;
-								updateData.torrentSyncedAt = null;
-							}
-
-							await tx.libraryCache.update({
-								where: { id: existing.id },
-								data: updateData,
-							});
-							batchEffects.itemsUpdated++;
-
-							if (!existing.hasFile && fields.hasFile) {
-								batchEffects.newDownloads.push({ title: item.title, itemType: item.type });
-							}
-
-							if (tagIdToName.size > 0) {
-								const oldTags = existing.oldTags ?? [];
-								const newTags = coerceTagIds((item.tags as unknown) ?? []);
-								const { added, removed } = diffTags(oldTags, newTags);
-								if (added.length > 0 || removed.length > 0) {
-									const itemAny = item as {
-										tmdbId?: unknown;
-										remoteIds?: { tmdbId?: unknown } | null;
-									};
-									const tmdbCandidates: unknown[] = [itemAny.remoteIds?.tmdbId, itemAny.tmdbId];
-									let tmdbId: number | null = null;
-									for (const v of tmdbCandidates) {
-										if (typeof v === "number" && v > 0) {
-											tmdbId = v;
-											break;
-										}
-									}
-									batchEffects.tagDeltas.push({
-										arrItemId,
-										itemType: item.type,
-										tmdbId,
-										addedTagIds: added,
-										removedTagIds: removed,
-									});
-								}
-							}
-						} else {
-							await tx.libraryCache.create({
-								data: {
-									...buildCacheCreate(instance.id, item, serializedItem),
-									cachedAt: sourceCapturedAt,
-								},
-							});
-							batchEffects.itemsAdded++;
-
-							// A complete add + import can happen between polling ticks. In that
-							// case there is no cached hasFile=false row to transition from, so
-							// recognize a newly added ARR item that already has a file. Require a
-							// completed baseline sync and an ARR added timestamp newer than that
-							// baseline; this prevents first-sync floods and stale-row reappearance
-							// from masquerading as new downloads.
-							if (
-								fields.hasFile &&
-								previousFullSync &&
-								fields.arrAddedAt &&
-								fields.arrAddedAt > previousFullSync
-							) {
-								batchEffects.newDownloads.push({ title: item.title, itemType: item.type });
-							}
-						}
-						batchEffects.itemsProcessed++;
-					}
-					return batchEffects;
-				}),
-			);
-			// Only committed rows may affect counts, notifications or deletion input.
-			result.itemsProcessed += effects.itemsProcessed;
-			result.itemsAdded += effects.itemsAdded;
-			result.itemsUpdated += effects.itemsUpdated;
-			result.newDownloads.push(...effects.newDownloads);
-			tagDeltas.push(...effects.tagDeltas);
-			for (const key of effects.seenKeys) seenKeys.add(key);
-		};
-
-		for await (const raw of itemStream) {
-			// Display normalization can synthesize an ID. Only provider identity
-			// may authorize storage and reconciliation of absent cache records.
-			const providerId = toNumber(raw.id);
+		for await (const raw of streamLibraryItems(arrClientFactory, instance, log)) {
+			const arrItemId = toNumber(raw.id);
 			if (
-				providerId === undefined ||
-				!Number.isInteger(providerId) ||
-				providerId <= 0 ||
-				providerId > 2147483647
+				arrItemId === undefined ||
+				!Number.isInteger(arrItemId) ||
+				arrItemId <= 0 ||
+				arrItemId > 2147483647
 			)
 				throw new Error("Provider library record has no usable numeric identity");
-			rawBatch.push(raw);
-			streamedItemCount++;
-			if (rawBatch.length >= BATCH_SIZE) {
-				const fullBatch = rawBatch;
-				rawBatch = [];
-				await processBatch(fullBatch);
+			validateInventoryFacts(raw, service);
+			const item = buildLibraryItem(instance, service, raw);
+			// Display normalization omits empty arrays. The durable comparison
+			// needs to distinguish an observed empty set from absent tag data.
+			if (tagDeltaService && Array.isArray(raw.tags) && raw.tags.length === 0) item.tags = [];
+			const fields = extractCacheFields(item, cutoffUnmetIds);
+			const previous = stage.former(arrItemId, item.type);
+			const prior = tagDeltaService ? readPrior(previous?.data) : null;
+			const compatible = !prior?.source || prior.source === sourceServiceFingerprint;
+			const { labels, ready } = tagDeltaService
+				? planTags(item, compatible && trustedBaseline ? prior : null, tagIdToName, policy)
+				: { labels: undefined, ready: false };
+			const data = JSON.stringify({
+				...item,
+				_arrDashboardSource: { serviceFingerprint: sourceServiceFingerprint },
+				_arrDashboardEvidence: arrPolicyEvidenceFromRaw(raw, service),
+				_arrDashboardLabels: labels,
+			});
+			stage.add({
+				arrItemId,
+				itemType: item.type,
+				...fields,
+				data,
+				triggerLabels: ready,
+				clearCorrelation:
+					service === "radarr" &&
+					item.type === "movie" &&
+					!!previous &&
+					(!compatible ||
+						movieCorrelationFingerprintChanged(
+							previous.data ? extractMovieFingerprint(previous.data) : null,
+							data,
+						)),
+			});
+			// A complete add + import can occur between polls. New rows require
+			// a completed baseline and a newer ARR addition timestamp.
+			if (
+				trustedBaseline &&
+				fields.hasFile &&
+				compatible &&
+				(previous ? !previous.hasFile : since && fields.arrAddedAt && fields.arrAddedAt > since)
+			) {
+				transitions.push(
+					JSON.stringify([
+						item.type,
+						arrItemId,
+						previous?.id ?? null,
+						previous?.hasFile ?? null,
+						true,
+					]),
+				);
+				downloads.push({ title: item.title, itemType: item.type });
 			}
+			if (stage.size % 250 === 0) await yieldLoop();
 		}
-		if (rawBatch.length > 0) {
-			const finalBatch = rawBatch;
-			rawBatch = [];
-			await processBatch(finalBatch);
-		}
-
 		log.debug(
-			{ instanceId: instance.id, itemCount: streamedItemCount },
+			{ instanceId: instance.id, itemCount: stage.size },
 			"Streamed items from ARR instance",
 		);
-
-		logMemoryPhase(log, instance.id, "after-batch-writes");
-
-		const idsToRemove = existingForDeletion
-			.filter((item) => !seenKeys.has(`${item.arrItemId}-${item.itemType}`))
-			.map((item) => item.id);
-
-		if (idsToRemove.length > 0) {
-			await prisma.libraryCache.deleteMany({
-				where: {
-					id: { in: idsToRemove },
-				},
-			});
-			result.itemsRemoved = idsToRemove.length;
-		}
-
-		if (
-			tagDeltas.length > 0 &&
-			tagIdToName.size > 0 &&
-			(instance.service === "SONARR" || instance.service === "RADARR")
-		) {
-			let triggeredCount = 0;
-			for (const delta of tagDeltas) {
-				if (delta.itemType !== "movie" && delta.itemType !== "series") continue;
-				const changedNames = new Set<string>();
-				for (const id of delta.addedTagIds) {
-					const name = tagIdToName.get(id);
-					if (name) changedNames.add(name);
-				}
-				for (const id of delta.removedTagIds) {
-					const name = tagIdToName.get(id);
-					if (name) changedNames.add(name);
-				}
-				if (changedNames.size === 0) continue;
-
-				for (const tagName of changedNames) {
-					try {
-						const triggerResult = await triggerLabelSyncForItem({
-							userId: instance.userId,
-							sourceService: instance.service,
-							sourceInstanceId: instance.id,
-							arrItemId: delta.arrItemId,
-							itemType: delta.itemType,
-							tagName,
-							tmdbId: delta.tmdbId ?? undefined,
-							prisma,
-							arrClientFactory,
-							encryptor,
-							log,
-						});
-						if (triggerResult.rulesFired > 0) triggeredCount++;
-					} catch (chainErr) {
-						log.warn(
-							{
-								err: chainErr,
-								arrItemId: delta.arrItemId,
-								tagName,
-								instanceId: instance.id,
+		const candidate = stage;
+		const transitionKey = createHash("sha256")
+			.update(
+				JSON.stringify([
+					"library-download-v1",
+					instance.userId,
+					instance.id,
+					sourceServiceFingerprint,
+					syncStatus.id,
+					previousFullSync,
+					transitions.sort(),
+				]),
+			)
+			.digest("hex");
+		// UUIDv8 with RFC variant bits. The opaque id binds the owner, parent
+		// publication and exact changed keys without persisting provider data.
+		const publicationId = `${transitionKey.slice(0, 8)}-${transitionKey.slice(8, 12)}-8${transitionKey.slice(13, 16)}-a${transitionKey.slice(17, 20)}-${transitionKey.slice(20, 32)}`;
+		let disposition: LibraryNotificationPublication["disposition"];
+		const publicationStart = Date.now();
+		let entered = publicationStart;
+		let wake: (() => Promise<void>) | undefined;
+		const published = await withSqliteTransactionWriteIntent(() =>
+			withIsolatedRuntimePrismaTransaction(
+				prisma,
+				async (tx) => {
+					entered = Date.now();
+					const counts = await publishLibrary(
+						tx,
+						candidate,
+						instance.id,
+						sourceCapturedAt,
+						deps.dbProvider,
+					);
+					if (downloads.length && deps.admitDownloads) {
+						const handoff: LibraryNotificationPublication = {
+							tx,
+							publicationId,
+							afterCommit: (action) => {
+								wake = action;
 							},
-							"Label Sync trigger threw during library-sync delta processing (non-fatal)",
-						);
+						};
+						await deps.admitDownloads({ newDownloads: downloads }, handoff);
+						disposition = handoff.disposition;
 					}
-				}
-			}
-			if (triggeredCount > 0) {
-				log.info(
-					{ instanceId: instance.id, triggeredCount },
-					"Library sync delta fired Label Sync rule triggers",
+					const completed = Math.max(Date.now(), (previousFullSync?.getTime() ?? 0) + 1);
+					const durationMs = completed - startTime;
+					await tx.librarySyncStatus.update({
+						where: {
+							instanceId: instance.id,
+							syncInProgress: true,
+							updatedAt: attempt,
+							lastFullSync: previousFullSync,
+							instance: { is: sourceMatches(instance) },
+						},
+						data: {
+							lastFullSync: new Date(completed),
+							syncInProgress: false,
+							lastSyncDurationMs: durationMs,
+							lastError: null,
+							itemCount: candidate.size,
+						},
+					});
+					return { ...counts, durationMs };
+				},
+				{ isolationLevel: "Serializable", timeout: 60_000 },
+			),
+		);
+		admitted = false;
+		const publishedAt = Date.now();
+		Object.assign(result, published, {
+			itemsProcessed: candidate.size,
+			success: true,
+			newDownloads: downloads,
+		});
+		const durationMs = published.durationMs;
+		logMemoryPhase(log, instance.id, "after-batch-writes");
+		// Only a known commit can wake the durable outbox or claim a pending
+		// label. On an uncertain return, normal recovery reads committed state.
+		if (wake) await wake().catch((err) => log.warn({ err }, "Notification work remains pending"));
+		let triggeredCount = 0;
+		for (const row of candidate.labels()) {
+			try {
+				triggeredCount += await dispatchTags(deps, instance, row, tagIdToName, sourceCapturedAt);
+			} catch (err) {
+				log.warn(
+					{ err, arrItemId: row.arrItemId, instanceId: instance.id },
+					"Label change requires reconciliation",
 				);
 			}
 		}
-
-		const durationMs = Date.now() - startTime;
-		await prisma.librarySyncStatus.update({
-			where: { instanceId: instance.id },
-			data: {
-				lastFullSync: new Date(),
-				syncInProgress: false,
-				lastSyncDurationMs: durationMs,
-				lastError: null,
-				itemCount: result.itemsProcessed,
-			},
-		});
-
-		result.success = true;
-		result.durationMs = durationMs;
+		if (triggeredCount)
+			log.info(
+				{ instanceId: instance.id, triggeredCount },
+				"Library sync delta fired Label Sync rule triggers",
+			);
 
 		log.info(
 			{
 				instanceId: instance.id,
 				instanceName: instance.label,
 				itemsProcessed: result.itemsProcessed,
+				stageBytes: candidate.bytes,
+				publicationMs: publishedAt - entered,
+				writerWaitMs: entered - publicationStart,
+				collectionMs: publicationStart - startTime,
+				rebuiltBaseline: !trustedBaseline,
+				notificationDisposition: disposition,
 				itemsAdded: result.itemsAdded,
 				itemsUpdated: result.itemsUpdated,
 				itemsRemoved: result.itemsRemoved,
@@ -703,12 +583,12 @@ export async function syncInstance(
 		result.durationMs = durationMs;
 		result.error = errorMessage;
 
-		for (let attempt = 0; attempt < 5; attempt++) {
+		for (let retry = 0; admitted && retry < 5; retry++) {
 			try {
 				await withSqliteTransactionWriteIntent(() =>
 					withIsolatedRuntimePrismaTransaction(prisma, (tx) =>
 						tx.librarySyncStatus.update({
-							where: { instanceId: instance.id },
+							where: { instanceId: instance.id, updatedAt: attempt, syncInProgress: true },
 							data: {
 								syncInProgress: false,
 								lastError: errorMessage,
@@ -718,11 +598,11 @@ export async function syncInstance(
 				);
 				break;
 			} catch (updateError) {
-				if (!isTransientStatusWriteError(updateError) || attempt === 4) {
+				if (!isTransientStatusWriteError(updateError) || retry === 4) {
 					log.error({ err: updateError }, "Failed to update sync status with error");
 					break;
 				}
-				await new Promise<void>((resolve) => setTimeout(resolve, 50 * 2 ** attempt));
+				await new Promise<void>((resolve) => setTimeout(resolve, 50 * 2 ** retry));
 			}
 		}
 
@@ -730,6 +610,8 @@ export async function syncInstance(
 			{ err: error, instanceId: instance.id, instanceName: instance.label },
 			"Library sync failed",
 		);
+	} finally {
+		stage?.close();
 	}
 
 	return result;

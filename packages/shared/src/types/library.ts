@@ -277,7 +277,18 @@ export const paginatedLibraryResponseSchema = z.object({
 	syncStatus: z
 		.object({
 			isCached: z.boolean(),
+			// Oldest selected complete publication, or null if any source has none.
 			lastSync: z.string().nullable(),
+			sources: z
+				.array(
+					z.object({
+						instanceId: z.string(),
+						lastSync: z.string().nullable(),
+						syncInProgress: z.boolean(),
+						state: z.enum(["current", "historical", "unavailable"]),
+					}),
+				)
+				.optional(),
 			syncInProgress: z.boolean(),
 			totalCachedItems: z.number(),
 		})

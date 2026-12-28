@@ -46,6 +46,7 @@ function createPrisma() {
 	};
 	return {
 		...tables,
+		persistedStatus,
 		$transaction: vi.fn(async <T>(read: (tx: typeof tables) => Promise<T>) => read(tables)),
 	};
 }
@@ -143,15 +144,12 @@ describe("Library sync status truth", () => {
 		const trigger = vi.spyOn(scheduler, "triggerSync").mockResolvedValue(null);
 		vi.spyOn(scheduler, "isInstanceSyncing").mockReturnValue(false);
 		prisma.libraryCache.count.mockResolvedValue(0);
-		prisma.librarySyncStatus.findMany.mockResolvedValue([
-			{
-				instanceId: "arr-1",
-				lastFullSync,
-				itemCount: 0,
-				lastError: null,
-				syncInProgress: false,
-			},
-		]);
+		Object.assign(prisma.persistedStatus, {
+			lastFullSync,
+			itemCount: 0,
+			lastError: null,
+			syncInProgress: false,
+		});
 
 		const response = await injectAuthenticated("GET", "/library");
 
@@ -170,15 +168,12 @@ describe("Library sync status truth", () => {
 		const trigger = vi.spyOn(scheduler, "triggerSync").mockResolvedValue(null);
 		vi.spyOn(scheduler, "isInstanceSyncing").mockReturnValue(false);
 		prisma.libraryCache.count.mockResolvedValue(0);
-		prisma.librarySyncStatus.findMany.mockResolvedValue([
-			{
-				instanceId: "arr-1",
-				lastFullSync,
-				itemCount: 0,
-				lastError: "private provider detail",
-				syncInProgress: false,
-			},
-		]);
+		Object.assign(prisma.persistedStatus, {
+			lastFullSync,
+			itemCount: 0,
+			lastError: "private provider detail",
+			syncInProgress: false,
+		});
 
 		const response = await injectAuthenticated("GET", "/library");
 

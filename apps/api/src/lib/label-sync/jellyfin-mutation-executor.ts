@@ -19,12 +19,27 @@ import {
 } from "./jellyfin-mutation-target.js";
 import { isLabelSyncMutationAdmitted } from "./mutation-admission.js";
 import { plexProviderLogSink } from "./plex-provider-log-sink.js";
-import type { DestWriteResult, MatchCandidate } from "./strategy-types.js";
+import type { DestWriteResult, LibraryLabelDelivery, MatchCandidate } from "./strategy-types.js";
 
 const MAX_RECONCILIATION_ROWS = 25;
+function tagSetFingerprint(tags: readonly string[]) {
+	return evidenceFingerprint([...new Set(tags)].sort());
+}
+
+function observedTagSet(intent: string, tags: readonly string[], destination: string) {
+	if (!tags.includes(destination)) return false;
+	// Legacy attempts recorded the intended label only. New attempts must
+	// match the complete union. Extra edits are ambiguous after a lost POST.
+	if (!intent.startsWith("union-v1:")) return true;
+	const witness = /^union-v1:[0-9a-f]{64}:([0-9a-f]{64})$/.exec(intent);
+	return witness?.[1] === tagSetFingerprint(tags);
+}
+
 const targetLocks = new Map<string, Promise<void>>();
 
 export type JellyfinMutationExecutorOptions = {
+	eligible?: () => Promise<boolean>;
+	delivery?: LibraryLabelDelivery;
 	rule: LabelSyncRuleInput;
 	destInstance: ServiceInstance;
 	candidates: readonly MatchCandidate[];
@@ -115,6 +130,8 @@ export async function executeJellyfinMutations(
 }
 
 async function executeOne(input: {
+	eligible?: () => Promise<boolean>;
+	delivery?: LibraryLabelDelivery;
 	rule: LabelSyncRuleInput;
 	authority: ServiceInstance;
 	client: JellyfinClient;
@@ -163,7 +180,7 @@ async function executeOne(input: {
 		identityGeneration: authority.identityGeneration,
 		targetItemId: target.nativeId,
 		libraryId: target.libraryId,
-		intentFingerprint,
+		intentFingerprint: `union-v1:${intentFingerprint}:pending`,
 		ruleFingerprint,
 		destinationTag: rule.destTagName,
 	};
@@ -212,12 +229,14 @@ async function executeOne(input: {
 	const preSend = await readAndValidateTarget(client, authority, target);
 	if (!preSend.ok) {
 		try {
-			await repository.completePreSend({
+			const retired = await repository.completePreSend({
 				...envelope,
 				sendAttemptCount: 0,
 				status: preSend.reason === "provider_unavailable" ? "failed" : "blocked",
 				reasonCode: preSend.reason,
 			});
+			if (retired.kind === "applied" && preSend.reason === "provider_unavailable")
+				input.delivery?.readFailed();
 		} catch {
 			// The claim remains durable and recovery will classify it before any retry.
 		}
@@ -360,12 +379,14 @@ async function executeOne(input: {
 	const finalRead = await readAndValidateTarget(client, authority, target);
 	if (!finalRead.ok) {
 		try {
-			await repository.completePreSend({
+			const retired = await repository.completePreSend({
 				...envelope,
 				sendAttemptCount: 0,
 				status: finalRead.reason === "provider_unavailable" ? "failed" : "blocked",
 				reasonCode: finalRead.reason,
 			});
+			if (retired.kind === "applied" && finalRead.reason === "provider_unavailable")
+				input.delivery?.readFailed();
 		} catch {
 			// Preserve the active claim for startup recovery.
 		}
@@ -400,15 +421,64 @@ async function executeOne(input: {
 		return "failed";
 	}
 
-	let sending: Awaited<ReturnType<typeof repository.markSending>>;
+	if (input.eligible && !(await input.eligible().catch(() => false))) {
+		await repository.completePreSend({
+			...envelope,
+			sendAttemptCount: 0,
+			status: "blocked",
+			reasonCode: "rule_changed",
+		});
+		return "failed";
+	}
+	// The method consumes an opaque full-DTO handle. Take a new one
+	// after the durable claim so user edits during the claim survive.
+	let sendSnapshot = finalRead.snapshot;
+	let undoOffer: (() => void) | undefined;
 	try {
-		sending = await repository.markSending({ ...envelope, sendAttemptCount: 0 });
+		if (
+			!(await repository.startIfCurrent(
+				{ ...envelope, sendAttemptCount: 0 },
+				async () => {
+					const latest = await readAndValidateTarget(client, authority, target);
+					if (!latest.ok) {
+						if (latest.reason === "provider_unavailable") throw new Error("Target read failed");
+						return "target_changed";
+					}
+					if (latest.snapshot.tags.includes(rule.destTagName)) return "target_changed";
+					sendSnapshot = latest.snapshot;
+					const policy = await prisma.labelSyncRule.findFirst({
+						where: { id: rule.id, userId: rule.userId },
+					});
+					return (
+						!!policy?.enabled &&
+						fingerprintRule(policy) === ruleFingerprint &&
+						sameAuthority(await readCurrentAuthority(prisma, rule, authority.id), authority) &&
+						(!input.eligible || (await input.eligible())) &&
+						isLabelSyncMutationAdmitted(prisma) &&
+						(await repository.bindJellyfinTagSet(
+							{ ...envelope, sendAttemptCount: 0 },
+							claimInput.intentFingerprint,
+							tagSetFingerprint([...sendSnapshot.tags, rule.destTagName]),
+						)) &&
+						(!input.delivery ||
+							(await input.delivery.reserve(rule.id, target.nativeId, (undo) => {
+								undoOffer = undo;
+							}))) &&
+						isLabelSyncMutationAdmitted(prisma)
+					);
+				},
+				() => {
+					undoOffer?.();
+					input.delivery?.readFailed();
+				},
+			))
+		)
+			return "failed";
 	} catch {
 		return "failed";
 	}
-	if (sending.kind !== "applied") return "failed";
 	try {
-		await client.addMutationTargetTag(finalRead.snapshot, rule.destTagName);
+		await client.addMutationTargetTag(sendSnapshot, rule.destTagName);
 		const readback = await client.readMutationTarget(target.nativeId);
 		if (
 			readback.serverId !== authority.expectedIdentity ||
@@ -416,18 +486,19 @@ async function executeOne(input: {
 			readback.mediaType !== target.mediaType ||
 			readback.tmdbId !== target.tmdbId ||
 			!readback.ancestorIds.includes(target.libraryId) ||
-			!readback.tags.includes(rule.destTagName)
+			!readback.tags.includes(rule.destTagName) ||
+			sendSnapshot.tags.some((tag) => !readback.tags.includes(tag))
 		) {
 			await repository.completeSend({
 				...envelope,
-				sendAttemptCount: sending.sendAttemptCount ?? 1,
+				sendAttemptCount: 1,
 				status: "unknown",
 			});
 			return "failed";
 		}
 		const transition = await repository.completeSend({
 			...envelope,
-			sendAttemptCount: sending.sendAttemptCount ?? 1,
+			sendAttemptCount: 1,
 			status: "verified",
 			reasonCode: "applied",
 			lastObservedAt: new Date(),
@@ -437,7 +508,7 @@ async function executeOne(input: {
 		try {
 			await repository.completeSend({
 				...envelope,
-				sendAttemptCount: sending.sendAttemptCount ?? 1,
+				sendAttemptCount: 1,
 				status: "unknown",
 			});
 		} catch {
@@ -628,8 +699,10 @@ export async function reconcileJellyfinMutationAttempts(
 						lastObservedAt = new Date();
 						// An absent tag cannot prove that an in-flight or timed-out
 						// overwrite will not arrive later. Keep the physical target
-						// blocked until a later read observes the desired tag.
-						outcome = live.tags.includes(snapshot.destinationTag) ? "verified" : "unknown";
+						// blocked until a later read proves the intended tag set.
+						outcome = observedTagSet(snapshot.intentFingerprint, live.tags, snapshot.destinationTag)
+							? "verified"
+							: "unknown";
 					}
 				}
 			}

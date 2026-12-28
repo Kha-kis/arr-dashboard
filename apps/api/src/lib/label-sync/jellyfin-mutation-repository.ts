@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: Prisma's generated transaction delegate is intentionally structural.
+
 import { createHash, randomUUID } from "node:crypto";
 import {
 	LABEL_SYNC_MUTATION_REASON_CODES,
@@ -6,6 +7,7 @@ import {
 	LABEL_SYNC_MUTATION_TERMINAL_STATUSES,
 	LABEL_SYNC_MUTATION_UNRESOLVED_STATUSES,
 	type LabelSyncMutationAttemptRecord,
+	type LabelSyncMutationProvider,
 	type LabelSyncMutationReasonCode,
 	type LabelSyncMutationStatus,
 	MAX_LABEL_SYNC_MUTATION_ATTEMPTS,
@@ -14,9 +16,11 @@ import {
 	validateLabelSyncMutationAttemptLifecycle,
 	validateLabelSyncMutationTerminalEvidence,
 } from "./jellyfin-mutation-state.js";
+import { arrLabelWritePending } from "./label-target-fence.js";
 
 const MAX_TEXT = 512;
 const MAX_FINGERPRINT = 256;
+const PENDING_JELLYFIN_UNION = /^union-v1:[0-9a-f]{64}:pending$/;
 const MAX_TAG = 256;
 const MAX_INT = 2_147_483_647;
 const MAX_TRANSACTION_ATTEMPTS = 3;
@@ -30,7 +34,7 @@ export type MutationClaimInput = {
 	userId: string;
 	ruleId: string;
 	destinationInstanceId: string;
-	provider: "jellyfin" | "emby";
+	provider: LabelSyncMutationProvider;
 	mediaType: "movie" | "series";
 	tmdbId: number;
 	connectionGeneration: number;
@@ -67,7 +71,7 @@ export type StoredMutationSnapshot = {
 	userId: string;
 	ruleId: string;
 	destinationInstanceId: string;
-	provider: "jellyfin" | "emby";
+	provider: LabelSyncMutationProvider;
 	mediaType: "movie" | "series";
 	tmdbId: number;
 	connectionGeneration: number;
@@ -228,7 +232,14 @@ export function validateMutationClaimInput(value: unknown): MutationClaimInput {
 		return invalid();
 	const provider = input.provider;
 	const mediaType = input.mediaType;
-	if (provider !== "jellyfin" && provider !== "emby") return invalid();
+	if (
+		provider !== "jellyfin" &&
+		provider !== "emby" &&
+		provider !== "plex" &&
+		provider !== "sonarr" &&
+		provider !== "radarr"
+	)
+		return invalid();
 	if (mediaType !== "movie" && mediaType !== "series") return invalid();
 	return {
 		userId: text(input.userId),
@@ -593,6 +604,7 @@ export class JellyfinMutationRepository {
 		expectedServerIdentity?: string,
 	): Promise<PhysicalMutationClaimResult> {
 		const input = validateMutationClaimInput(rawInput);
+		if (input.provider === "plex" && !expectedServerIdentity) return invalid();
 		const activeOperationKey = deriveActiveOperationKey(input);
 		return await this.transaction(async (tx) => {
 			await this.lockParents(tx, input);
@@ -604,7 +616,12 @@ export class JellyfinMutationRepository {
 						userId: input.userId,
 						expectedIdentity: expectedServerIdentity,
 						identityStatus: "VERIFIED",
-						identityKind: input.provider === "jellyfin" ? "JELLYFIN_SERVER_ID" : "EMBY_SERVER_ID",
+						identityKind:
+							input.provider === "jellyfin"
+								? "JELLYFIN_SERVER_ID"
+								: input.provider === "plex"
+									? "PLEX_MACHINE_IDENTIFIER"
+									: "EMBY_SERVER_ID",
 					},
 					select: { id: true },
 				});
@@ -658,6 +675,28 @@ export class JellyfinMutationRepository {
 				if (!Number.isSafeInteger(aliases) || aliases < 0)
 					throw new MutationRepositoryError("invalid-state");
 				if (aliases > 0) return { kind: "target-busy" };
+			}
+			// ARR has no enrolled machine ID. Exclude other active operations
+			// against the same configured endpoint and physical resource, even
+			// when a different rule or a different source item caused the call.
+			if (input.provider === "sonarr" || input.provider === "radarr") {
+				const dest = await tx.serviceInstance.findFirst({
+					where: { id: input.destinationInstanceId, userId: input.userId },
+					select: { baseUrl: true },
+				});
+				if (!dest?.baseUrl) throw new MutationRepositoryError("conflict");
+				if (
+					await arrLabelWritePending(
+						tx,
+						{
+							id: input.destinationInstanceId,
+							service: input.provider === "sonarr" ? "SONARR" : "RADARR",
+							baseUrl: dest.baseUrl,
+						},
+						input.targetItemId,
+					)
+				)
+					throw new MutationRepositoryError("conflict");
 			}
 			const claimToken = this.token();
 			const timestamp = now(this.clock);
@@ -749,6 +788,82 @@ export class JellyfinMutationRepository {
 		return count
 			? { kind: "applied", status: "sending", sendAttemptCount: input.sendAttemptCount + 1 }
 			: { kind: "superseded" };
+	}
+
+	/** Bind the exact intended tag set to this still-private send token.
+	 * The digest survives restart and Restore without retaining user tags. */
+	async bindJellyfinTagSet(
+		input: Parameters<JellyfinMutationRepository["markSending"]>[0],
+		pending: string,
+		tagSet: string,
+	) {
+		if (!PENDING_JELLYFIN_UNION.test(pending) || !/^[0-9a-f]{64}$/.test(tagSet)) return false;
+		return this.transaction(async (tx) =>
+			this.cas(
+				tx,
+				{
+					...this.identityWhere(input),
+					provider: "jellyfin",
+					status: "sending",
+					claimToken: text(input.claimToken),
+					sendAttemptCount: 1,
+					reconcileAttemptCount: 0,
+					requestStartedAt: { not: null },
+					completedAt: null,
+					intentFingerprint: pending,
+				},
+				{ intentFingerprint: pending.replace(/pending$/, tagSet) },
+			),
+		);
+	}
+
+	/** The token stays private until the final read completes. Only this
+	 * invocation can prove it has not returned authority to the caller yet.
+	 * A crash, lost commit or stale token still goes through normal recovery. */
+	async startIfCurrent(
+		input: Parameters<JellyfinMutationRepository["markSending"]>[0],
+		check: () => Promise<boolean | "target_changed">,
+		onReadFailure?: () => void,
+	): Promise<boolean> {
+		const result = await this.markSending(input);
+		if (result.kind !== "applied") return false;
+		let current: boolean | "target_changed" | undefined;
+		try {
+			current = await check();
+		} catch {
+			// No transport authority escaped this method.
+		}
+		if (current === true) return true;
+		const retired = await this.transaction(async (tx) =>
+			this.cas(
+				tx,
+				{
+					...this.identityWhere(input),
+					claimToken: text(input.claimToken),
+					status: "sending",
+					sendAttemptCount: 1,
+					reconcileAttemptCount: 0,
+					requestStartedAt: { not: null },
+					completedAt: null,
+				},
+				{
+					status: current === undefined ? "failed" : "blocked",
+					reasonCode:
+						current === undefined
+							? "provider_unavailable"
+							: current === "target_changed"
+								? "target_changed"
+								: "rule_changed",
+					sendAttemptCount: 0,
+					requestStartedAt: null,
+					claimToken: null,
+					activeOperationKey: null,
+					completedAt: now(this.clock),
+				},
+			),
+		);
+		if (retired && current === undefined) onReadFailure?.();
+		return false;
 	}
 
 	async completePreSend(input: {
@@ -1501,12 +1616,20 @@ export async function recoverLabelSyncMutationAttempts(
 				const parsedRows = rows.map(validateRecoveryRow);
 				let changed = 0;
 				for (const parsed of parsedRows) {
-					if (parsed.status === "claimed") {
+					// The Jellyfin sender must replace this exact marker under
+					// the same token before reserving or calling the provider.
+					// A bound digest, legacy intent or other provider is uncertain.
+					const beforeBinding =
+						parsed.status === "sending" &&
+						parsed.provider === "jellyfin" &&
+						PENDING_JELLYFIN_UNION.test(parsed.intentFingerprint);
+					if (parsed.status === "claimed" || beforeBinding) {
 						const result = await tx.labelSyncMutationAttempt.updateMany({
 							where: recoveryWhere(parsed),
 							data: {
 								status: "failed",
 								reasonCode: "startup_before_send",
+								...(beforeBinding ? { sendAttemptCount: 0, requestStartedAt: null } : {}),
 								activeOperationKey: null,
 								claimToken: null,
 								completedAt: timestamp,

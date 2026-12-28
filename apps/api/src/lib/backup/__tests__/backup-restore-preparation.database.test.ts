@@ -13,6 +13,8 @@ import { importCommandFingerprint } from "../../arr/manual-import-command.js";
 import { Encryptor } from "../../auth/encryption.js";
 import { hashPassword, verifyPassword } from "../../auth/password.js";
 import { BackupCompatibilityError } from "../../errors.js";
+import { guardedLabelWrite } from "../../label-sync/guarded-label-write.js";
+import { registerLabelSyncMutationAdmission } from "../../label-sync/mutation-admission.js";
 import type { Prisma, PrismaClient } from "../../prisma.js";
 import {
 	importConnectionFingerprint,
@@ -30,6 +32,7 @@ import { encryptBackupData } from "../backup-crypto.js";
 import { exportDatabase, restoreDatabase, restorePreparedDatabase } from "../backup-database.js";
 import { BACKUP_MODEL_DISPOSITIONS } from "../backup-portability.js";
 import { type PreparedRestoreData, prepareRestoreData } from "../backup-restore-preparation.js";
+import { validateBackup } from "../backup-validation.js";
 import type { RestoreRuntimeCommitRequest } from "../restore-runtime-state.js";
 
 const execFileAsync = promisify(execFile);
@@ -1923,6 +1926,105 @@ describe.skipIf(process.env.TEST_DB !== "true")(
 			await rejectUnchanged({ ...prepared });
 			await rejectUnchanged(await prepare(destinationKey, "1.2"));
 			await rejectUnchanged(prepared, "different-installation");
+		});
+		it("preserves unresolved library label writes in a complete backup without restoring send authority", async () => {
+			await copyCurrent();
+			const cipher = sourceEncryptor.encrypt("synthetic-label");
+			const keys = new Map<string, string | null>();
+			const unregister = registerLabelSyncMutationAdmission(source, { isOpen: () => true });
+			try {
+				for (const [provider, service] of [
+					["radarr", "RADARR"],
+					["sonarr", "SONARR"],
+					["plex", "PLEX"],
+				] as const) {
+					const id = `label-${provider}`;
+					const destInstance = await source.serviceInstance.create({
+						data: {
+							id,
+							userId: "owner",
+							service,
+							label: id,
+							baseUrl: `https://${id}.invalid`,
+							encryptedApiKey: cipher.value,
+							encryptionIv: cipher.iv,
+							...(provider === "plex"
+								? {
+										expectedIdentity: "fake-plex",
+										identityKind: "PLEX_MACHINE_IDENTIFIER" as const,
+										identityStatus: "VERIFIED" as const,
+									}
+								: {}),
+						},
+					});
+					const rule = await source.labelSyncRule.create({
+						data: {
+							id,
+							userId: "owner",
+							name: id,
+							sourceService: "radarr",
+							sourceTagName: "tag",
+							sourceInstanceId: "arr",
+							destService: provider,
+							destInstanceId: id,
+							destTagName: "copy",
+						},
+					});
+					await expect(
+						guardedLabelWrite(
+							{
+								prisma: source,
+								rule,
+								destInstance,
+								candidates: [],
+								arrClientFactory: {} as never,
+								encryptor: sourceEncryptor,
+								log: {} as never,
+							},
+							{
+								mediaType: provider === "sonarr" ? "series" : "movie",
+								tmdbId: 7,
+								targetItemId: "71",
+								libraryId: "library",
+							},
+							async () => {
+								throw new Error("lost reply");
+							},
+							async () => false,
+						),
+					).rejects.toThrow("reconciliation");
+					const row = await source.labelSyncMutationAttempt.findFirstOrThrow({
+						where: { ruleId: id },
+					});
+					expect(row).toMatchObject({ status: "unknown", claimToken: null, sendAttemptCount: 1 });
+					keys.set(provider, row.activeOperationKey);
+				}
+			} finally {
+				unregister();
+			}
+			backup.data = await exportDatabase(source, { excludeOperationalHistory: true });
+			expect(backup.data.labelSyncMutationAttempts).toHaveLength(3);
+			validateBackup(JSON.parse(JSON.stringify({ ...backup, version: "1.6" })));
+			const prepared = await prepare(destinationKey, "1.6");
+			expect(prepared.publicationBlockers).toEqual([]);
+			await restorePreparedDatabase(target, prepared, "destination-installation");
+			const held = await target.labelSyncMutationAttempt.findMany();
+			expect(held).toHaveLength(3);
+			for (const item of held) {
+				expect(item).toMatchObject({
+					status: "restored-held",
+					claimToken: null,
+					activeOperationKey: keys.get(item.provider),
+					reasonCode: "restore_uncertain",
+					sendAttemptCount: 1,
+				});
+				expect(JSON.parse(item.restoreEvidence!)).toMatchObject({
+					originalStatus: "unknown",
+					originalSendAttemptCount: 1,
+				});
+			}
+			expect((await exportDatabase(target)).labelSyncMutationAttempts).toHaveLength(3);
+			await rejectUnchanged(prepared);
 		});
 		for (const status of ["claimed", "sending", "unknown"] as const)
 			it(`restores label ${status} as held without importing source worker authority`, async () => {

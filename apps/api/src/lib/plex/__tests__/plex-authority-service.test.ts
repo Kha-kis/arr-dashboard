@@ -240,6 +240,7 @@ async function settle(
 }
 
 async function mutateWithLedgerEvidence(input: {
+	pendingLabel?: boolean;
 	version?: 5 | 6;
 	metadata?: PlexPersistedSelectionObservation["metadata"];
 	reread?: Partial<{
@@ -248,6 +249,9 @@ async function mutateWithLedgerEvidence(input: {
 	}>;
 	ledgerRows?: unknown[];
 	withBinding?: boolean;
+	writeLabel?: Parameters<PlexAuthorityService["mutateMetadataTag"]>[0]["writeLabel"];
+	identity?: string;
+	applied?: boolean;
 	realRepositoryRace?: {
 		boundary: "settlement" | "final mutation";
 		lastAttemptResult: string;
@@ -420,6 +424,7 @@ async function mutateWithLedgerEvidence(input: {
 					];
 				}),
 			},
+			labelSyncMutationAttempt: { count: vi.fn(async () => (input.pendingLabel ? 1 : 0)) },
 			plexGenerationTarget,
 			plexCache,
 		} as never,
@@ -443,6 +448,10 @@ async function mutateWithLedgerEvidence(input: {
 				getHistory: vi.fn().mockResolvedValue([]),
 				verifyHistorySnapshot: vi.fn().mockResolvedValue(undefined),
 				getOnDeck: vi.fn().mockResolvedValue([]),
+				getIdentity: vi
+					.fn()
+					.mockResolvedValue({ machineIdentifier: input.identity ?? "plex-machine-a" }),
+				hasMetadataLabel: vi.fn().mockResolvedValue(input.applied ?? false),
 				updateMetadataTags,
 			}) as never,
 	});
@@ -451,6 +460,7 @@ async function mutateWithLedgerEvidence(input: {
 		"freshRows",
 	).mockResolvedValue([targetRow]);
 	const result = await service.mutateMetadataTag({
+		writeLabel: input.writeLabel,
 		userId: "user-1",
 		instanceId: "plex-1",
 		target: { mediaType: "movie", tmdbId: 1 },
@@ -2560,6 +2570,38 @@ describe("PlexAuthorityService settlement window", () => {
 		expect(updateMetadataTags).not.toHaveBeenCalled();
 	});
 
+	it.each(["present", "absent", "wrong-machine"] as const)(
+		"uses fresh Plex label evidence for %s",
+		async (variant) => {
+			const events: string[] = [];
+			const { result, updateMetadataTags } = await mutateWithLedgerEvidence({
+				version: 6,
+				withBinding: true,
+				identity: variant === "wrong-machine" ? "different" : "plex-machine-a",
+				applied: variant === "present",
+				writeLabel: async (send, observe) => {
+					if (variant === "wrong-machine") {
+						await expect(observe()).rejects.toThrow("authority changed");
+						await expect(send()).rejects.toThrow("authority changed");
+						events.push("refused");
+						return;
+					}
+					if (await observe()) {
+						events.push("present");
+						return;
+					}
+					events.push("write");
+					await send();
+				},
+			});
+			expect(result).toMatchObject({ ok: true });
+			expect(events).toEqual([
+				variant === "present" ? "present" : variant === "absent" ? "write" : "refused",
+			]);
+			expect(updateMetadataTags).toHaveBeenCalledTimes(variant === "absent" ? 1 : 0);
+		},
+	);
+
 	it("verifies the selected target ledger before allowing a complete V6 mutation", async () => {
 		const { result, updateMetadataTags, plexGenerationTarget } = await mutateWithLedgerEvidence({
 			version: 6,
@@ -2625,4 +2667,14 @@ describe("PlexAuthorityService settlement window", () => {
 			vi.useRealTimers();
 		}
 	});
+});
+
+it("refuses a manual label edit while Label Sync has an unresolved delivery", async () => {
+	const { result, updateMetadataTags } = await mutateWithLedgerEvidence({
+		version: 6,
+		withBinding: true,
+		pendingLabel: true,
+	});
+	expect(result.ok).toBe(false);
+	expect(updateMetadataTags).not.toHaveBeenCalled();
 });

@@ -257,6 +257,7 @@ describe("processWebhook", () => {
 	it("test event returns status 'test' without invoking *arr API", async () => {
 		const arrClientFactory = { create: vi.fn() };
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn() },
 		};
 
@@ -298,9 +299,36 @@ describe("processWebhook", () => {
 		expect(result.message).toMatch(/Instance is SONARR but webhook payload is for movie/i);
 	});
 
+	it("leaves a webhook target with an unresolved send untouched", async () => {
+		const arrClient = makeArrClient();
+		const prisma = {
+			labelSyncMutationAttempt: {
+				findMany: vi.fn(async () => [{ destinationInstanceId: makeInstance().id }]),
+			},
+			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
+		};
+		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
+
+		const result = await processWebhook({
+			deps: {
+				prisma: prisma as never,
+				arrClientFactory: arrClientFactory as never,
+				encryptor: {} as never,
+				log,
+			},
+			user: makeUser(),
+			instance: makeInstance(),
+			payload: { eventType: "Download", movie: { id: 100 } },
+		});
+
+		expect(result.status).toBe("ignored");
+		expect(arrClient.movie.update).not.toHaveBeenCalled();
+		expect(arrClient.tag.create).not.toHaveBeenCalled();
+	});
 	it("happy path: matched rule applies tag via movie.update", async () => {
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
 		};
 		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
@@ -328,6 +356,7 @@ describe("processWebhook", () => {
 	it("idempotent: item already has the tag → no update call, still status ok", async () => {
 		const arrClient = makeArrClient({ tags: [7] });
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
 		};
 		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
@@ -351,6 +380,7 @@ describe("processWebhook", () => {
 	it("merges new tag with existing item tags", async () => {
 		const arrClient = makeArrClient({ tags: [3, 5] });
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
 		};
 		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
@@ -379,6 +409,7 @@ describe("processWebhook", () => {
 			.mockResolvedValueOnce(makeArrItem({ monitored: true }))
 			.mockResolvedValueOnce(makeArrItem({ monitored: false }));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi
 					.fn()
@@ -409,6 +440,7 @@ describe("processWebhook", () => {
 			.mockResolvedValueOnce(makeArrItem({ ratings: { tmdb: { value: 4.2 } } }))
 			.mockResolvedValueOnce(makeArrItem({ ratings: { tmdb: { value: 8.2 } } }));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi.fn().mockResolvedValue([
 					makeRule({
@@ -441,6 +473,7 @@ describe("processWebhook", () => {
 			.mockResolvedValueOnce(makeArrItem({ tags: [3] }))
 			.mockResolvedValueOnce(makeArrItem({ tags: [3, 5] }));
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
 		};
 
@@ -466,6 +499,7 @@ describe("processWebhook", () => {
 		evalState.reason = null;
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([makeRule()]) },
 		};
 		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
@@ -497,6 +531,7 @@ describe("processWebhook", () => {
 	] as const)("%s webhook with state %s applies=%s", async (ruleType, monitored, shouldApply) => {
 		const arrClient = makeArrClient({ monitored });
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi.fn().mockResolvedValue([makeRule({ ruleType, parameters: "{}" })]),
 			},
@@ -520,6 +555,7 @@ describe("processWebhook", () => {
 		evalState.failedSources = new Set(["plex"]);
 		const arrClient = makeArrClient();
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi.fn().mockResolvedValue([
 					makeRule({
@@ -553,6 +589,7 @@ describe("processWebhook", () => {
 			instanceFilter: JSON.stringify(["different-instance"]),
 		});
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: { findMany: vi.fn().mockResolvedValue([ruleScopedElsewhere]) },
 		};
 		const arrClientFactory = { create: vi.fn().mockReturnValue(arrClient) };
@@ -583,6 +620,7 @@ describe("processWebhook", () => {
 				{ id: 8, label: "kids" },
 			]);
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi
 					.fn()
@@ -642,6 +680,7 @@ describe("processWebhook", () => {
 				{ id: 8, label: "kids" },
 			]);
 		const prisma = {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			autoTagRule: {
 				findMany: vi
 					.fn()

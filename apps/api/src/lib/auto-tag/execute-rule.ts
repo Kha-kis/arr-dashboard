@@ -16,6 +16,7 @@ import { ArrError } from "arr-sdk";
 import type { FastifyBaseLogger } from "fastify";
 import type { ArrClient, ArrClientFactory } from "../arr/client-factory.js";
 import type { Encryptor } from "../auth/encryption.js";
+import { arrLabelWritePending } from "../label-sync/label-target-fence.js";
 import { triggerLabelSyncForItem } from "../label-sync/trigger-for-item.js";
 import { buildEvalContextWithHealth } from "../library-cleanup/cleanup-executor.js";
 import type { RuleEvaluationState } from "../library-cleanup/rule-evaluators.js";
@@ -33,8 +34,8 @@ import {
 	evaluateAutoTagConditionState,
 	loadLiveArrItemForAutoTag,
 } from "./live-file-evidence.js";
-import { acquireAutoTagTargetLock } from "./target-lock.js";
 import { AutoTagAuthorityChangedError, isCurrentAutoTagTarget } from "./target-authorization.js";
+import { acquireAutoTagTargetLock, ensureAutoTag } from "./target-lock.js";
 
 export interface AutoTagRuleInput {
 	id: string;
@@ -371,6 +372,8 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 	for (const { item } of matched) {
 		const releaseTarget = await acquireAutoTagTargetLock(instance, item.arrItemId);
 		try {
+			if (await arrLabelWritePending(prisma, instance, item.arrItemId))
+				throw new AutoTagAuthorityChangedError();
 			if (item.itemType !== "movie" && item.itemType !== "series") {
 				throw new Error("Auto-tag target is not a Radarr movie or Sonarr series");
 			}
@@ -454,7 +457,9 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 					throw new AutoTagAuthorityChangedError();
 			};
 			// The callback runs after the remote tag listing, immediately before creation.
-			tagId ??= await ensureTag(
+			tagId ??= await ensureAutoTag(
+				prisma,
+				instance,
 				arrClient,
 				rule.tagName,
 				usesWriteEvidence ? assertNativeAuthority : undefined,
@@ -607,20 +612,6 @@ function extractTagIds(parsed: unknown): number[] {
 	const tags = (parsed as { tags?: unknown }).tags;
 	if (!Array.isArray(tags)) return [];
 	return tags.filter((t): t is number => typeof t === "number");
-}
-
-async function ensureTag(
-	client: ArrClient,
-	label: string,
-	beforeCreate?: () => Promise<void>,
-): Promise<number> {
-	const tags = (await client.tag.getAll()) as Array<{ id: number; label: string }>;
-	const existing = tags.find((t) => t.label === label);
-	if (existing) return existing.id;
-	await beforeCreate?.();
-	// biome-ignore lint/suspicious/noExplicitAny: SDK Tag union typing requires the cast
-	const created = (await (client.tag as any).create({ label })) as { id: number; label: string };
-	return created.id;
 }
 
 function collectListIdentifiersFromRule(

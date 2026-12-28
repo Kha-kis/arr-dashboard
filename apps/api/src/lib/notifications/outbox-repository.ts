@@ -298,6 +298,7 @@ export function createNotificationOutboxRepository(
 	}
 	async function admit(
 		input: NotificationOutboxAdmission,
+		publication?: { tx: Prisma.TransactionClient; publicationId: string },
 	): Promise<{ created: boolean; eventId: string }> {
 		let snapshot: {
 			payload: z.infer<typeof payloadSchema>;
@@ -349,7 +350,7 @@ export function createNotificationOutboxRepository(
 					? new Date(acceptedAt.getTime() + snapshot.policy.windowSeconds * 1000)
 					: acceptedAt;
 		const contentFingerprint = dedup(snapshot.payload);
-		return transaction(async (tx) => {
+		const insert = async (tx: Prisma.TransactionClient) => {
 			// Lock the existing owner without mutating its @updatedAt business timestamp.
 			if (
 				(await tx.$executeRaw(Prisma.sql`UPDATE "User" SET "id" = "id" WHERE "id" = ${userId}`)) !==
@@ -363,16 +364,29 @@ export function createNotificationOutboxRepository(
 				control.phase !== "running"
 			)
 				throw new NotificationOutboxError("binding-unavailable");
+			// A Library publication supplies its stable event id. Preserve the
+			// normal content fingerprint and envelope for Backup and Restore.
 			const existing = await tx.notificationOutboxEvent.findFirst({
-				where: {
-					userId,
-					dedupFingerprint: contentFingerprint,
-					acceptedAt: { gt: new Date(acceptedAt.getTime() - 60_000) },
-				},
+				where: publication
+					? { userId, id: publication.publicationId }
+					: {
+							userId,
+							dedupFingerprint: contentFingerprint,
+							acceptedAt: { gt: new Date(acceptedAt.getTime() - 60_000) },
+						},
 				orderBy: [{ acceptedAt: "desc" }, { id: "desc" }],
 			});
 			if (existing) {
 				await readStored(tx, existing);
+				if (publication) {
+					if (
+						existing.destinationInstallationId !== control.destinationInstallationId ||
+						existing.restoreCommitId !== control.lastCommittedRestoreId
+					)
+						throw new NotificationOutboxError("binding-unavailable");
+					if (existing.dedupFingerprint !== contentFingerprint)
+						throw new NotificationOutboxError("payload-unavailable");
+				}
 				return { created: false, eventId: existing.id };
 			}
 			for (const recipient of snapshot.recipients) {
@@ -393,7 +407,7 @@ export function createNotificationOutboxRepository(
 				)
 					throw new NotificationOutboxError("recipient-unavailable");
 			}
-			const eventId = randomUUID();
+			const eventId = publication?.publicationId ?? randomUUID();
 			const envelope: z.infer<typeof envelopeSchema> = {
 				purpose: "arr-dashboard:notification-outbox-event",
 				version: 1,
@@ -437,7 +451,19 @@ export function createNotificationOutboxRepository(
 					},
 				});
 			return { created: true, eventId };
-		});
+		};
+		if (!publication) return transaction(insert);
+		// The library publisher already owns one serializable write. Never
+		// open a nested transaction or independently retry a piece of it.
+		if (
+			snapshot.payload.eventType !== "LIBRARY_NEW_CONTENT" ||
+			!z.string().uuid().safeParse(publication.publicationId).success
+		)
+			throw new NotificationOutboxError("payload-unavailable");
+		await assertRestoreRuntimeOperation(runtime);
+		const accepted = await insert(publication.tx);
+		await assertRestoreRuntimeOperation(runtime);
+		return accepted;
 	}
 	async function readEvent(eventId: string): Promise<NotificationOutboxWork | null> {
 		return transaction(async (tx) => {

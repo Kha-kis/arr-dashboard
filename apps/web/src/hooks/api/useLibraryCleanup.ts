@@ -17,11 +17,14 @@ import { libraryCleanupKeys } from "../../lib/query-keys";
 // Queries
 // ============================================================================
 
-export function useCleanupFieldOptions() {
+export function useCleanupFieldOptions(enabled = true) {
 	return useQuery({
 		queryKey: libraryCleanupKeys.fieldOptions,
 		queryFn: () => libraryCleanupApi.getFieldOptions(),
-		staleTime: 5 * 60 * 1000, // 5 min — field options change infrequently
+		enabled,
+		staleTime: 0,
+		refetchOnMount: "always",
+		refetchInterval: 5 * 60 * 1000,
 	});
 }
 

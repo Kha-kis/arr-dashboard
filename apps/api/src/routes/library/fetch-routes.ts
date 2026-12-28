@@ -51,6 +51,19 @@ import { getLibrarySyncScheduler } from "../../lib/library-sync/index.js";
 import { Prisma, type LibraryItemType as PrismaLibraryItemType } from "../../lib/prisma.js";
 import { validateRequest } from "../../lib/utils/validate.js";
 
+/** Older by-TMDB rows can be sparse. Keep their public shape and remove private sync state. */
+function publicLibraryItem(value: string): LibraryItem {
+	const item = JSON.parse(value) as LibraryItem & {
+		_arrDashboardLabels?: unknown;
+		_arrDashboardEvidence?: unknown;
+		_arrDashboardSource?: unknown;
+	};
+	delete item._arrDashboardLabels;
+	delete item._arrDashboardEvidence;
+	delete item._arrDashboardSource;
+	return item;
+}
+
 /**
  * Register data fetching routes for library
  * - GET /library - Fetch library items from cache with pagination
@@ -66,20 +79,49 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 			const query = validateRequest(libraryQuerySchema, request.query ?? {});
 			const userId = request.currentUser!.id;
 			const initialView = await readLibraryQuiView(prisma, userId);
-			const queryView = async (view: LibraryQuiView) => {
-				const parsed = effectiveLibraryQuery(query, view);
-
-				// Get user's instances to filter cache by
-				const userInstances = await prisma.serviceInstance.findMany({
-					where: {
-						userId,
-						enabled: true,
-						service: { in: [...LIBRARY_SERVICES_UPPER] },
+			const readScope = async () => {
+				const enabled = await prisma.serviceInstance.findMany({
+					where: { userId, enabled: true, service: { in: [...LIBRARY_SERVICES_UPPER] } },
+					select: {
+						id: true,
+						service: true,
+						connectionGeneration: true,
+						identityGeneration: true,
+						librarySyncStatus: {
+							select: { lastFullSync: true, itemCount: true, updatedAt: true, lastError: true },
+						},
 					},
-					select: { id: true },
+					orderBy: { id: "asc" },
 				});
-
+				if (query.instanceId && !enabled.some((row) => row.id === query.instanceId)) return null;
+				return enabled.filter(
+					(row) =>
+						(!query.instanceId || row.id === query.instanceId) &&
+						(!query.service || row.service.toLowerCase() === query.service),
+				);
+			};
+			const queryPage = async (
+				view: LibraryQuiView,
+				userInstances: NonNullable<Awaited<ReturnType<typeof readScope>>>,
+			) => {
+				const parsed = effectiveLibraryQuery(query, view);
 				const userInstanceIds = userInstances.map((i) => i.id);
+				const scheduler = getLibrarySyncScheduler();
+				const sources = userInstances.map(({ id, librarySyncStatus: status }) => ({
+					instanceId: id,
+					lastSync: status?.lastFullSync?.toISOString() ?? null,
+					syncInProgress: scheduler.isInstanceSyncing(id),
+					state: !status?.lastFullSync
+						? ("unavailable" as const)
+						: status.lastError
+							? ("historical" as const)
+							: ("current" as const),
+				}));
+				const lastSync =
+					sources.length && sources.every((source) => source.lastSync)
+						? (sources.map((source) => source.lastSync!).sort()[0] ?? null)
+						: null;
+				const syncInProgress = sources.some((source) => source.syncInProgress);
 
 				if (userInstanceIds.length === 0) {
 					// No instances configured
@@ -115,35 +157,10 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 					where: { instanceId: { in: userInstanceIds } },
 				});
 
-				// If no cached items, trigger background sync for all instances
 				if (cachedCount === 0) {
-					const emptyStatuses = await prisma.librarySyncStatus.findMany({
-						where: { instanceId: { in: userInstanceIds } },
-						select: {
-							instanceId: true,
-							lastFullSync: true,
-							itemCount: true,
-						},
-					});
-					const completedEmpty =
-						emptyStatuses.length === userInstanceIds.length &&
-						emptyStatuses.every((status) => status.lastFullSync !== null && status.itemCount === 0);
-					const scheduler = getLibrarySyncScheduler();
-					if (!completedEmpty) {
-						request.log.info("No cached library items found, triggering initial sync");
-						for (const instance of userInstances) {
-							scheduler.triggerSync(instance.id).catch((err) => {
-								request.log.error({ err, instanceId: instance.id }, "Failed to trigger sync");
-							});
-						}
-					}
-					const lastEmptySync = completedEmpty
-						? emptyStatuses
-								.map((status) => status.lastFullSync)
-								.filter((date): date is Date => date !== null)
-								.sort((a, b) => b.getTime() - a.getTime())[0]
-						: null;
-
+					const completedEmpty = userInstances.every(
+						({ librarySyncStatus: s }) => !!s?.lastFullSync && s.itemCount === 0,
+					);
 					// Return empty response - frontend will show loading state
 					return paginatedLibraryResponseSchema.parse({
 						quiObservationStatus: libraryQuiStatus(view),
@@ -171,10 +188,9 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 						},
 						syncStatus: {
 							isCached: completedEmpty,
-							lastSync: lastEmptySync?.toISOString() ?? null,
-							syncInProgress: userInstances.some((instance) =>
-								scheduler.isInstanceSyncing(instance.id),
-							),
+							lastSync: completedEmpty ? lastSync : null,
+							sources,
+							syncInProgress,
 							totalCachedItems: 0,
 						},
 					});
@@ -184,15 +200,6 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 				const where: Prisma.LibraryCacheWhereInput = {
 					instanceId: { in: userInstanceIds },
 				};
-
-				// Instance filter
-				if (parsed.instanceId) {
-					// Verify user owns this instance
-					if (!userInstanceIds.includes(parsed.instanceId)) {
-						return reply.status(403).send({ error: "Instance not found" });
-					}
-					where.instanceId = parsed.instanceId;
-				}
 
 				// Service filter (sonarr = series, radarr = movie, lidarr = artist, readarr = author)
 				if (parsed.service) {
@@ -260,7 +267,7 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 				// Parse JSON data back to LibraryItem, injecting cache-only fields
 				const items: LibraryItem[] = cachedItems.map((item) => {
 					try {
-						const parsed = JSON.parse(item.data) as LibraryItem;
+						const parsed = publicLibraryItem(item.data);
 						parsed.poster = libraryPosterUrl(item, parsed.poster);
 						parsed.cutoffUnmet = item.cutoffUnmet;
 						// qui torrent state (Phase 2.1) — surface the cached column on each
@@ -306,24 +313,6 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 					}
 				});
 
-				// Get sync status
-				const syncStatuses = await prisma.librarySyncStatus.findMany({
-					where: { instanceId: { in: userInstanceIds } },
-					select: {
-						lastFullSync: true,
-					},
-				});
-
-				const mostRecentSync = syncStatuses
-					.map((s) => s.lastFullSync)
-					.filter((d): d is Date => d !== null)
-					.sort((a, b) => b.getTime() - a.getTime())[0];
-
-				const scheduler = getLibrarySyncScheduler();
-				const anySyncInProgress = userInstanceIds.some((instanceId) =>
-					scheduler.isInstanceSyncing(instanceId),
-				);
-
 				const torrentStateCounts = await libraryQuiCounts(prisma, whereWithoutTorrentState, view);
 
 				const response: PaginatedLibraryResponse = {
@@ -351,8 +340,9 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 					},
 					syncStatus: {
 						isCached: true,
-						lastSync: mostRecentSync?.toISOString() ?? null,
-						syncInProgress: anySyncInProgress,
+						lastSync,
+						sources,
+						syncInProgress,
 						totalCachedItems: totalItems,
 					},
 					torrentStateCounts,
@@ -360,17 +350,42 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 
 				return paginatedLibraryResponseSchema.parse(response);
 			};
-			const response = await queryView(initialView);
-			if (reply.sent) return response;
-			if (
-				initialView.status === "available" &&
-				!sameLibraryQuiView(initialView, await readLibraryQuiView(prisma, userId))
-			) {
-				// Discard all projected values, counts and qUI query semantics once.
-				// The base fallback carries no qUI authority and needs no retry loop.
-				return queryView(unavailableLibraryQuiView());
+			// Optimistic snapshot. Every publish changes the same status version
+			// in its write transaction. Discard a crossed page, including counts.
+			let view = initialView;
+			let scope = await readScope();
+			for (let attempt = 0; attempt < 2; attempt++) {
+				if (!scope) return reply.status(403).send({ error: "Instance not found" });
+				const response = await queryPage(view, scope);
+				const verified = await readScope();
+				const changed = JSON.stringify(verified) !== JSON.stringify(scope);
+				const lostQui =
+					view.status === "available" &&
+					!sameLibraryQuiView(view, await readLibraryQuiView(prisma, userId));
+				if (lostQui) view = unavailableLibraryQuiView();
+				if (changed || lostQui) {
+					scope = verified;
+					continue;
+				}
+				// Only request initial work for sources without a complete snapshot.
+				// Never start a producer from a discarded page or a foreign filter.
+				if (response.syncStatus?.isCached === false) {
+					const scheduler = getLibrarySyncScheduler();
+					for (const instance of scope) {
+						if (
+							instance.librarySyncStatus?.lastFullSync &&
+							instance.librarySyncStatus.itemCount === 0
+						)
+							continue;
+						if (scheduler.isInstanceSyncing(instance.id)) continue;
+						scheduler.triggerSync(instance.id).catch((err) => {
+							request.log.error({ err, instanceId: instance.id }, "Failed to trigger sync");
+						});
+					}
+				}
+				return response;
 			}
-			return response;
+			return reply.status(503).send({ error: "Library changed during this request" });
 		}),
 	);
 
@@ -416,7 +431,8 @@ export const registerFetchRoutes: FastifyPluginCallback = (app, _opts, done) => 
 			return reply.status(404).send({ error: "Item not found" });
 		}
 
-		const item = JSON.parse(rows[0].data) as LibraryItem;
+		// Apply the same public projection as the paginated route. Never expose the private action cursor.
+		const item = publicLibraryItem(rows[0].data);
 		item.poster = libraryPosterUrl(rows[0], item.poster);
 		return reply.send({ item });
 	});

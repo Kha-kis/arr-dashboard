@@ -810,6 +810,7 @@ function makeSonarrDeps(options: SonarrTestOptions = {}) {
 	};
 	const deps: CleanupExecutorDeps = {
 		prisma: {
+			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			cacheRefreshStatus: {
 				findMany: vi.fn(async ({ where }: { where: { cacheType: string } }) => [
 					where.cacheType === "plex" ? mainStatus : episodeStatus,

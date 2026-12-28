@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { chmod, mkdtemp, open, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { NotificationDispatcher } from "../../notifications/notification-dispatc
 import { createNotificationOutboxRepository } from "../../notifications/outbox-repository.js";
 import type { NotificationOutboxPolicy } from "../../notifications/outbox-types.js";
 import { createNotificationOutboxWorker } from "../../notifications/outbox-worker.js";
+import { withSqliteTransactionWriteIntent } from "../../sqlite-transaction-intent.js";
 import {
 	decryptBackupData,
 	type EncryptedBackupEnvelope,
@@ -26,7 +28,10 @@ import {
 	getRestoreRuntimeReplacementClientContext,
 	withRestoreRuntimeReplacement,
 } from "../restore-runtime-admission.js";
-import { createRuntimeReplacementPrismaClient } from "../restore-runtime-client.js";
+import {
+	createRuntimeReplacementPrismaClient,
+	withIsolatedRuntimePrismaTransaction,
+} from "../restore-runtime-client.js";
 import { readRestoreRuntimeControl } from "../restore-runtime-repository.js";
 
 type Fixture = Awaited<ReturnType<typeof createNotificationOutboxNativeFixture>>;
@@ -1021,6 +1026,100 @@ describe("notification backup on actual owned native storage", () => {
 			expect(() => validateBackup(backup(removed))).not.toThrow();
 		});
 	}, 15_000);
+
+	it("preserves the library publication receipt and quarantines its pending delivery on a different installation", async () => {
+		const fixture = await boot();
+		await fixture.run(async () => {
+			const { channelId, userId, prisma } = fixture;
+			await prisma.notificationSubscription.create({
+				data: { channelId, eventType: "LIBRARY_NEW_CONTENT" },
+			});
+			const publicationId = randomUUID();
+			const id = randomUUID();
+			const credentials = fixture.encryptor.encrypt("synthetic-test-key");
+			await prisma.serviceInstance.create({
+				data: {
+					id,
+					userId,
+					label: "Test",
+					service: "SONARR",
+					baseUrl: "https://example.invalid",
+					encryptedApiKey: credentials.value,
+					encryptionIv: credentials.iv,
+				},
+			});
+			await prisma.librarySyncStatus.create({
+				data: { instanceId: id, lastFullSync: new Date(), itemCount: 1, pollingEnabled: false },
+			});
+			await withSqliteTransactionWriteIntent(() =>
+				withIsolatedRuntimePrismaTransaction(
+					prisma,
+					async (tx) => {
+						await tx.libraryCache.create({
+							data: {
+								instanceId: id,
+								itemType: "series",
+								arrItemId: 1,
+								title: "Synthetic",
+								data: JSON.stringify({
+									_arrDashboardLabels: { pending: { id: "private-change-marker" } },
+								}),
+							},
+						});
+						const admitted = await fixture.repository().admit(
+							{
+								payload: {
+									eventType: "LIBRARY_NEW_CONTENT",
+									title: "Synthetic download",
+									body: "A test item",
+								},
+								recipients: [
+									{
+										channelId,
+										channelType: "DISCORD",
+										subscriptionEventType: "LIBRARY_NEW_CONTENT",
+									},
+								],
+								policy: { stage: "ready" },
+							},
+							{ tx, publicationId },
+						);
+						expect(admitted).toEqual({ created: true, eventId: publicationId });
+					},
+					{ isolationLevel: "Serializable" },
+				),
+			);
+			const exported = await exportDatabase(prisma, { excludeOperationalHistory: true });
+			expect(JSON.stringify(exported)).not.toContain("private-change-marker");
+			const destination = new Encryptor("a".repeat(64));
+			const prepared = await prepare(exported, destination, "separate-library", "1.6");
+			expect(prepared.records.librarySyncSettings).toEqual([
+				expect.objectContaining({ instanceId: id, pollingEnabled: false }),
+			]);
+			expect(prepared.records.librarySyncSettings?.[0]).not.toHaveProperty("lastFullSync");
+			expect(prepared.records.notificationOutboxDeliveries).toEqual([
+				expect.objectContaining({
+					eventId: publicationId,
+					state: "canceled",
+					outcomeCategory: "restored-not-replayed",
+				}),
+			]);
+			const events = prepared.records.notificationOutboxEvents as Record<string, unknown>[];
+			expect(events).toEqual([expect.objectContaining({ id: publicationId })]);
+			const decrypted = destination.decrypt({
+				value: events[0]!.encryptedPayload as string,
+				iv: events[0]!.payloadIv as string,
+			});
+			expect(JSON.parse(decrypted)).toMatchObject({
+				eventId: publicationId,
+				userId,
+				payload: { eventType: "LIBRARY_NEW_CONTENT" },
+			});
+			expect(
+				await prisma.notificationOutboxDelivery.findFirst({ where: { eventId: publicationId } }),
+			).toMatchObject({ state: "ready" });
+		});
+	}, 30000);
 
 	it("authenticates and rekeys all payloads while quarantining imported unfinished work", async () => {
 		const fixture = await boot();

@@ -87,13 +87,12 @@ export async function* streamLibraryItems(
 	});
 	const headerWaitMs = Math.max(0, Date.now() - startedAt);
 
-	if (!response.ok) {
-		// Surface the body for diagnostic logging — bounded to first 512 chars
-		// so we never log entire error pages.
-		const preview = (await response.text().catch(() => "")).slice(0, 512);
-		throw new Error(
-			`streamLibraryItems: HTTP ${response.status} ${response.statusText} from ${path} — ${preview}`,
-		);
+	// A proxy can return a valid sub-array with a partial status or range.
+	// It must not authorize deleting every item outside that slice.
+	if (response.status !== 200 || response.headers.has("content-range")) {
+		await response.body?.cancel().catch(() => {});
+		if (!response.ok) throw new Error(`streamLibraryItems: HTTP ${response.status} from ${path}`);
+		throw new Error(`streamLibraryItems: partial inventory from ${path}`);
 	}
 
 	if (!response.body) {
@@ -124,8 +123,7 @@ export async function* streamLibraryItems(
 	parser.onValue = ({ value }) => {
 		// Every direct array member must be a record. Skipping a malformed
 		// member could make a partial inventory look complete to the cache
-		// pruner. Let already committed batches stand, but fail the stream so
-		// the sync cannot prune unseen rows.
+		// pruner. Fail collection before publishing any staged rows.
 		if (value !== null && typeof value === "object" && !Array.isArray(value)) {
 			queue.push(value as Record<string, unknown>);
 			itemCount++;
@@ -169,6 +167,7 @@ export async function* streamLibraryItems(
 			parser.end();
 		}
 		if (parserError) throw parserError;
+		if (!rootTokenSeen) throw new Error("streamLibraryItems: missing inventory document");
 		while (queue.length > 0) {
 			const item = queue.shift();
 			if (item) yield item;

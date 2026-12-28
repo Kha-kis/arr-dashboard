@@ -35,6 +35,7 @@ import {
 	readOwnedJellyfinObservation,
 	readOwnedJellyfinObservationInTransaction,
 } from "../jellyfin/jellyfin-evidence-repository.js";
+import { arrLabelWritePending } from "../label-sync/label-target-fence.js";
 import { buildLibraryItem } from "../library/library-item-builder.js";
 import { isMonitoringResourceForTarget } from "../library/monitoring-confirmation.js";
 import {
@@ -5741,6 +5742,7 @@ async function executeQueuedCleanupItemsCore(
 					}
 				} else if (action === "unmonitor") {
 					const observation = await unmonitorInArr(
+						prisma,
 						arrClientFactory,
 						mutationInstance,
 						approval.arrItemId,
@@ -9414,6 +9416,7 @@ export async function executeDirectRemoval(
 					plan: safetyPlan!,
 				});
 				const observation = await unmonitorInArr(
+					prisma,
 					arrClientFactory,
 					mutationInstance,
 					item.cacheItem.arrItemId,
@@ -10815,6 +10818,7 @@ async function deleteFromArr(
  * Sets monitored=false on the movie/series.
  */
 async function unmonitorInArr(
+	prisma: CleanupExecutorDeps["prisma"],
 	arrClientFactory: CleanupExecutorDeps["arrClientFactory"],
 	instance: ServiceInstance,
 	arrItemId: number,
@@ -10830,6 +10834,8 @@ async function unmonitorInArr(
 			? await acquireArrItemWriteLock(instance, arrItemId)
 			: undefined;
 	try {
+		if (releaseTarget && (await arrLabelWritePending(prisma, instance, arrItemId)))
+			throw new Error("Unresolved label change on the monitoring target");
 		const client = arrClientFactory.create(instance);
 
 		switch (instance.service) {

@@ -19,12 +19,13 @@
 import type { LabelSyncService } from "@arr/shared";
 import type { FastifyBaseLogger } from "fastify";
 import type { ArrClientFactory } from "../arr/client-factory.js";
+import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import type { Encryptor } from "../auth/encryption.js";
 import type { PrismaClient } from "../prisma.js";
 import { getLabelSyncDestinationMutationCapability } from "./destination-capability.js";
 import { isLabelSyncMutationAdmitted } from "./mutation-admission.js";
 import { DEST_WRITERS, SOURCE_READERS } from "./strategy-registry.js";
-import type { MatchCandidate } from "./strategy-types.js";
+import type { LibraryLabelDelivery, MatchCandidate } from "./strategy-types.js";
 
 export interface LabelSyncRuleInput {
 	id: string;
@@ -50,6 +51,8 @@ export interface LabelSyncRunResult {
 }
 
 interface ExecuteOpts {
+	eligible?: () => Promise<boolean>;
+	delivery?: LibraryLabelDelivery;
 	rule: LabelSyncRuleInput;
 	prisma: PrismaClient;
 	arrClientFactory: ArrClientFactory;
@@ -202,8 +205,33 @@ export async function executeLabelSyncRule(opts: ExecuteOpts): Promise<LabelSync
 		};
 	}
 
+	// Search results belong to the connections that produced them. A manual
+	// or scheduled run has no Library cursor, but still needs the same check.
+	const sources = new Map(sourceInstances.map((instance) => [instance.id, instance]));
+	const eligible = async () => {
+		const current = await prisma.serviceInstance.findMany({ where: sourceInstanceWhere });
+		if (
+			current.length !== sources.size ||
+			!current.every((instance) => {
+				const before = sources.get(instance.id);
+				return (
+					before &&
+					before.connectionGeneration === instance.connectionGeneration &&
+					before.identityGeneration === instance.identityGeneration &&
+					before.expectedIdentity === instance.expectedIdentity &&
+					before.identityStatus === instance.identityStatus &&
+					createArrServiceFingerprint(before) === createArrServiceFingerprint(instance)
+				);
+			})
+		)
+			return false;
+		return !opts.eligible || (await opts.eligible());
+	};
+
 	// Pass 2: destination-side writes
 	const writeResult = await destWriter.applyLabels({
+		delivery: opts.delivery,
+		eligible,
 		rule,
 		destInstance,
 		candidates: candidatesForWriter,

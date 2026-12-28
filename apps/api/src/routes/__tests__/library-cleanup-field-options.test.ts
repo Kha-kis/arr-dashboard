@@ -223,7 +223,7 @@ beforeEach(async () => {
 		serviceInstance: { findMany: serviceInstanceFindMany },
 		cacheRefreshStatus: { findMany: cacheRefreshStatusFindMany },
 		plexGenerationTarget: { findMany: plexGenerationTargetFindMany },
-		libraryCache: { findMany: libraryCacheFindMany },
+		libraryCache: { findMany: libraryCacheFindMany, groupBy: vi.fn().mockResolvedValue([]) },
 		plexCache: { findMany: plexCacheFindMany },
 		jellyfinCache: { findMany: jellyfinCacheFindMany },
 		tautulliCache: { findMany: tautulliCacheFindMany },
@@ -602,6 +602,99 @@ describe("GET /library-cleanup/field-options — cursor pagination (issue #427)"
 			collections: true,
 			labels: true,
 		});
+		// A warm answer must stop naming users and libraries immediately
+		// after the owner removes the service, even before the TTL expires.
+		serviceInstanceFindMany.mockResolvedValue([]);
+		cacheRefreshStatusFindMany.mockResolvedValue([]);
+		plexCacheFindMany.mockResolvedValue([]);
+		plexGenerationTargetFindMany.mockResolvedValue([]);
+		const removed = await inject("GET", "/library-cleanup/field-options");
+		expect(removed.statusCode).toBe(200);
+		expect(removed.json()).toMatchObject({
+			hasPlex: false,
+			plexUsers: [],
+			plexLibraries: [],
+			hasTautulliPositiveWatchCount: false,
+		});
+		expect(removed.json().plexEvidence?.authority).not.toBe("authoritative");
+	});
+
+	it("replaces cached codec choices as soon as a new inventory is visible", async () => {
+		serviceInstanceFindMany.mockImplementation(({ where }) =>
+			Promise.resolve(
+				where.service?.in?.includes("SONARR")
+					? [
+							{
+								id: SONARR_INSTANCE_ID,
+								baseUrl: "http://sonarr",
+								service: "SONARR",
+								label: "Sonarr",
+							},
+						]
+					: [],
+			),
+		);
+		const inject = createInjectAuthenticated(app);
+		const read = async () => {
+			const r = await inject("GET", "/library-cleanup/field-options");
+			expect(r.statusCode).toBe(200);
+			return r.json().videoCodecs;
+		};
+		libraryCacheFindMany.mockResolvedValue([makeLibraryRow("lib-row", "h264")]);
+		expect(await read()).toEqual(["h264"]);
+		libraryCacheFindMany.mockResolvedValue([makeLibraryRow("lib-row", "hevc")]);
+		expect(await read()).toEqual(["hevc"]);
+	});
+
+	it("rejects a crossed ARR generation and never refills its replacement", async () => {
+		let version = 1;
+		serviceInstanceFindMany.mockImplementation(({ where }) =>
+			Promise.resolve(
+				where.service?.in?.includes("SONARR")
+					? [
+							{
+								id: SONARR_INSTANCE_ID,
+								service: "SONARR",
+								librarySyncStatus: { lastFullSync: new Date(version) },
+							},
+						]
+					: [],
+			),
+		);
+		const inject = createInjectAuthenticated(app);
+		const read = () => inject("GET", "/library-cleanup/field-options");
+		let release!: () => void;
+		let signal!: () => void;
+		const wait = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const started = new Promise<void>((resolve) => {
+			signal = resolve;
+		});
+		libraryCacheFindMany
+			.mockImplementationOnce(async () => {
+				signal();
+				await wait;
+				return [makeLibraryRow("crossing-row", "h264")];
+			})
+			.mockResolvedValue([makeLibraryRow("crossing-row", "hevc")]);
+		const old = read();
+		await started;
+		version++;
+		try {
+			expect((await read()).json().videoCodecs).toEqual(["hevc"]);
+		} finally {
+			release();
+		}
+		expect((await old).statusCode).toBe(503);
+		expect((await read()).json().videoCodecs).toEqual(["hevc"]);
+		expect(libraryCacheFindMany).toHaveBeenCalledTimes(2);
+		vi.mocked(app.prisma.libraryCache.groupBy).mockResolvedValue([
+			{ instanceId: SONARR_INSTANCE_ID, _count: { _all: 1 }, _max: { updatedAt: new Date(4) } },
+		] as never);
+		libraryCacheFindMany.mockResolvedValue([makeLibraryRow("crossing-row", "av1")]);
+		expect((await read()).json().videoCodecs).toEqual(["av1"]);
+		expect(libraryCacheFindMany).toHaveBeenCalledTimes(3);
 	});
 
 	it("returns degraded evidence instead of treating unavailable Plex selectors as empty current values", async () => {

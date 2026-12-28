@@ -13,6 +13,13 @@ import type { LabelSyncRuleInput } from "../../execute-rule.js";
 import type { DestWriterOpts, MatchCandidate } from "../../strategy-types.js";
 import { radarrDestWriter, sonarrDestWriter } from "../arr-writer.js";
 
+// These unit tests assert the exact SDK request and lock scope. The durable
+// claim and fresh verification use real Prisma in library-label-write.database.
+vi.mock("../../guarded-label-write.js", () => ({
+	pendingLabelObservations: async () => async () => {},
+	guardedLabelWrite: (_opts: unknown, _target: unknown, send: () => Promise<unknown>) => send(),
+}));
+
 const log = {
 	child: vi.fn().mockReturnThis(),
 	info: vi.fn(),

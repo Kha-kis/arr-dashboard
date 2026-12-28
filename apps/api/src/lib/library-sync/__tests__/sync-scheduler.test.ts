@@ -21,12 +21,17 @@
  * `activeSyncItemCounts`.
  */
 
+import { randomUUID } from "node:crypto";
+import { SonarrClient } from "arr-sdk";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { withIsolatedRuntimePrismaTransaction } from "../../backup/restore-runtime-client.js";
 import { createNotificationOutboxNativeFixture } from "../../notifications/__tests__/notification-outbox-native-fixture.js";
 import { NotificationDispatcher } from "../../notifications/notification-dispatcher.js";
+import type { LibraryNotificationPublication } from "../../notifications/notification-service.js";
 import { NotificationService } from "../../notifications/notification-service.js";
 import { RuleEngine } from "../../notifications/rule-engine.js";
+import { withSqliteTransactionWriteIntent } from "../../sqlite-transaction-intent.js";
 
 import { LibrarySyncScheduler, sendNewDownloadNotification } from "../sync-scheduler.js";
 
@@ -308,7 +313,7 @@ describe("sendNewDownloadNotification", () => {
 			data: { channelId, eventType: "LIBRARY_NEW_CONTENT" },
 		});
 	}
-	function produce(current = service) {
+	function produce(current = service, publication?: LibraryNotificationPublication) {
 		return sendNewDownloadNotification(
 			current,
 			{
@@ -318,6 +323,7 @@ describe("sendNewDownloadNotification", () => {
 				],
 			},
 			{ label: "Radarr", service: "RADARR", userId: fixture.userId },
+			publication,
 		);
 	}
 	function history() {
@@ -369,6 +375,202 @@ describe("sendNewDownloadNotification", () => {
 		for (const current of services) await current.shutdown();
 		vi.restoreAllMocks();
 		await fixture.close();
+	});
+
+	it("commits a logical download with its publication and recovers a lost wake after restart", async () => {
+		const first = randomUUID();
+		let wake: (() => Promise<void>) | undefined;
+		const publish = (publicationId: string, abort = false) =>
+			fixture.run(() =>
+				withSqliteTransactionWriteIntent(() =>
+					withIsolatedRuntimePrismaTransaction(
+						fixture.prisma,
+						async (tx) => {
+							await produce(service, {
+								tx,
+								publicationId,
+								afterCommit: (fn) => {
+									wake = fn;
+								},
+							});
+							expect(
+								await tx.notificationOutboxEvent.count({ where: { userId: fixture.userId } }),
+							).toBe(publicationId === first ? 1 : 2);
+							if (abort) throw new Error("synthetic publisher rollback");
+						},
+						{ isolationLevel: "Serializable" },
+					),
+				),
+			);
+		const count = () =>
+			fixture.run(() =>
+				fixture.prisma.notificationOutboxEvent.count({ where: { userId: fixture.userId } }),
+			);
+		await expect(publish(first, true)).rejects.toThrow("synthetic publisher rollback");
+		expect(await count()).toBe(0);
+		expect(requests).toEqual([]);
+		wake = undefined;
+		await publish(first);
+		expect(await count()).toBe(1);
+		expect(wake).toBeTypeOf("function");
+		expect(requests).toEqual([]);
+		// The transaction committed but the producer never received its reply.
+		await service.shutdown();
+		await fixture.restart();
+		fixture.now = new Date(fixture.now.getTime() + 65_000);
+		service = createService();
+		// The same committed publication is still one event after the short content window.
+		await publish(first);
+		expect(await count()).toBe(1);
+		await service.start();
+		await service.drain();
+		expect(requests).toHaveLength(1);
+		await service.shutdown();
+		service = createService();
+		await service.start();
+		await service.drain();
+		expect(requests).toHaveLength(1);
+	});
+
+	it("publishes a real streamed library change with an outbox receipt and no second send after restart", async () => {
+		const id = randomUUID();
+		const provider = new SonarrClient({ baseUrl: "https://library.invalid", apiKey: "synthetic" });
+		vi.spyOn(provider.wanted, "cutoff").mockResolvedValue({
+			page: 1,
+			pageSize: 1000,
+			sortKey: "title",
+			sortDirection: "ascending",
+			totalRecords: 0,
+			records: [],
+		});
+		vi.spyOn(provider.tag, "getAll").mockResolvedValue([]);
+		let imported = false;
+		const rawRequest = vi.fn(async () =>
+			Response.json(
+				[1, 2].map((n) => ({
+					id: n,
+					title: `Example ${n}`,
+					tags: [],
+					monitored: true,
+					statistics: { episodeFileCount: imported && n === 1 ? 1 : 0 },
+				})),
+			),
+		);
+		await fixture.run(() =>
+			fixture.prisma.serviceInstance.create({
+				data: {
+					id,
+					userId: fixture.userId,
+					service: "SONARR",
+					baseUrl: "https://library.invalid",
+					label: "Synthetic",
+					encryptedApiKey: "synthetic",
+					encryptionIv: "synthetic",
+				},
+			}),
+		);
+		async function scan() {
+			const scheduler = new LibrarySyncScheduler();
+			scheduler.initialize({
+				log: logger,
+				prisma: fixture.prisma,
+				dbProvider: fixture.engine,
+				encryptor: fixture.encryptor,
+				arrClientFactory: { create: () => provider, rawRequest },
+				notificationService: service,
+			} as unknown as FastifyInstance);
+			const result = await fixture.run(() => scheduler.triggerSync(id));
+			expect(result?.success, result?.error).toBe(true);
+			return result?.newDownloads;
+		}
+		expect(await scan()).toEqual([]);
+		expect(requests).toHaveLength(0);
+		imported = true;
+		expect(await scan()).toEqual([{ title: "Example 1", itemType: "series" }]);
+		await service.drain();
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.markerCommitted).toBe(true);
+		await service.shutdown();
+		await fixture.restart();
+		fixture.now = new Date(fixture.now.getTime() + 65_000);
+		service = createService();
+		await service.start();
+		expect(await scan()).toEqual([]);
+		await service.drain();
+		expect(requests).toHaveLength(1);
+		await fixture.run(async () => {
+			expect(
+				await fixture.prisma.notificationOutboxEvent.count({ where: { userId: fixture.userId } }),
+			).toBe(1);
+			expect(
+				await fixture.prisma.libraryCache.count({ where: { instanceId: id, hasFile: true } }),
+			).toBe(1);
+			expect(
+				await fixture.prisma.librarySyncStatus.findUnique({ where: { instanceId: id } }),
+			).toMatchObject({ itemCount: 2, lastError: null, syncInProgress: false });
+		});
+	}, 30000);
+
+	it("records disabled delivery without admitting work for another owner or a replacement channel", async () => {
+		const foreign = await fixture.createOwner();
+		await fixture.run(async () => {
+			await configure(foreign.channelId, foreign.userId, "foreign-synthetic-token");
+			await fixture.prisma.notificationChannel.update({
+				where: { id: fixture.channelId },
+				data: { enabled: false },
+			});
+			await withSqliteTransactionWriteIntent(() =>
+				withIsolatedRuntimePrismaTransaction(
+					fixture.prisma,
+					async (tx) => {
+						const intent: LibraryNotificationPublication = {
+							tx,
+							publicationId: randomUUID(),
+							afterCommit: vi.fn(),
+						};
+						await produce(service, intent);
+						expect(intent.disposition).toBe("no-recipients");
+						expect(intent.afterCommit).not.toHaveBeenCalled();
+					},
+					{ isolationLevel: "Serializable" },
+				),
+			);
+			await fixture.prisma.notificationChannel.update({
+				where: { id: fixture.channelId },
+				data: { enabled: true },
+			});
+			expect(
+				await fixture.prisma.notificationOutboxEvent.count({
+					where: { userId: { in: [fixture.userId, foreign.userId] } },
+				}),
+			).toBe(0);
+		});
+		await service.start();
+		await service.drain();
+		expect(requests).toHaveLength(0);
+	});
+
+	it("does not collapse two publications with identical display text", async () => {
+		for (let i = 0; i < 2; i++) {
+			await fixture.run(() =>
+				withSqliteTransactionWriteIntent(() =>
+					withIsolatedRuntimePrismaTransaction(
+						fixture.prisma,
+						(tx) => produce(service, { tx, publicationId: randomUUID(), afterCommit: () => {} }),
+						{ isolationLevel: "Serializable" },
+					),
+				),
+			);
+		}
+		expect(requests).toEqual([]);
+		expect(
+			await fixture.run(() =>
+				fixture.prisma.notificationOutboxEvent.count({ where: { userId: fixture.userId } }),
+			),
+		).toBe(2);
+		await service.start();
+		await service.drain();
+		expect(requests).toHaveLength(2);
 	});
 
 	it("scopes durable work to its owner and reaches the real Telegram sender", async () =>

@@ -25,6 +25,7 @@ import {
 	plexEpisodesResponseSchema,
 	plexHistoryResponseSchema,
 	plexIdentityResponseSchema,
+	plexLabelIdentitySchema,
 	plexLibraryGuidItemsResponseSchema,
 	plexLibraryItemsResponseSchema,
 	plexLibraryMediaItemsResponseSchema,
@@ -809,7 +810,19 @@ export class PlexClient {
 		}
 	}
 
-	private async getAuthoritativeMetadataTags(ratingKeys: readonly string[]) {
+	async hasMetadataLabel(
+		ratingKey: string,
+		label: string,
+		target: { mediaType: "movie" | "series"; tmdbId: number },
+	) {
+		const tags = await this.getAuthoritativeMetadataTags([ratingKey], target);
+		return tags.get(ratingKey)?.Label?.some((entry) => entry.tag === label) === true;
+	}
+
+	private async getAuthoritativeMetadataTags(
+		ratingKeys: readonly string[],
+		target?: { mediaType: "movie" | "series"; tmdbId: number },
+	) {
 		const tags = new Map<
 			string,
 			{ Collection?: Array<{ tag: string }>; Label?: Array<{ tag: string }> }
@@ -823,7 +836,7 @@ export class PlexClient {
 				nextOffset += METADATA_TAG_BATCH_SIZE;
 				try {
 					const chunk = ratingKeys.slice(offset, offset + METADATA_TAG_BATCH_SIZE);
-					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1`;
+					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1${target ? "&includeGuids=1" : ""}`;
 					const data = await this.request(path, { schema: plexMetadataTagsResponseSchema });
 					const metadata = data.MediaContainer.Metadata ?? [];
 					if (data.MediaContainer.size !== metadata.length || metadata.length !== chunk.length) {
@@ -835,6 +848,23 @@ export class PlexClient {
 							throw new Error(
 								"Plex metadata tag inventory returned an unexpected or duplicate item",
 							);
+						}
+						if (target) {
+							const identity = plexLabelIdentitySchema.parse(item);
+							const expectedType = target.mediaType === "movie" ? "movie" : "show";
+							const tmdb = identity.Guid.map((g) => g.id.trim().toLowerCase()).filter((g) =>
+								g.startsWith("tmdb:"),
+							);
+							const primary = identity.guid?.trim().toLowerCase();
+							const desired = `tmdb://${target.tmdbId}`;
+							if (
+								identity.type !== expectedType ||
+								tmdb.length !== 1 ||
+								tmdb[0] !== desired ||
+								(primary?.startsWith("tmdb:") && primary !== desired)
+							) {
+								throw new Error("Plex label target changed");
+							}
 						}
 						tags.set(item.ratingKey, {
 							...(item.Collection

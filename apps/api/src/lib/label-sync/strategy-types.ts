@@ -63,7 +63,23 @@ export interface DestWriteResult {
 	failures: number;
 }
 
+/** Internal only. A Library observation cannot offer the same destination
+ * operation twice, even if the target was subsequently edited by the user. */
+export interface LibraryLabelDelivery {
+	/** Only the caller that obtained this offer can undo it, and only after
+	 * the matching claim was durably retired without granting transport. */
+	reserve(
+		ruleId: string,
+		targetItemId: string,
+		onRetired: (undo: () => void) => void,
+	): Promise<boolean>;
+	readFailed(): void;
+}
+
 export interface DestWriterOpts {
+	delivery?: LibraryLabelDelivery;
+	/** Revalidate the originating Library observation after intervening provider reads. */
+	eligible?: () => Promise<boolean>;
 	rule: LabelSyncRuleInput;
 	destInstance: ServiceInstance;
 	candidates: MatchCandidate[];

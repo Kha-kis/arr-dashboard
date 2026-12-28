@@ -1,5 +1,5 @@
 /**
- * Strict, provider-neutral vocabulary for the durable Jellyfin/Emby label
+ * Strict, provider-neutral vocabulary for the durable label
  * mutation ledger. Keep this module free of provider objects and error text:
  * backup validation and later orchestration share these bounded values.
  */
@@ -56,7 +56,13 @@ export const LABEL_SYNC_MUTATION_REASON_CODES = [
 ] as const;
 
 export type LabelSyncMutationReasonCode = (typeof LABEL_SYNC_MUTATION_REASON_CODES)[number];
-export const LABEL_SYNC_MUTATION_PROVIDERS = ["jellyfin", "emby"] as const;
+export const LABEL_SYNC_MUTATION_PROVIDERS = [
+	"jellyfin",
+	"emby",
+	"plex",
+	"sonarr",
+	"radarr",
+] as const;
 export type LabelSyncMutationProvider = (typeof LABEL_SYNC_MUTATION_PROVIDERS)[number];
 export const LABEL_SYNC_MUTATION_MEDIA_TYPES = ["movie", "series"] as const;
 export type LabelSyncMutationMediaType = (typeof LABEL_SYNC_MUTATION_MEDIA_TYPES)[number];

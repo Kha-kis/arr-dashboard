@@ -72,6 +72,7 @@ import {
 import { POLLING_REALTIME } from "../../lib/polling-intervals";
 import { plexKeys } from "../../lib/query-keys";
 import { useEnrichableItems } from "../useEnrichableItems";
+import { readCacheHealth } from "./library-publications";
 
 // ============================================================================
 // Watch Enrichment (F1)
@@ -253,7 +254,7 @@ export const usePlexAccounts = (enabled = true) => {
 export const useCacheHealth = (enabled = true) => {
 	return useQuery<CacheHealthResponse>({
 		queryKey: plexKeys.cacheHealth(),
-		queryFn: fetchCacheHealth,
+		queryFn: (context) => readCacheHealth(context, fetchCacheHealth),
 		staleTime: 5 * 60_000,
 		enabled,
 	});

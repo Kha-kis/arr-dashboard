@@ -933,7 +933,9 @@ export function CleanupRuleDialog({
 }: CleanupRuleDialogProps) {
 	const { gradient } = useThemeGradient();
 	const isEdit = !!editRule;
-	const { data: fieldOptions, isLoading: fieldOptionsLoading } = useCleanupFieldOptions();
+	const options = useCleanupFieldOptions(open);
+	const fieldOptionsLoading = options.isLoading || options.isFetching;
+	const fieldOptions = fieldOptionsLoading || options.isError ? undefined : options.data;
 	const {
 		data: allServices,
 		isLoading: servicesLoading,

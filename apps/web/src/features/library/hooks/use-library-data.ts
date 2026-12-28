@@ -2,11 +2,11 @@
 
 import {
 	LIBRARY_SERVICES,
-	type LibraryItem,
 	type LibraryFilters,
-	type QuiObservationStatus,
+	type LibraryItem,
 	type LibraryService,
 	type Pagination,
+	type QuiObservationStatus,
 	type ServiceInstanceSummary,
 	type TorrentStateCounts,
 } from "@arr/shared";
@@ -62,6 +62,12 @@ export interface SyncStatus {
 	lastSync: string | null;
 	syncInProgress: boolean;
 	totalCachedItems: number;
+	sources?: Array<{
+		instanceId: string;
+		lastSync: string | null;
+		syncInProgress: boolean;
+		state: "current" | "historical" | "unavailable";
+	}>;
 }
 
 export interface LibraryData {
@@ -186,23 +192,38 @@ export function useLibraryData(params: LibraryDataParams): LibraryData {
 			lastSync: status.lastSync,
 			syncInProgress: status.syncInProgress,
 			totalCachedItems: status.totalCachedItems,
+			sources: status.sources,
 		};
 	}, [libraryQuery.data?.syncStatus]);
 
+	const selectedStatuses = useMemo(
+		() =>
+			syncStatusQuery.data?.instances.filter(
+				(inst) =>
+					(instanceFilter === "all" || inst.instanceId === instanceFilter) &&
+					(serviceFilter === "all" || inst.service === serviceFilter),
+			),
+		[syncStatusQuery.data, instanceFilter, serviceFilter],
+	);
 	// Use the newest successful status projection; either polling query can lag the other.
 	const isSyncing = useMemo(() => {
 		const libraryActive = syncStatus?.syncInProgress ?? false;
-		const statusActive =
-			syncStatusQuery.data?.instances.some((inst) => inst.syncStatus.syncInProgress) ?? false;
+		const statusActive = selectedStatuses?.some((inst) => inst.syncStatus.syncInProgress) ?? false;
 		if (!syncStatusQuery.data) return libraryActive;
 		if (!syncStatus) return statusActive;
 		if (syncStatusQuery.dataUpdatedAt > libraryQuery.dataUpdatedAt) return statusActive;
 		if (libraryQuery.dataUpdatedAt > syncStatusQuery.dataUpdatedAt) return libraryActive;
 		return libraryActive || statusActive;
-	}, [syncStatus, syncStatusQuery.data, syncStatusQuery.dataUpdatedAt, libraryQuery.dataUpdatedAt]);
+	}, [
+		syncStatus,
+		selectedStatuses,
+		syncStatusQuery.data,
+		syncStatusQuery.dataUpdatedAt,
+		libraryQuery.dataUpdatedAt,
+	]);
 	const hasSyncError =
 		syncStatusQuery.isError ||
-		(syncStatusQuery.data?.instances.some((inst) => Boolean(inst.syncStatus.lastError)) ?? false);
+		(selectedStatuses?.some((inst) => Boolean(inst.syncStatus.lastError)) ?? false);
 
 	// Create service lookup map for external links
 	const serviceLookup = useMemo<Record<string, ServiceInstanceSummary>>(() => {

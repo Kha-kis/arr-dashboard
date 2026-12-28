@@ -124,6 +124,30 @@ describe("streamLibraryItems", () => {
 		expect(items[2]).toMatchObject({ id: 3, title: "C" });
 	});
 
+	it.each([
+		{ status: 206, headers: {} },
+		{ status: 200, headers: { "content-range": "items 0-99/200" } },
+	])(
+		"refuses a partial inventory, even when it parses as a valid array ($status)",
+		async ({ status, headers }) => {
+			const partial = new Response("[]", { status, headers: new Headers(Object.entries(headers)) });
+			const iterator = streamLibraryItems(
+				makeFactory(partial),
+				makeMockInstance("SONARR"),
+				makeMockLog(),
+			);
+			await expect(iterator.next()).rejects.toThrow(/partial|incomplete/);
+		},
+	);
+	it.each(["", "   "])("rejects a missing inventory document (%j)", async (body) => {
+		const iterator = streamLibraryItems(
+			makeFactory(new Response(body)),
+			makeMockInstance("SONARR"),
+			makeMockLog(),
+		);
+		await expect(iterator.next()).rejects.toThrow();
+	});
+
 	it("rejects a non-array JSON root before yielding cache candidates", async () => {
 		const factory = makeFactory(
 			streamingResponse(['{"item":{"id":99,"title":"not an inventory"}}']),
@@ -154,7 +178,7 @@ describe("streamLibraryItems", () => {
 		expect(items[1]).toMatchObject({ id: 2, name: "Artist Two" });
 	});
 
-	it("throws on HTTP error status with a bounded body preview", async () => {
+	it("throws on HTTP error status without publishing the upstream body", async () => {
 		const factory = makeFactory(streamingResponse(["Internal Server Error"], 500));
 		const log = makeMockLog();
 

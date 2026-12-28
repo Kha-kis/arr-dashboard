@@ -13,6 +13,7 @@ import {
 	isSonarrClient,
 } from "../../lib/arr/client-helpers.js";
 import { acquireArrItemWriteLock } from "../../lib/arr/item-write-lock.js";
+import { arrLabelWritePending } from "../../lib/label-sync/label-target-fence.js";
 import {
 	areRequestedMonitorRowsConfirmed,
 	isMonitoringResourceForTarget,
@@ -33,7 +34,7 @@ const sourceCurrent = async (app: FastifyInstance, instance: ServiceInstance) =>
 		select: { id: true },
 	})) !== null;
 
-/** Publish valid observed ACK fields only; successful projection is required for204. */
+/** A successful response requires both an acknowledged change and a current cache projection. */
 async function publishObserved(
 	app: FastifyInstance,
 	instance: ServiceInstance,
@@ -78,16 +79,43 @@ async function publishObserved(
 			).length,
 		};
 	}
-	// The UPDATE relation also fences a source change after the preceding SELECT.
-	await app.prisma.libraryCache.update({
-		where: { id: cached.id, ...where },
-		data: {
-			monitored: monitored ?? cached.monitored,
-			data: JSON.stringify(data),
-			updatedAt: new Date(),
-		},
+	// Publish only against the version we read. In particular, an older response
+	// must never turn an already claimed label change back into pending work.
+	const project = async (before: string) => {
+		const result = await app.prisma.libraryCache.updateMany({
+			where: {
+				...where,
+				id: cached.id,
+				cachedAt: cached.cachedAt,
+				monitored: cached.monitored,
+				data: before,
+			},
+			data: {
+				monitored: monitored ?? cached.monitored,
+				data: JSON.stringify(data),
+				updatedAt: new Date(),
+			},
+		});
+		return result.count === 1;
+	};
+	if (await project(cached.data)) return true;
+
+	// A local cursor transition is independent. Preserve it and merge once,
+	// without reissuing the provider command. Leave other edits untouched.
+	const latest = await app.prisma.libraryCache.findFirst({
+		where: { ...where, id: cached.id, cachedAt: cached.cachedAt, monitored: cached.monitored },
+		select: { data: true },
 	});
-	return true;
+	if (!latest) return false;
+	const { _arrDashboardLabels: previousLabels, ...before } = JSON.parse(cached.data);
+	const { _arrDashboardLabels: latestLabels, ...current } = JSON.parse(latest.data);
+	if (
+		JSON.stringify(before) !== JSON.stringify(current) ||
+		JSON.stringify(previousLabels) === JSON.stringify(latestLabels)
+	)
+		return false;
+	data._arrDashboardLabels = latestLabels;
+	return project(latest.data);
 }
 
 async function monitorChildren(
@@ -168,6 +196,10 @@ export const registerMonitorRoutes: FastifyPluginCallback = (app, _opts, done) =
 		let releaseTarget: (() => void) | undefined;
 		try {
 			releaseTarget = await acquireArrItemWriteLock(instance, itemId);
+			if (await arrLabelWritePending(app.prisma, instance, itemId))
+				return reply
+					.status(409)
+					.send({ error: "A label change is still being verified for this item." });
 			let acknowledged: unknown, itemType: "movie" | "series" | "artist" | "author";
 			let expectedSeasons: ReturnType<typeof monitoringSeasons>;
 			if (isRadarrClient(client)) {

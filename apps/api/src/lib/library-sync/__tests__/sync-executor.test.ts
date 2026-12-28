@@ -33,6 +33,8 @@ function makeRawItem(overrides: Record<string, unknown> = {}): Record<string, un
 		year: 2024,
 		monitored: true,
 		status: "released",
+		hasFile: false,
+		statistics: { episodeFileCount: 0, trackFileCount: 0, bookFileCount: 0 },
 		qualityProfileId: 1,
 		qualityProfile: { name: "Test Profile" },
 		sizeOnDisk: 0,
@@ -145,7 +147,11 @@ vi.mock("arr-sdk", () => ({
 }));
 
 vi.mock("../../label-sync/trigger-for-item.js", () => ({
-	triggerLabelSyncForItem: vi.fn().mockResolvedValue({ rulesFired: 1 }),
+	triggerLabelSyncForItem: vi.fn().mockResolvedValue({
+		rulesFired: 1,
+		results: [{ outcome: { status: "success" } }],
+		totals: { failures: 0 },
+	}),
 }));
 
 /**
@@ -165,19 +171,27 @@ function createMockPrisma(
 	} = {},
 ) {
 	const selectCalls: unknown[] = [];
+	const deleteMany = vi.fn().mockImplementation(({ where }) => ({ count: where.OR.length }));
 	const existingItems = opts.existingItems ?? [
 		{ id: "cache-1", arrItemId: 1, itemType: "series", hasFile: false, data: null },
 	];
 
 	// Shared spy list — the transaction closure captures these by reference
 	const txCreates: Array<{ data: Record<string, unknown> }> = [];
+	const published = new Map<string, unknown>();
 	const txUpdates: Array<{ where: { id: string }; data: Record<string, unknown> }> = [];
 	const librarySyncStatus = {
-		upsert: vi.fn().mockResolvedValue({}),
+		upsert: vi.fn().mockResolvedValue({ lastFullSync: new Date("2025-12-01") }),
 		update: vi.fn().mockResolvedValue({}),
 	};
 
 	return {
+		restoreRuntimeControl: {
+			findUnique: vi
+				.fn()
+				.mockResolvedValue({ phase: "running", destinationInstallationId: "local" }),
+		},
+		labelSyncRule: { findMany: vi.fn().mockResolvedValue([]) },
 		_selectCalls: selectCalls,
 		_txCreates: txCreates,
 		_txUpdates: txUpdates,
@@ -189,7 +203,15 @@ function createMockPrisma(
 			}),
 			create: vi.fn().mockResolvedValue({}),
 			update: vi.fn().mockResolvedValue({}),
-			deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+			deleteMany,
+			updateMany: vi.fn(async ({ where, data }) => {
+				if (!published.has(where.id) || published.get(where.id) !== where.data) return { count: 0 };
+				published.set(where.id, data.data);
+				return { count: 1 };
+			}),
+			findFirst: vi.fn(async ({ where }) =>
+				published.has(where.id) ? { data: published.get(where.id) } : null,
+			),
 		},
 		$transaction: vi.fn().mockImplementation(
 			async (
@@ -207,8 +229,11 @@ function createMockPrisma(
 				const tx = {
 					librarySyncStatus,
 					libraryCache: {
+						deleteMany,
+						count: async () => txUpdates.length + txCreates.length,
 						update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
 							txUpdates.push(args);
+							published.set(args.where.id, args.data.data);
 						},
 						create: async (args: { data: Record<string, unknown> }) => {
 							txCreates.push(args);
@@ -491,6 +516,22 @@ describe("syncInstance", () => {
 
 	// --- Data column selection tests ----------------------------------------
 
+	it.each([
+		["RADARR", { hasFile: undefined }],
+		["RADARR", { hasFile: "false" }],
+		["RADARR", { hasFile: false, movieFileId: 9 }],
+		["SONARR", { statistics: undefined }],
+		["READARR", { statistics: { bookFileCount: -1 } }],
+		["LIDARR", { statistics: { trackFileCount: null } }],
+	] as const)(
+		"%s fails closed when file evidence is absent or contradictory",
+		async (service, fields) => {
+			const { deps, instance, mockPrisma } = setupSync(service, [makeRawItem(fields)]);
+			expect((await syncInstance(deps, instance)).success).toBe(false);
+			expect(mockPrisma.libraryCache.deleteMany).not.toHaveBeenCalled();
+		},
+	);
+
 	describe("LibraryCache data column selection", () => {
 		it("Readarr: LibraryCache.findMany should NOT select data", async () => {
 			const { deps, instance, mockPrisma } = setupSync("READARR");
@@ -684,7 +725,7 @@ describe("syncInstance", () => {
 	// --- Batching (no full items array) -------------------------------------
 
 	describe("Batched processing without full normalized array", () => {
-		it("Readarr: processes 250 items in 3 batches (100+100+50)", async () => {
+		it("Readarr: publishes 250 items in one transaction across three stage batches", async () => {
 			const rawItems = Array.from({ length: 250 }, (_, i) =>
 				makeRawItem({ id: i + 1, authorName: `Author ${i + 1}` }),
 			);
@@ -704,7 +745,7 @@ describe("syncInstance", () => {
 			expect(result.itemsUpdated).toBe(250);
 
 			const txCalls = (mockPrisma.$transaction as ReturnType<typeof vi.fn>).mock.calls;
-			expect(txCalls.length).toBe(3);
+			expect(txCalls.length).toBe(1);
 		});
 
 		it("Lidarr: processes a single-item batch correctly", async () => {
@@ -1013,7 +1054,7 @@ describe("syncInstance", () => {
 			},
 		);
 
-		it("keeps committed positive records and skips pruning on a late invalid identity", async () => {
+		it("discards all staged records and skips pruning on a late invalid identity", async () => {
 			const expected = Array.from({ length: 100 }, (_, index) => makeRawItem({ id: index + 1 }));
 			const { deps, instance, mockPrisma } = setupSync(
 				"SONARR",
@@ -1027,9 +1068,11 @@ describe("syncInstance", () => {
 			const result = await syncInstance(deps, instance);
 
 			expect(result.success).toBe(false);
-			expect(result.itemsProcessed).toBe(100);
-			expect(result.itemsAdded).toBe(99);
-			expect(result.itemsUpdated).toBe(1);
+			expect(result.itemsProcessed).toBe(0);
+			expect(result.itemsAdded).toBe(0);
+			expect(result.itemsUpdated).toBe(0);
+			expect(mockPrisma._txUpdates).toHaveLength(0);
+			expect(mockPrisma._txCreates).toHaveLength(0);
 			expect(result.itemsRemoved).toBe(0);
 			expect(mockPrisma.libraryCache.deleteMany).not.toHaveBeenCalled();
 		});
@@ -1049,7 +1092,17 @@ describe("syncInstance", () => {
 			expect(result.success).toBe(true);
 			expect(result.itemsUpdated).toBe(1);
 			expect(mockPrisma.libraryCache.deleteMany).toHaveBeenCalledWith({
-				where: { id: { in: ["cache-2"] } },
+				where: {
+					instanceId: instance.id,
+					OR: [
+						expect.objectContaining({
+							id: "cache-2",
+							updatedAt: expect.any(Date),
+							cachedAt: expect.any(Date),
+							monitored: expect.any(Boolean),
+						}),
+					],
+				},
 			});
 		});
 
@@ -1067,7 +1120,17 @@ describe("syncInstance", () => {
 			expect(result.success).toBe(true);
 			expect(result.itemsRemoved).toBe(1);
 			expect(mockPrisma.libraryCache.deleteMany).toHaveBeenCalledWith({
-				where: { id: { in: ["cache-2"] } },
+				where: {
+					instanceId: instance.id,
+					OR: [
+						expect.objectContaining({
+							id: "cache-2",
+							updatedAt: expect.any(Date),
+							cachedAt: expect.any(Date),
+							monitored: expect.any(Boolean),
+						}),
+					],
+				},
 			});
 		});
 
@@ -1097,7 +1160,8 @@ describe("syncInstance", () => {
 			const result = await syncInstance(deps, instance);
 
 			expect(result.success).toBe(false);
-			expect(result.itemsProcessed).toBe(100);
+			expect(result.itemsProcessed).toBe(0);
+			expect(mockPrisma._txUpdates).toHaveLength(0);
 			expect(result.itemsRemoved).toBe(0);
 			expect(mockPrisma.libraryCache.deleteMany).not.toHaveBeenCalled();
 		});
@@ -1194,9 +1258,10 @@ describe("syncInstance", () => {
 			// The deleted ids must be EXACTLY the 400 stale rows — not a subset
 			// (would mean missed evictions / zombies) and not a superset
 			// (would mean live rows wrongly deleted).
-			const deleteCall = (mockPrisma.libraryCache.deleteMany as ReturnType<typeof vi.fn>).mock
-				.calls[0]?.[0];
-			const deletedIds = (deleteCall?.where?.id?.in ?? []) as string[];
+			const deleteCalls = (mockPrisma.libraryCache.deleteMany as ReturnType<typeof vi.fn>).mock
+				.calls;
+			expect(deleteCalls).toHaveLength(4);
+			const deletedIds = deleteCalls.flatMap(([q]) => q.where.OR.map((r: { id: string }) => r.id));
 			expect(deletedIds).toHaveLength(TOTAL - KEPT);
 			// Stale rows are arrItemIds 201..600 → cache ids cache-0200..cache-0599.
 			expect(deletedIds).toContain("cache-0200");
@@ -1256,7 +1321,7 @@ describe("syncInstance", () => {
 			const upsertCall = mockPrisma.librarySyncStatus.upsert as ReturnType<typeof vi.fn>;
 			expect(upsertCall).toHaveBeenCalledWith(
 				expect.objectContaining({
-					where: { instanceId: instance.id },
+					where: { instanceId: instance.id, syncInProgress: false },
 					create: expect.objectContaining({ syncInProgress: true }),
 				}),
 			);
@@ -1264,7 +1329,7 @@ describe("syncInstance", () => {
 			const updateCall = mockPrisma.librarySyncStatus.update as ReturnType<typeof vi.fn>;
 			expect(updateCall).toHaveBeenCalledWith(
 				expect.objectContaining({
-					where: { instanceId: instance.id },
+					where: expect.objectContaining({ instanceId: instance.id, syncInProgress: true }),
 					data: expect.objectContaining({
 						syncInProgress: false,
 						lastError: null,
@@ -1313,7 +1378,7 @@ describe("syncInstance", () => {
 			expect(mockPrisma.$transaction).toHaveBeenCalledTimes(2);
 			for (const [write] of statusUpdate.mock.calls) {
 				expect(write).toEqual({
-					where: { instanceId: instance.id },
+					where: { instanceId: instance.id, syncInProgress: true, updatedAt: undefined },
 					data: { syncInProgress: false, lastError: "provider unavailable" },
 				});
 			}
