@@ -432,42 +432,70 @@ async function executeOne(input: {
 		});
 		return "failed";
 	}
-	// The method consumes an opaque full-DTO handle. Take a new one
-	// after the durable claim so user edits during the claim survive.
-	let sendSnapshot = finalRead.snapshot;
+	// A source reservation and the tag-set binding are durable writes. Never
+	// send a full item captured before either wait. Recheck local ownership
+	// after the provider read as well. Jellyfin has no atomic tag-add here.
+	const currentDelivery = async () => {
+		const policy = await prisma.labelSyncRule.findFirst({
+			where: { id: rule.id, userId: rule.userId },
+		});
+		return (
+			!!policy?.enabled &&
+			fingerprintRule(policy) === ruleFingerprint &&
+			sameAuthority(await readCurrentAuthority(prisma, rule, authority.id), authority) &&
+			// The claim guards destination and rule changes. Check the
+			// separate source after those reads, immediately before handoff.
+			(!input.eligible || (await input.eligible())) &&
+			isLabelSyncMutationAdmitted(prisma)
+		);
+	};
+	const readForSend = async () => {
+		const latest = await readAndValidateTarget(client, authority, target);
+		if (!latest.ok) {
+			if (latest.reason === "provider_unavailable") throw new Error("Target read failed");
+			return null;
+		}
+		return latest.snapshot.tags.includes(rule.destTagName) ? null : latest.snapshot;
+	};
+	let sendSnapshot: typeof finalRead.snapshot | undefined;
 	let undoOffer: (() => void) | undefined;
 	try {
 		if (
 			!(await repository.startIfCurrent(
 				{ ...envelope, sendAttemptCount: 0 },
 				async () => {
-					const latest = await readAndValidateTarget(client, authority, target);
-					if (!latest.ok) {
-						if (latest.reason === "provider_unavailable") throw new Error("Target read failed");
-						return "target_changed";
+					if (input.delivery) {
+						const reserved = await input.delivery.reserve(
+							rule.id,
+							target.nativeId,
+							(undo) => {
+								undoOffer = undo;
+							},
+							claim.id,
+						);
+						if (!reserved || !(await currentDelivery())) return false;
 					}
-					if (latest.snapshot.tags.includes(rule.destTagName)) return "target_changed";
-					sendSnapshot = latest.snapshot;
-					const policy = await prisma.labelSyncRule.findFirst({
-						where: { id: rule.id, userId: rule.userId },
-					});
-					return (
-						!!policy?.enabled &&
-						fingerprintRule(policy) === ruleFingerprint &&
-						sameAuthority(await readCurrentAuthority(prisma, rule, authority.id), authority) &&
-						(!input.eligible || (await input.eligible())) &&
-						isLabelSyncMutationAdmitted(prisma) &&
-						(await repository.bindJellyfinTagSet(
+					const proposed = await readForSend();
+					if (!proposed) return "target_changed";
+					if (!(await currentDelivery())) return false;
+					const union = tagSetFingerprint([...proposed.tags, rule.destTagName]);
+					if (
+						!(await repository.bindJellyfinTagSet(
 							{ ...envelope, sendAttemptCount: 0 },
 							claimInput.intentFingerprint,
-							tagSetFingerprint([...sendSnapshot.tags, rule.destTagName]),
-						)) &&
-						(!input.delivery ||
-							(await input.delivery.reserve(rule.id, target.nativeId, (undo) => {
-								undoOffer = undo;
-							}))) &&
-						isLabelSyncMutationAdmitted(prisma)
-					);
+							union,
+						)) ||
+						!(await currentDelivery())
+					)
+						return false;
+
+					// The saved union also governs recovery. A changed tag set
+					// invalidates it. Other metadata comes from the newest handle.
+					const latest = await readForSend();
+					if (!latest || tagSetFingerprint([...latest.tags, rule.destTagName]) !== union)
+						return "target_changed";
+					sendSnapshot = latest;
+					return currentDelivery();
 				},
 				(readFailed) => {
 					undoOffer?.();
@@ -479,6 +507,7 @@ async function executeOne(input: {
 	} catch {
 		return "failed";
 	}
+	if (!sendSnapshot) return "failed";
 	try {
 		await client.addMutationTargetTag(sendSnapshot, rule.destTagName);
 		const readback = await client.readMutationTarget(target.nativeId);

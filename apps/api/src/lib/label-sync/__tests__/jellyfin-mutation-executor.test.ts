@@ -145,6 +145,7 @@ beforeEach(() => {
 		.mockResolvedValueOnce(snapshot([]))
 		.mockResolvedValueOnce(snapshot([]))
 		.mockResolvedValueOnce(snapshot([]))
+		.mockResolvedValueOnce(snapshot([]))
 		.mockResolvedValueOnce(snapshot(["destination"]));
 	fakes.addTargetTag.mockResolvedValue("sent");
 	fakes.claim.mockResolvedValue({
@@ -182,7 +183,7 @@ describe("executeJellyfinMutations", () => {
 			expect.objectContaining({ itemId: "item-1" }),
 			"destination",
 		);
-		expect(fakes.readTarget).toHaveBeenCalledTimes(4);
+		expect(fakes.readTarget).toHaveBeenCalledTimes(5);
 		expect(fakes.completeSend).toHaveBeenCalledWith(
 			expect.objectContaining({ status: "verified" }),
 		);
@@ -380,6 +381,25 @@ describe("Jellyfin mutation failure boundaries", () => {
 		);
 	});
 
+	it("does not send if the source changes during the final destination lookup", async () => {
+		let current = true;
+		prisma.serviceInstance.findFirst.mockImplementation(async () => {
+			if (fakes.readTarget.mock.calls.length === 4) current = false;
+			return authority;
+		});
+		const result = await executeJellyfinMutations({
+			rule,
+			eligible: async () => current,
+			destInstance: authority as never,
+			candidates: [{ tmdbId: 42, mediaType: "movie", title: "opaque" }],
+			prisma: prisma as never,
+			encryptor,
+			log,
+		});
+		expect(current).toBe(false);
+		expect(result.failures).toBe(1);
+		expect(fakes.addTargetTag).not.toHaveBeenCalled();
+	});
 	it("rechecks the trigger after the sending transition", async () => {
 		const eligible = vi.fn(async () => true);
 		fakes.markSending.mockImplementationOnce(async () => {
@@ -445,6 +465,7 @@ it("merges from the last Jellyfin handle after the send marker and verifies the 
 	fakes.readTarget.mockReset().mockResolvedValue(snapshot([]));
 	fakes.markSending.mockImplementationOnce(async () => {
 		fakes.readTarget
+			.mockResolvedValueOnce(snapshot(["user-tag"]))
 			.mockResolvedValueOnce(snapshot(["user-tag"]))
 			.mockResolvedValue(snapshot(["user-tag", "destination"]));
 		return { kind: "applied", status: "sending", sendAttemptCount: 1 };

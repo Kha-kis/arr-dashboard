@@ -870,11 +870,26 @@ export class JellyfinMutationRepository {
 			// No transport authority escaped this method.
 		}
 		if (current === true) return true;
+		const retirement = {
+			status: current === undefined ? "failed" : "blocked",
+			reasonCode:
+				current === undefined
+					? "provider_unavailable"
+					: current === "target_changed"
+						? "target_changed"
+						: "rule_changed",
+			sendAttemptCount: 0,
+			requestStartedAt: null,
+			claimToken: null,
+			activeOperationKey: null,
+			completedAt: now(this.clock),
+		};
+		const identity = this.identityWhere(input);
 		const retired = await this.transaction(async (tx) =>
 			this.cas(
 				tx,
 				{
-					...this.identityWhere(input),
+					...identity,
 					claimToken: text(input.claimToken),
 					status: "sending",
 					sendAttemptCount: 1,
@@ -882,23 +897,27 @@ export class JellyfinMutationRepository {
 					requestStartedAt: { not: null },
 					completedAt: null,
 				},
-				{
-					status: current === undefined ? "failed" : "blocked",
-					reasonCode:
-						current === undefined
-							? "provider_unavailable"
-							: current === "target_changed"
-								? "target_changed"
-								: "rule_changed",
-					sendAttemptCount: 0,
-					requestStartedAt: null,
-					claimToken: null,
-					activeOperationKey: null,
-					completedAt: now(this.clock),
-				},
+				retirement,
 			),
-		);
-		if (retired) onRetired?.(current === undefined);
+		).catch((error: unknown) => {
+			if (!onRetired) throw error;
+			return false;
+		});
+		// A commit can outlive its reply. Only return the local offer after
+		// reading back this exact terminal transition. A missing row, Restore,
+		// another claim or a failed read gives no permission to try again.
+		if (
+			onRetired &&
+			(retired ||
+				(await this.transaction(async (tx) => {
+					const row = await tx.labelSyncMutationAttempt.findFirst({
+						where: { ...identity, ...retirement, reconcileAttemptCount: 0, restoreEvidence: null },
+						select: { id: true },
+					});
+					return row?.id === input.id;
+				})))
+		)
+			onRetired(current === undefined);
 		return false;
 	}
 
