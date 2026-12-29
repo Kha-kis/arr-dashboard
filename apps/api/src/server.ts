@@ -1,8 +1,14 @@
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import fastifyCors from "@fastify/cors";
 import fastifyHelmet from "@fastify/helmet";
 import fastifyRateLimit from "@fastify/rate-limit";
-import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
+import Fastify, {
+	type FastifyBaseLogger,
+	type FastifyInstance,
+	type FastifyReply,
+	type FastifyRequest,
+} from "fastify";
 import {
 	registerInfrastructure,
 	registerProtectedRoutes,
@@ -12,7 +18,10 @@ import {
 import { type ApiEnv, envSchema } from "./config/env.js";
 import { arrErrorToHttpStatus, isArrError } from "./lib/arr/client-factory.js";
 import { registerBackupMutationGuard } from "./lib/backup/backup-mutation-gate.js";
-import type { RestoreRuntime } from "./lib/backup/restore-runtime-admission.js";
+import {
+	isRestoreRuntimeContention,
+	type RestoreRuntime,
+} from "./lib/backup/restore-runtime-admission.js";
 import { registerRestoreRuntimeActivation } from "./lib/backup/restore-runtime-bootstrap.js";
 import { isSqliteReadProofTimeout } from "./lib/backup/restore-runtime-client.js";
 import type { CombinedListenerOverrides } from "./lib/lifecycle/combined-startup.js";
@@ -36,18 +45,85 @@ export type ServerOptions = {
 	combinedListenerOverrides?: CombinedListenerOverrides;
 };
 
+// A DELETE writer can block the runtime proof before we even look up the
+// session. The proof releases its ticket before rejecting. Never retry a
+// validation (it can write metadata) or any part of the route itself.
+async function validateSession(
+	app: FastifyInstance,
+	request: FastifyRequest,
+	reply: FastifyReply,
+	closing: AbortSignal,
+) {
+	const runtime = app.restoreRuntime;
+	const deadline = performance.now() + 2_000;
+	let entered = false;
+	const admit = (beforeEntry?: () => void) =>
+		runtime.runIndependentOperation(() => {
+			beforeEntry?.();
+			entered = true;
+			return app.sessionService.validateRequest(request);
+		}, "session-validation");
+	let refusal: unknown;
+	try {
+		return await admit();
+	} catch (error) {
+		if (
+			entered ||
+			(request.method !== "GET" && request.method !== "HEAD") ||
+			!isRestoreRuntimeContention(error)
+		)
+			throw error;
+		refusal = error;
+	}
+
+	const disconnected = new AbortController();
+	const cancel = () => disconnected.abort();
+	const signal = AbortSignal.any([closing, disconnected.signal]);
+	const check = (wait = 0) => {
+		if (
+			signal.aborted ||
+			reply.raw.destroyed ||
+			reply.sent ||
+			runtime !== app.restoreRuntime ||
+			performance.now() + wait >= deadline
+		)
+			throw refusal;
+	};
+	reply.raw.once("close", cancel);
+	try {
+		// Keep the 100 ms proof unchanged. Space out two fresh probes so a
+		// burst of reads does not continuously contend with the writer.
+		for (const ms of [200, 1_200]) {
+			check(ms);
+			try {
+				await delay(ms, undefined, { signal });
+			} catch (error) {
+				throw signal.aborted ? refusal : error;
+			}
+			check();
+			try {
+				return await admit(check);
+			} catch (error) {
+				if (entered || !isRestoreRuntimeContention(error)) throw error;
+			}
+		}
+		throw refusal;
+	} finally {
+		reply.raw.off("close", cancel);
+	}
+}
+
 /** Shared registration boundary for real server and native lifecycle tests. */
 export function registerSessionValidationHook(app: FastifyInstance): void {
-	app.addHook("preHandler", async (request) => {
+	const closing = new AbortController();
+	app.addHook("preClose", async () => closing.abort());
+	app.addHook("preHandler", async (request, reply) => {
 		request.currentUser = null;
 		request.sessionToken = null;
 		// Only the explicitly marked public liveness handler is independent of
 		// session/database admission. Never infer this from client URL input.
 		if (request.routeOptions.config.runtimeLiveness === true) return;
-		const resolved = await app.restoreRuntime.runIndependentOperation(
-			() => app.sessionService.validateRequest(request),
-			"session-validation",
-		);
+		const resolved = await validateSession(app, request, reply, closing.signal);
 		if (resolved) {
 			request.currentUser = resolved.session.user;
 			request.sessionToken = resolved.token;
