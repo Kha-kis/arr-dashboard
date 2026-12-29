@@ -43,6 +43,18 @@ type RefreshErrorCategory =
 	| "transaction-error"
 	| "unknown";
 
+/** Only fixed reasons. Provider errors and persisted progress can contain private values. */
+function episodeOutcomeReason(category: unknown) {
+	switch (category) {
+		case "parent-refresh-unavailable":
+		case "parent-refresh-in-progress":
+		case "identity-unavailable":
+			return category;
+		default:
+			return "no-publication";
+	}
+}
+
 function classifyRefreshError(error: unknown): RefreshErrorCategory {
 	if (typeof error !== "object" || error === null) return "unknown";
 	try {
@@ -285,6 +297,12 @@ const plexEpisodeCacheSchedulerPlugin = fastifyPlugin(
 						errors: result.errors,
 						refreshedShows: result.refreshedShows,
 						complete: result.complete,
+						...(!result.superseded && (result.errors > 0 || result.retryCategory)
+							? {
+									reason: episodeOutcomeReason(result.retryCategory),
+									runnerStage: diagnostics.stage,
+								}
+							: {}),
 					},
 					"Plex episode cache refresh completed",
 				);

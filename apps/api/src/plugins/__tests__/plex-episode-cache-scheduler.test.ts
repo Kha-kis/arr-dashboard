@@ -679,6 +679,41 @@ describe("Plex episode scheduler continuations", () => {
 		},
 	);
 
+	it.each([
+		["parent-refresh-unavailable", 1, "parent-refresh-unavailable"],
+		["parent-refresh-in-progress", 0, "parent-refresh-in-progress"],
+		["identity-unavailable", 1, "identity-unavailable"],
+		["do-not-log-service", 1, "no-publication"],
+	] as const)(
+		"reports a safe reason for an episode outcome %s without provider data",
+		async (retryCategory, errors, expectedReason) => {
+			(app.prisma.serviceInstance.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
+				{ id: "private-instance", label: "private-label" },
+			]);
+			mocks.refresh.mockImplementationOnce(async (input) => {
+				if (input.diagnostics) input.diagnostics.stage = "failure-recording";
+				return {
+					complete: false,
+					errors,
+					retryCategory,
+					errorMessages: ["do-not-log-error"],
+					refreshedShows: 0,
+					upserted: 0,
+				};
+			});
+			await app.ready();
+			await vi.advanceTimersByTimeAsync(5 * 60_000);
+			const records = serializedLogs
+				.map((line) => JSON.parse(line))
+				.filter((entry) => entry.category === "plex-episode-cache-refresh-completed");
+			expect(records).toMatchObject([
+				{ errors, complete: false, reason: expectedReason, runnerStage: "failure-recording" },
+			]);
+			expect(JSON.stringify(records)).not.toMatch(/do-not-log|private-instance|private-label/);
+			expect(mocks.refresh).toHaveBeenCalledOnce();
+		},
+	);
+
 	it("uses fresh stage diagnostics for every exception retry", async () => {
 		(app.prisma.serviceInstance.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
 			{ id: "a", label: "A" },

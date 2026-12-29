@@ -16,6 +16,7 @@ import type {
 	MostConcurrentResponse,
 	PlaysByDateResponse,
 	PlexAccountsResponse,
+	PlexEvidenceSummary,
 	PlexIdentityResponse,
 	PlexNowPlayingResponse,
 	PlexOnDeckResponse,
@@ -69,7 +70,8 @@ import {
 	triggerPlexScan,
 	updatePlexTag,
 } from "../../lib/api-client/plex";
-import { POLLING_REALTIME } from "../../lib/polling-intervals";
+import { getPlexEvidenceFromError } from "../../lib/plex-evidence";
+import { POLLING_REALTIME, POLLING_STANDARD } from "../../lib/polling-intervals";
 import { plexKeys } from "../../lib/query-keys";
 import { useEnrichableItems } from "../useEnrichableItems";
 import { readCacheHealth } from "./library-publications";
@@ -199,11 +201,28 @@ export const usePlexTagMutation = () => {
 // Recently Added (Phase 1 - F1)
 // ============================================================================
 
+// Before the first publication these widgets return 503 with the running
+// attempt. A later error supersedes any retained in-progress response.
+function dashboardCollectionInterval({
+	state,
+}: {
+	state: { data: { evidence?: PlexEvidenceSummary } | undefined; error: unknown };
+}) {
+	if (state.error != null) {
+		if (!(state.error instanceof ApiError) || state.error.status !== 503) return false;
+		return getPlexEvidenceFromError(state.error)?.attemptState === "in_progress"
+			? POLLING_STANDARD
+			: false;
+	}
+	return state.data?.evidence?.attemptState === "in_progress" ? POLLING_STANDARD : false;
+}
+
 export const useRecentlyAdded = (limit = 20, enabled = true) => {
 	return useQuery<PlexRecentlyAddedResponse>({
 		queryKey: plexKeys.recentlyAdded(limit),
 		queryFn: () => fetchRecentlyAdded(limit),
 		staleTime: 5 * 60_000,
+		refetchInterval: dashboardCollectionInterval,
 		enabled,
 	});
 };
@@ -230,6 +249,7 @@ export const useOnDeck = (enabled = true) => {
 		queryKey: plexKeys.onDeck(),
 		queryFn: fetchOnDeck,
 		staleTime: 5 * 60_000,
+		refetchInterval: dashboardCollectionInterval,
 		enabled,
 	});
 };

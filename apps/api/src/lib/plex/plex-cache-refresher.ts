@@ -601,6 +601,7 @@ export async function refreshPlexCacheWithAttempt(
 								attemptStartedAt: attempt.attemptedAt,
 								beginTerminalCollection: readContext.beginTerminalCollection,
 								collectionId: readContext.collectionId,
+								signal: readContext.signal,
 							},
 						),
 					context.signal,
@@ -1054,6 +1055,7 @@ export async function collectSettledPlexCacheLiveEvidence(
 	options: {
 		attemptStartedAt?: Date;
 		beginTerminalCollection?: () => void;
+		signal?: AbortSignal;
 		onReadFailure?: () => void;
 		collectionId?: PlexReadContext["collectionId"];
 	} = {},
@@ -1235,6 +1237,9 @@ export async function collectSettledPlexCacheLiveEvidence(
 			},
 		};
 	} catch (error) {
+		// The outer budget records the actual last request and reason. Don't
+		// turn its cancellation into an unrelated verification failure.
+		if (options.signal?.aborted) throw new Error("Plex canonical collection cancelled.");
 		reportRejection(
 			error instanceof CanonicalCollectionRejected ? error.reason : "settlement-unavailable",
 			error instanceof CanonicalCollectionRejected ? error.catalogChanges : undefined,
@@ -1268,6 +1273,7 @@ export async function collectPlexCacheLiveEvidence(
 	options: {
 		preserveProviderDuplicates?: boolean;
 		onReadFailure?: () => void;
+		signal?: AbortSignal;
 		attemptStartedAt?: Date;
 		settlementSections?: PlexSettlementLibrary[];
 		diagnostics?: PlexCollectionDiagnosticContext;
@@ -1339,6 +1345,7 @@ export async function collectPlexCacheLiveEvidence(
 		try {
 			accounts = await client.getAccounts();
 		} catch {
+			options.signal?.throwIfAborted();
 			accountsAvailable = false;
 			historyAttributionGap = true;
 			log.warn(
@@ -1547,6 +1554,7 @@ export async function collectPlexCacheLiveEvidence(
 				mappingUnits.push(mappingUnit);
 				libraryInventoryUnits.push(libraryUnit);
 			} catch {
+				options.signal?.throwIfAborted();
 				markIncomplete("librarySnapshotFetchFailures");
 				coverageFailure = true;
 				coverageUnits.push({
@@ -1583,6 +1591,7 @@ export async function collectPlexCacheLiveEvidence(
 		try {
 			history = await client.getHistory({ maxResults: 100_000, requireComplete: true });
 		} catch {
+			options.signal?.throwIfAborted();
 			historyAvailable = false;
 			historyAttributionGap = true;
 			log.warn(
@@ -1802,6 +1811,7 @@ export async function collectPlexCacheLiveEvidence(
 				}
 			}
 		} catch {
+			options.signal?.throwIfAborted();
 			onDeckFetchComplete = false;
 			markIncomplete("onDeckFetchFailures");
 			errors++;
@@ -1964,6 +1974,7 @@ export async function collectPlexCacheLiveEvidence(
 			try {
 				await client.verifyHistorySnapshot(history);
 			} catch (error) {
+				options.signal?.throwIfAborted();
 				// A moving history invalidates watch authority, not independently
 				// verified catalog evidence. Unexpected failures still fail closed.
 				if (classifyPlexHistoryFailure(error) === "unclassified") throw error;
@@ -2061,6 +2072,7 @@ export async function collectPlexCacheLiveEvidence(
 					throw new Error("Plex on-deck state changed before cache publication");
 				}
 			} catch (error) {
+				options.signal?.throwIfAborted();
 				if (incompleteReasons.onDeckFetchFailures === undefined) throw error;
 			}
 		}
@@ -2116,6 +2128,7 @@ export async function collectPlexCacheLiveEvidence(
 				innerStage = "positive-history-verification";
 				await verifyCollectedHistory();
 			} catch (error) {
+				options.signal?.throwIfAborted();
 				recordRejection("unexpected-failure");
 				errorMessages.push(
 					`Plex positive observation verification failed: ${getErrorMessage(error)}`,
@@ -2166,6 +2179,7 @@ export async function collectPlexCacheLiveEvidence(
 		}
 		logCompletion();
 	} catch (error) {
+		options.signal?.throwIfAborted();
 		recordRejection("unexpected-failure");
 		complete = false;
 		const msg = `Plex cache refresh failed: ${getErrorMessage(error)}`;
