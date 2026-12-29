@@ -31,20 +31,24 @@ async function admitPeriodicTick<T>(
 				return operation();
 			});
 		});
-	try {
-		return await attempt();
-	} catch (error) {
-		if (entered || signal.aborted || !isRestoreRuntimeContention(error)) throw error;
-		// The first ticket is settled. Hold only the registry reservation while
-		// waiting. Obtain fresh ownership and maintenance checks exactly once.
+	// Keep the short path for brief writers. One last wait covers the rest of
+	// SQLite's five-second busy budget without holding a ticket or polling.
+	let refusal: unknown;
+	for (const waitMs of [200, 4_800]) {
 		try {
-			await delay(200, undefined, { signal });
-		} catch {
-			throw error;
+			return await attempt(refusal);
+		} catch (error) {
+			if (entered || signal.aborted || !isRestoreRuntimeContention(error)) throw error;
+			refusal = error;
 		}
-		if (signal.aborted) throw error;
-		return attempt(error);
+		try {
+			await delay(waitMs, undefined, { signal });
+		} catch {
+			throw refusal;
+		}
+		if (signal.aborted) throw refusal;
 	}
+	return attempt(refusal);
 }
 
 declare module "fastify" {

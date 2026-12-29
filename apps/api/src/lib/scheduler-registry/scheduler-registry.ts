@@ -103,7 +103,7 @@ export interface TrackOptions {
 	 * all other values allow the run to proceed.
 	 */
 	concurrency?: JobConcurrency;
-	/** Opt in to a single fresh pre-entry proof on SQLite contention. The job owns cancellation. */
+	/** Opt in to bounded fresh pre-entry proofs on SQLite contention. The job owns cancellation. */
 	retryBusyAdmission?: AbortSignal;
 }
 
