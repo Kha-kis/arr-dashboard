@@ -8,6 +8,7 @@ import {
 	withIndependentCleanupOperationGuard,
 } from "../library-cleanup/cleanup-maintenance-gate.js";
 import { loggers } from "../logger.js";
+import type { QueueCleanerConfig } from "../prisma.js";
 import {
 	passthroughTickWrapper,
 	type TickWrapper,
@@ -28,6 +29,11 @@ import {
 import { queueCleanerSqliteDiagnosticsFrom } from "./sqlite-contention-diagnostics.js";
 
 const log = loggers.scheduler;
+
+interface ScheduledClean {
+	sameSchedule(config: QueueCleanerConfig & { instance: { userId: string } }): boolean;
+	onReportingDeadline(): void;
+}
 
 /**
  * Error thrown when scheduler operations are attempted before initialization.
@@ -169,7 +175,7 @@ class QueueCleanerScheduler {
 					// A pending proof can outlive stop(), including a stop/start pair.
 					if (!current()) return Promise.resolve();
 					tickStarted = true;
-					return this.tick();
+					return this.tick(current);
 				}, current)
 					.then(() => {
 						if (!tickStarted) return;
@@ -507,7 +513,7 @@ class QueueCleanerScheduler {
 	 * Main scheduler tick — runs every minute.
 	 * Note: Errors are re-thrown so the outer handler in start() can track failures.
 	 */
-	private async tick(): Promise<void> {
+	private async tick(current: () => boolean): Promise<void> {
 		if (!this.app || this.shuttingDown) return;
 
 		// Clean up old entries to prevent memory growth (moved from getHealth to avoid mutation in getter)
@@ -520,7 +526,7 @@ class QueueCleanerScheduler {
 			await this.decayStrikes();
 
 			// Then process scheduled cleans
-			await this.processScheduledCleans();
+			await this.processScheduledCleans(current);
 		} catch (error) {
 			log.error({ err: error }, "Queue cleaner tick error");
 			// Re-throw so outer handler tracks failure for health monitoring
@@ -581,12 +587,12 @@ class QueueCleanerScheduler {
 	 * Check for configs that are due to run and execute them.
 	 * Each instance is processed independently - one failure doesn't stop others.
 	 */
-	private async processScheduledCleans(): Promise<void> {
-		if (!this.app || this.shuttingDown) return;
-
+	private async processScheduledCleans(current = () => !this.shuttingDown): Promise<void> {
+		const app = this.app;
+		if (!app || !current()) return;
 		const now = new Date();
 
-		const configs = await this.app.prisma.queueCleanerConfig
+		const configs = await app.prisma.queueCleanerConfig
 			.findMany({
 				where: { enabled: true },
 				include: { instance: true },
@@ -600,7 +606,7 @@ class QueueCleanerScheduler {
 				throw new Error("Queue Cleaner scheduled configuration read failed", { cause: error });
 			});
 
-		if (this.shuttingDown) return;
+		if (!current()) return;
 		const dueConfigs = configs.filter((config) => {
 			const lastRun = config.lastRunAt ?? new Date(0);
 			const nextRun = new Date(lastRun.getTime() + config.intervalMins * 60 * 1000);
@@ -628,35 +634,75 @@ class QueueCleanerScheduler {
 				notifyReportingDeadline = resolve;
 			});
 			this.cleaningInProgress.add(config.instanceId);
-			const ownedRun = this.runClean(config.instanceId, notifyReportingDeadline)
-				.catch((error) => {
+			const launch = async () => {
+				// A provider action can outlive the transaction recording lastRunAt.
+				// Startup also converts interrupted running rows to errors. Neither
+				// case should make the next minute tick a new live attempt.
+				if (!config.dryRunMode) {
+					const [recent] = await app.prisma.queueCleanerLog
+						.findMany({
+							where: {
+								instanceId: config.instanceId,
+								instance: { userId: config.instance.userId },
+								isDryRun: false,
+								status: { in: ["running", "error"] },
+								startedAt: { gt: new Date(now.getTime() - config.intervalMins * 60_000) },
+							},
+							select: { id: true },
+							take: 1,
+						})
+						.catch(() => {
+							log.error(
+								{ instanceId: config.instanceId, stage: "recent-activity-read" },
+								"Queue Cleaner scheduled Activity check failed",
+							);
+							throw new Error("Queue Cleaner scheduled Activity check failed");
+						});
+					if (recent) return;
+				}
+				// Stop retires pending checks. Once runClean accepts a producer,
+				// shutdown must drain its result and any notifications.
+				if (!current()) return;
+				return this.runClean(config.instanceId, {
+					// A fresh config read must not turn a preview into a live clean
+					// or use an interval different from the one checked above.
+					sameSchedule: (fresh) =>
+						fresh.instance.userId === config.instance.userId &&
+						fresh.id === config.id &&
+						fresh.enabled === config.enabled &&
+						fresh.dryRunMode === config.dryRunMode &&
+						fresh.intervalMins === config.intervalMins &&
+						fresh.lastRunAt?.getTime() === config.lastRunAt?.getTime(),
+					onReportingDeadline: notifyReportingDeadline,
+				}).catch((error) => {
 					log.error(
 						{ err: error, instanceId: config.instanceId },
 						"Unexpected error during scheduled clean",
 					);
-				})
-				.finally(() => {
-					this.cleaningInProgress.delete(config.instanceId);
 				});
+			};
+			const ownedRun = launch().finally(() => {
+				this.cleaningInProgress.delete(config.instanceId);
+			});
 			// Each instance remains joined until its own executor reaches the existing
 			// reporting deadline or its complete result work settles. A slow instance
 			// cannot release the tick before a peer whose own work is still pre-deadline.
 			return Promise.race([ownedRun, reportingDeadline]);
 		});
-		await Promise.allSettled(scheduledRuns);
+		const results = await Promise.allSettled(scheduledRuns);
+		const failure = results.find((result) => result.status === "rejected");
+		if (failure) throw failure.reason;
 	}
 
 	/**
 	 * Execute a clean for an instance.
 	 */
-	private runClean(instanceId: string, onReportingDeadline?: () => void): Promise<void> {
+	private runClean(instanceId: string, scheduled?: ScheduledClean): Promise<void> {
 		if (this.shuttingDown) return Promise.resolve();
-		return this.trackWork(
-			this.trackClean(() => this.runCleanWork(instanceId, onReportingDeadline)),
-		);
+		return this.trackWork(this.trackClean(() => this.runCleanWork(instanceId, scheduled)));
 	}
 
-	private async runCleanWork(instanceId: string, onReportingDeadline?: () => void): Promise<void> {
+	private async runCleanWork(instanceId: string, scheduled?: ScheduledClean): Promise<void> {
 		const app = this.app;
 		if (!app) return;
 
@@ -701,6 +747,8 @@ class QueueCleanerScheduler {
 			}
 			return;
 		}
+
+		if (scheduled && !scheduled.sameSchedule(config)) return;
 
 		// Create log entry
 		const logEntry = await app.prisma.queueCleanerLog
@@ -750,7 +798,7 @@ class QueueCleanerScheduler {
 			let result: CleanerResult;
 			if (first === "deadline") {
 				exceededReportingDeadline = true;
-				onReportingDeadline?.();
+				scheduled?.onReportingDeadline();
 				const warningMessage =
 					"Queue clean has not produced a final result after " +
 					String(MAX_CLEAN_DURATION_MS / 1000) +

@@ -194,7 +194,7 @@ async function boot(
 		}
 		if (options.stale) {
 			const row = await native.prisma.queueCleanerLog.create({
-				data: { instanceId: instance.id, status: "running" },
+				data: { instanceId: instance.id, status: "running", startedAt: new Date() },
 			});
 			staleId = row.id;
 			owned.logs.push({ id: row.id, instanceId: instance.id, userId: owner });
@@ -270,6 +270,20 @@ async function boot(
 	const startupRead = logModel.findMany.bind(logModel);
 	const startupReads: { findMany: AwaitOnly<typeof logModel.findMany> } = logModel;
 	vi.spyOn(startupReads, "findMany").mockImplementation(async (args) => {
+		if (args?.where?.instanceId === id) {
+			expect(args).toEqual({
+				where: {
+					instanceId: id,
+					instance: { userId: owner },
+					status: { in: ["running", "error"] },
+					isDryRun: false,
+					startedAt: { gt: new Date(Date.now() - config.intervalMins * 60_000) },
+				},
+				select: { id: true },
+				take: 1,
+			});
+			return startupRead(args);
+		}
 		expect(args).toEqual({ where: { status: "running" } });
 		const rows = await startupRead(args);
 		expect(rows.map((row) => row.id)).toEqual(staleId ? [staleId] : []);
@@ -827,7 +841,7 @@ afterEach(async () => {
 	vi.useRealTimers();
 });
 describe("Queue Cleaner accepted notification handoff", () => {
-	it("reaps actual stale native logs before opening admission without immediate cleanup", async () => {
+	it("reaps native logs before opening admission and waits a full interval after the interrupted start", async () => {
 		const f = await boot({ stale: true, origin: "scheduled" });
 		expect(f.state.readySettled).toBe(true);
 		expect(await f.native.run(async () => "native-ready")).toBe("native-ready");
@@ -846,6 +860,12 @@ describe("Queue Cleaner accepted notification handoff", () => {
 		expect(f.counts.executor).toBe(0);
 		expect(rows.events).toEqual([]);
 		expect(f.sent).toEqual([]);
+		await f.start();
+		await f.idle();
+		expect(f.counts.executor).toBe(0);
+		expect(f.scheduler.getHealth().consecutiveFailures).toBe(0);
+		expect((await f.outcome()).jobs).toEqual(rows.jobs);
+		vi.setSystemTime(new Date(Date.now() + f.config.intervalMins * 60_000));
 		await f.start();
 		await f.idle();
 		expect(f.counts.executor).toBe(1);
