@@ -379,7 +379,7 @@ jobs:
       github.repository == 'Kha-kis/arr-dashboard' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main' &&
-      github.event.before == '058add40c0c44c6c5cff8e7a4c76a11867e2bb64' &&
+      github.event.before == '4113a5a2271cd2841aa3aea3b32ea2531f7cb257' &&
       github.event.after == github.event.pull_request.head.sha &&
       github.run_attempt == '1'
     runs-on: ${{ matrix.runner }}
@@ -398,8 +398,8 @@ jobs:
       TEST_SERIES: ${{ matrix.series }}
       TEST_JOURNAL: ${{ matrix.journal }}
       EXPECTED_ARCH: ${{ matrix.arch }}
-      TEST_REVISION: "66a2d8b6cec65905ee22d04f28e99ea7fab94b8c"
-      TEST_TREE: "7b3a2b3b0b5a0489c27bd295653771846cdc7375"
+      TEST_REVISION: "29a95a7eee0852d95a8cba7eee4cb66bbd28766c"
+      TEST_TREE: "1b62673acb7b1d5f60a1fa91409381249ca0f0d1"
       BASELINE: "76e5c9212676d46dc0e40c8d7f8bac0019f17690"
       BASELINE_TREE: "fd8e4dcb998d3dad1225b99b7edd2f586f5fa5d3"
     steps:

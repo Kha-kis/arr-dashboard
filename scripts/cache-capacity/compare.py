@@ -97,6 +97,14 @@ def validate_container(info, cid, label, volume, image):
 
 
 def summarize(log):
+    # Malformed JSON or timestamps must not leak their input to a hosted traceback.
+    try:
+        return _summarize(log)
+    except (ArithmeticError, AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        raise AssertionError("invalid capacity metric") from None
+
+
+def _summarize(log):
     metric = []
     retention = 0
     failures = {}
@@ -104,7 +112,10 @@ def summarize(log):
     counts = dict(completed=0, superseded=0, incomplete=0, retryable=0)
     for line in log.splitlines():
         if line.startswith("CAPACITY_V1 "):
-            metric.append(json.loads(line.split(" ", 1)[1]))
+            reading = json.loads(line.split(" ", 1)[1])
+            assert isinstance(reading, dict)
+            assert all(counter(reading[k]) for k in ("t", "pid", "rss", "heap", "maxRssKiB"))
+            metric.append(reading)
         elif line.startswith("{"):
             try:
                 event = json.loads(line)
@@ -114,17 +125,20 @@ def summarize(log):
                 continue
             category = event.get("category")
             if category == "native-inventory-retention":
-                retention += int(event["deletedRows"])
+                assert counter(event["deletedRows"])
+                retention += event["deletedRows"]
+                assert counter(retention)
             elif category == "native-inventory-work":
                 stamp = event["time"]
                 stamp = ms(stamp) if isinstance(stamp, str) else stamp
-                assert type(stamp) is int and stamp > 0
+                assert counter(stamp) and stamp > 0
                 ticks.append(stamp)
                 # retryable includes ordinary yields when a slice runs out of pages.
                 for name in counts:
                     value = event[name]
-                    assert type(value) is int and value >= 0
+                    assert counter(value)
                     counts[name] += value
+                    assert counter(counts[name])
             elif category in (
                 "native-inventory-slice-overdue",
                 "unexpected-execution-error",
@@ -310,6 +324,89 @@ def inventory_event(prior, event):
     return prior
 
 
+def counter(n):
+    return type(n) is int and 0 <= n <= 2**53 - 1
+
+
+def verify_timing(event):
+    assert set(event) == {"event", "elapsed", "snapshot", "rows"}
+    assert counter(event["elapsed"]) and counter(event["snapshot"])
+    assert isinstance(event["rows"], list) and len(event["rows"]) == 3
+    for row in event["rows"]:
+        assert isinstance(row, list) and len(row) == 8
+        runs, failures, start, finish, failure, duration, running, admission = row
+        assert counter(runs) and counter(failures) and failures <= runs
+        assert all(x is None or counter(x) for x in (start, finish, failure, duration))
+        assert type(running) is bool and type(admission) is bool
+
+
+def verify_trial(event, index):
+    assert set(event) == {"event", "elapsed", "slot", "offset", "heldUs", "primary", "companion"}
+    assert counter(event["slot"]) and event["slot"] == index < 96
+    assert counter(event["elapsed"]) and counter(event["heldUs"]) and event["heldUs"] > 0
+    expected = (None, -13, 13, 0, -13, 0, None, 13, 0, 13, -13, None, 13, None, 0, -13)
+    offset = expected[index % len(expected)]
+    assert event["offset"] == offset and type(event["offset"]) is type(offset)
+    assert (event["companion"] is None) == (offset is None)
+    for row in (
+        (event["primary"], event["companion"]) if offset is not None else (event["primary"],)
+    ):
+        assert isinstance(row, list) and len(row) == 3 and all(counter(x) for x in row)
+        assert row[1] <= row[2]
+    # Keep all assigned observations, even if a delayed launch misses the hold.
+    # Compare completion separately. A response after release is still valid.
+    return event["primary"][0] < event["heldUs"]
+
+
+def http_timings(log):
+    # Join only unambiguous Activity requests. Keep identifiers and URLs private.
+    starts, finishes, duplicates = {}, {}, set()
+    for line in log.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        key = event.get("reqId")
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{8}", key):
+            continue
+        req = event.get("req")
+        if event.get("msg") == "incoming request" and isinstance(req, dict):
+            if key in starts:
+                duplicates.add(key)
+            starts[key] = None
+            if (
+                req.get("method") == "GET"
+                and req.get("url") == "/api/queue-cleaner/logs?pageSize=25"
+            ):
+                try:
+                    stamp = ms(event.get("time"))
+                    if counter(stamp):
+                        starts[key] = stamp
+                except (
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    OverflowError,
+                    OSError,
+                    AssertionError,
+                ):
+                    pass
+        if event.get("msg") == "request completed":
+            if key in finishes:
+                duplicates.add(key)
+            duration = event.get("responseTime")
+            finishes[key] = None
+            if type(duration) in (float, int) and 0 <= duration <= 60000:
+                finishes[key] = round(duration * 1000)
+    return sorted(
+        [stamp, finishes[key]]
+        for key, stamp in starts.items()
+        if stamp is not None and key not in duplicates and finishes.get(key) is not None
+    )
+
+
 def sample_request(stream, event):
     assert set(event) == {
         "event",
@@ -357,6 +454,10 @@ def exercise(cid, journal, phase, arch, data):
     ]
     result = None
     sample = None
+    timed = False
+    cut = post = None
+    trials = missed = 0
+    http_failure = False
     series = {name: [] for name in ("idle", "normal", "stress", "locked")}
     with subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
@@ -376,12 +477,81 @@ def exercise(cid, journal, phase, arch, data):
                 "jobs",
                 "read-recovered",
                 "request",
+                "trial",
+                "timing",
+                "window",
+                "post",
             }
             assert result is None
+            if event["event"] == "failure":
+                stage = event.get("stage")
+                stages = (
+                    "isolation",
+                    "readers",
+                    "configuration",
+                    "restart",
+                    "manual",
+                    "scheduling",
+                    "cooldown",
+                    "final",
+                )
+                location = event.get("lines")
+                lines = [
+                    v
+                    for v in (location[:6] if isinstance(location, list) else [])
+                    if isinstance(v, str) and re.fullmatch(r"\.mjs:[0-9]{1,5}:[0-9]{1,5}", v)
+                ]
+                emit(
+                    journal,
+                    step=phase,
+                    failure=stage if stage in stages else "unknown",
+                    lines=lines,
+                )
+                raise AssertionError("driver failed")
+            assert not http_failure
+            if event["event"] == "http-failure":
+                status = event.get("status")
+                assert type(status) is int and 100 <= status <= 599
+                emit(journal, step=phase, httpFailure=status, cooldown=cut is not None)
+                http_failure = True
+                continue
+            if timed:
+                assert event["event"] == "timing"
+            if event["event"] == "timing":
+                assert timed
+                verify_timing(event)
+                for row, key in zip(event["rows"][1:], ("inventory", "retention")):
+                    status = sample[key]
+                    assert row[:3] == [status["runs"], status["failures"], status["last"]]
+            timed = event["event"] == "jobs"
+            if cut is not None:
+                assert event["event"] in ("trial", "post", "result")
+                assert counter(event["elapsed"]) and event["elapsed"] >= cut["elapsed"]
+            if event["event"] == "window":
+                assert data.get("paired") is True and phase == "first"
+                assert set(event) == {"event", "elapsed", "cutMs"}
+                assert counter(event["cutMs"]) and event["cutMs"] > 0
+                assert counter(event["elapsed"]) and sample and sample["terminal"]
+                assert sample["elapsed"] <= event["elapsed"] and all(series.values())
+                cut = event
+            if event["event"] == "trial":
+                assert cut and post is None
+                if not verify_trial(event, trials):
+                    missed += 1
+                trials += 1
+            if event["event"] == "post":
+                assert cut and post is None and trials == 96
+                verify_timing(event)
+                assert event["snapshot"] >= cut["cutMs"]
+                for row, key in zip(event["rows"][1:], ("inventory", "retention")):
+                    assert row[0] >= sample[key]["runs"] and row[1] == 0
+                post = event
             if event["event"] == "request":
                 assert data.get("paired") is True
                 sample_request(series, event)
             if event["event"] == "result" and data.get("paired"):
+                assert cut and post and post["elapsed"] <= event["elapsed"]
+                assert trials == 96 and missed == 0
                 finish_requests(series, event["requests"])
             if event["event"] in ("jobs", "result"):
                 sample = inventory_event(sample, event)
@@ -392,7 +562,42 @@ def exercise(cid, journal, phase, arch, data):
                 assert event["journal"] == journal
                 result = event
         assert proc.wait(timeout=15) == 0 and result
-    return result
+    return {**result, "window": cut} if cut else result
+
+
+def log_text(cid, *options):
+    return subprocess.run(
+        ["docker", "logs", *options, cid],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=60,
+        check=True,
+    ).stdout.decode(errors="replace")
+
+
+def split_window(cid, journal, phase, log, window):
+    # The host and container share CLOCK_REALTIME. Docker's --until limits
+    # both streams before computing original peaks, worker totals and pressure.
+    cut = window["cutMs"]
+    seconds, fraction = divmod(cut, 1000)
+    active = log_text(cid, "--until", f"{seconds}.{fraction:03d}")
+    before = summarize(active)
+    whole = summarize(log)
+    assert not whole["unhandled"] and not whole["failures"]
+    # A worker can commit before its parent's aggregate log arrives. The
+    # committed projection is already empty at the cut. Audit all receipts
+    # through shutdown and retain the actual pre-cut count independently.
+    assert whole["samples"] > before["samples"]
+    assert before["reclaimed"] <= whole["reclaimed"] == 3 * 24025
+    timings = http_timings(log)
+    emit(
+        journal,
+        step=phase,
+        httpTimings=[row for row in timings if row[0] <= cut],
+        trialHttpTimings=[row for row in timings if row[0] > cut],
+    )
+    emit(journal, step=phase, wholeStats=whole)
+    return before
 
 
 def run(journal, image, opts, arch, rev, *, paired=False):
@@ -499,18 +704,16 @@ def run(journal, image, opts, arch, rev, *, paired=False):
                     counts = None
                 emit(journal, step=phase, failureTail=counts)
         # Read both streams locally, publish only the allowlisted numeric summary.
-        log = subprocess.run(
-            ["docker", "logs", cid],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-            check=True,
-        ).stdout.decode(errors="replace")
-        stats = summarize(log)
+        log = log_text(cid)
+        stats = (
+            split_window(cid, journal, phase, log, result["window"]) if paired else summarize(log)
+        )
         emit(journal, step=phase, stats=stats)
         assert not stats["unhandled"] and not stats["failures"]
         if phase != "check":
-            assert stats["ticks"] > 0 and stats["reclaimed"] == 3 * 24025
+            assert stats["ticks"] > 0
+            if not paired:
+                assert stats["reclaimed"] == 3 * 24025
         expected = result["terminal"]
         if phase == "check":
             assert data["expected"] == expected

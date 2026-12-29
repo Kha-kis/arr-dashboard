@@ -443,18 +443,234 @@ class Controls(unittest.TestCase):
                 proc.wait.assert_called_once_with(timeout=15)
                 return value
 
-        self.assertEqual(collect([record, result]), result)
-        self.assertEqual(collect([*observations, record, diagnostic], True), diagnostic)
+        timing = dict(
+            event="timing", elapsed=10, snapshot=9, rows=[[2, 0, 7, 8, None, 1, False, False]] * 3
+        )
+        offsets = (None, -13, 13, 0, -13, 0, None, 13, 0, 13, -13, None, 13, None, 0, -13)
+        steps = [
+            dict(
+                event="trial",
+                elapsed=8,
+                heldUs=275000,
+                slot=n,
+                offset=d,
+                primary=[0, 20, 25],
+                companion=None if d is None else [10, 20, 25],
+            )
+            for n, d in enumerate(offsets * 6)
+        ]
+        cut = dict(event="window", elapsed=10, cutMs=10)
+        post = {**timing, "event": "post", "snapshot": 12, "elapsed": 12}
+        pre = [*observations, record, timing]
+        for step in steps:
+            step["elapsed"] = 11
+        self.assertEqual(collect([record, timing, result]), result)
+        self.assertEqual(
+            collect([*pre, cut, *steps, post, diagnostic], True), {**diagnostic, "window": cut}
+        )
+        # Responses can cross rollback. A late companion is retained, never filtered.
+        cross = {**steps[0], "primary": [17, 275000, 310000]}
+        late = {**steps[1], "companion": [300000, 10, 20]}
+        self.assertTrue(host.verify_trial(cross, 0))
+        self.assertTrue(host.verify_trial(late, 1))
+        self.assertFalse(host.verify_trial({**steps[0], "primary": [275000, 1, 3]}, 0))
+        self.assertEqual(
+            collect([*pre, cut, cross, late, *steps[2:], post, diagnostic], True),
+            {**diagnostic, "window": cut},
+        )
+        # Preserve safe stage/status on a failed request after the cutoff.
+        with (
+            patch.object(host, "emit") as feedback,
+            patch.object(host.subprocess, "Popen") as popen,
+        ):
+            error = dict(event="http-failure", status=429, operation="not-public")
+            failure = dict(
+                event="failure",
+                stage="cooldown",
+                lines=[".mjs:100:21", "not-public"],
+                code="not-public",
+            )
+            proc = popen.return_value.__enter__.return_value
+            proc.stdout = list(map(json.dumps, [*pre, cut, error, failure]))
+            proc.wait.return_value = 1
+            with self.assertRaisesRegex(AssertionError, "driver failed"):
+                host.exercise(
+                    C_ID,
+                    "wal",
+                    "first",
+                    "amd64",
+                    dict(key="secret", password="secret", paired=True),
+                )
+            self.assertEqual(
+                feedback.call_args_list[-2].kwargs,
+                dict(step="first", httpFailure=429, cooldown=True),
+            )
+            self.assertEqual(
+                feedback.call_args.kwargs,
+                dict(step="first", failure="cooldown", lines=[".mjs:100:21"]),
+            )
+            self.assertNotIn("not-public", str(feedback.call_args_list))
+            popen.assert_called_once()
+        for bad in (
+            {**timing, "extra": "private"},
+            {**timing, "rows": timing["rows"][:2]},
+            {**timing, "snapshot": True},
+            {**timing, "rows": [[2, 0, 1, 4, None, 3, False, False]] * 3},
+            {**timing, "rows": [[2, 0, 7, 8, None, 1, 1, "private"]] * 3},
+        ):
+            with self.assertRaises(AssertionError):
+                collect([record, bad, result])
+        for patch_ in (
+            dict(extra="private"),
+            dict(heldUs=False),
+            dict(slot=1),
+            dict(primary=[0, 3, 2]),
+            dict(offset=0),
+            dict(companion=[1, 2, 3]),
+        ):
+            with self.assertRaises(AssertionError):
+                host.verify_trial({**steps[0], **patch_}, 0)
+        with self.assertRaises(AssertionError):
+            host.verify_trial({**steps[3], "offset": False}, 3)
         for stream, paired in (
             ([result], False),
-            ([record, result, record], False),
-            ([{**record, "terminal": False}, result], False),
+            ([record, result], False),
+            ([record, timing, result, record], False),
+            ([steps[0], record, timing, result], False),
+            ([*pre, cut, *steps[:-1], post, diagnostic], True),
+            ([*pre, cut, *steps, steps[-1], post, diagnostic], True),
+            ([*pre, *steps, post, diagnostic], True),
+            ([*pre, cut, *steps, diagnostic], True),
+            ([*pre, cut, *steps, post, post, diagnostic], True),
+            ([*pre, cut, *steps, post, observations[1], diagnostic], True),
+            ([*pre, cut, *steps, {**post, "snapshot": 9}, diagnostic], True),
+            (
+                [
+                    *pre,
+                    cut,
+                    *steps,
+                    {**post, "rows": [[2, 1, 7, 8, 6, 1, False, False]] * 3},
+                    diagnostic,
+                ],
+                True,
+            ),
+            ([*pre, {**cut, "cutMs": True}, *steps, post, diagnostic], True),
+            (
+                [*pre, cut, {**steps[0], "primary": [300000, 3, 4]}, *steps[1:], post, diagnostic],
+                True,
+            ),
+            ([*pre, cut, *steps, post, record, timing, diagnostic], True),
+            ([{**record, "terminal": False}, timing, result], False),
             ([{**record, "event": "failure"}], False),
-            ([*observations, record, diagnostic], False),
-            ([*observations[1:], record, diagnostic], True),
+            ([*observations, record, timing, diagnostic], False),
+            ([*observations[1:], record, timing, cut, *steps, post, diagnostic], True),
         ):
             with self.assertRaises(AssertionError):
                 collect(stream, paired)
+
+    def test_original_window_excludes_controlled_observations(self):
+        # A large peak and an extra tick after the cut may not enter the active series.
+        cut = {"cutMs": 1796083200021}
+
+        def req(key, time):
+            return "\n".join(
+                map(
+                    json.dumps,
+                    [
+                        dict(
+                            msg="incoming request",
+                            reqId=key,
+                            time=time,
+                            req=dict(method="GET", url="/api/queue-cleaner/logs?pageSize=25"),
+                        ),
+                        dict(msg="request completed", reqId=key, responseTime=42),
+                    ],
+                )
+            )
+
+        active = logs() + "\n" + req("00112233", "2026-12-01T00:00:00.018Z")
+        extra = [
+            sensor(4002).replace("512", "8192"),
+            json.dumps(
+                dict(
+                    category="native-inventory-work",
+                    time="2026-12-01T00:00:00.024Z",
+                    completed=1,
+                    superseded=0,
+                    incomplete=0,
+                    retryable=0,
+                )
+            ),
+            req("11223344", "2026-12-01T00:00:00.029Z"),
+        ]
+        full = "\n".join([active, *extra])
+        with (
+            patch.object(host, "log_text", return_value=active) as read,
+            patch.object(host, "emit") as out,
+        ):
+            result = host.split_window(C_ID, "wal", "first", full, cut)
+            self.assertEqual(result, host.summarize(active))
+            read.assert_called_once_with(C_ID, "--until", "1796083200.021")
+            timings, totals = [call.kwargs for call in out.call_args_list]
+            self.assertEqual(timings["httpTimings"], [[1796083200018, 42000]])
+            self.assertEqual(timings["trialHttpTimings"], [[1796083200029, 42000]])
+            self.assertEqual(totals["wholeStats"]["ticks"], 2)
+            self.assertEqual(totals["wholeStats"]["heap"], 8192)
+            read.return_value = active.replace("72075", "48050")
+            deferred = host.split_window(C_ID, "wal", "first", full, cut)
+            self.assertEqual(deferred["reclaimed"], 48050)
+            self.assertEqual(out.call_args.kwargs["wholeStats"]["reclaimed"], 72075)
+            read.return_value = active
+            for bad in (
+                full.replace("72075", "48050"),
+                full.replace("72075", "96000"),
+                active,
+                full + "\nUnhandled rejection",
+                full + '\n{"category":"native-inventory-admission-failed"}',
+            ):
+                with self.assertRaises(AssertionError):
+                    host.split_window(C_ID, "wal", "first", bad, cut)
+
+    def test_truncated_or_hostile_metrics_do_not_reach_stdout(self):
+        for invalid in (
+            "CAPACITY_V1 private-value",
+            "CAPACITY_V1 "
+            + json.dumps(dict(t=3000, pid=101, rss=1, heap=0, maxRssKiB="private-value")),
+            sensor(3000).replace("512", '"private-value"'),
+            sensor(3000).replace("512", "true"),
+            sensor(3000).replace("2048", "-1"),
+            '{"category":"native-inventory-retention","deletedRows":"private-value"}',
+            '{"category":"native-inventory-work","time":"private-value"}',
+        ):
+            with self.assertRaises(AssertionError) as problem:
+                host.summarize(logs() + "\n" + invalid)
+            self.assertNotIn("private-value", str(problem.exception))
+            if problem.exception.__context__:
+                self.assertTrue(problem.exception.__suppress_context__)
+
+    def test_response_times_keep_only_unique_activity_matches(self):
+        a = dict(
+            msg="incoming request",
+            reqId="e0a00fd1",
+            time="2026-12-01T00:00:00.021Z",
+            req=dict(method="GET", url="/api/queue-cleaner/logs?pageSize=25", headers="secret"),
+        )
+        b = dict(msg="request completed", reqId=a["reqId"], responseTime=31.125, user="private")
+
+        def read(*rows):
+            return host.http_timings("invalid\n" + "\n".join(map(json.dumps, rows)))
+
+        self.assertEqual(read(a, b), [[1796083200021, 31125]])
+        for rows in (
+            (a, b, b),
+            (a, a, b),
+            (a,),
+            ({**a, "time": []}, b),
+            (a, {**b, "responseTime": True}),
+            (a, {**b, "reqId": "aaaaaaaa"}),
+            ({**a, "req": {**a["req"], "url": "/private"}}, b),
+        ):
+            self.assertEqual(read(*rows), [])
 
     def test_numeric_percentile_uses_each_profile_separately(self):
         series = {"stress": [x * 1000 for x in range(20, 0, -1)], "idle": [3000]}
@@ -706,11 +922,12 @@ class Controls(unittest.TestCase):
                 if phase != "first":
                     self.assertEqual(data["expected"]["history"], 3 if phase == "second" else 6)
                 return {
+                    "window": {"cutMs": 1999},
                     "terminal": {
                         "activity": "a" * 64 if phase == "first" else "b" * 64,
                         "history": 3 if phase == "first" else 6,
                         "heads": int(phase == "check" and fault == "mismatch"),
-                    }
+                    },
                 }
 
             def verify(_data, _journal, summary):
@@ -738,6 +955,13 @@ class Controls(unittest.TestCase):
                     command.side_effect = TimeoutError("do-not-print")
                 if fault in ("none", "pair"):
                     short = fault == "pair"
+                    if short:
+
+                        def output(args, **_kw):
+                            body = logs() if "--until" in args else logs() + "\n" + sensor(4002)
+                            return type("Output", (), {"stdout": body.encode()})
+
+                        command.side_effect = output
                     host.run("wal", IMAGE, OPTS, "amd64", REVISION, paired=short)
                     self.assertEqual("passed" in emitted.call_args.kwargs, not short)
                     self.assertEqual("windowOnly" in emitted.call_args.kwargs, short)

@@ -24,6 +24,8 @@ import {
 	when,
 } from "./observe.mjs";
 
+import { holdTrial, schedulerTimes } from "./timing.mjs";
+
 const [journal, phase, arch] = process.argv.slice(2);
 const file = "/config/prod.db";
 const started = Date.now();
@@ -62,6 +64,7 @@ async function observeInventory(terminal) {
 	const requestMs = Date.now() - started;
 	const response = await api("/api/system/jobs");
 	emit("jobs", inventorySample(observer, response, requestMs, Date.now() - started, terminal));
+	emit("timing", schedulerTimes(response));
 }
 
 function guard() {
@@ -112,6 +115,27 @@ async function api(path, body, expected = [200], mark) {
 		assert(cookie);
 	}
 	return r.json();
+}
+
+async function pairedCooldown() {
+	const before = verify(reader, target, journal, plexId, sonarrId);
+	assert.equal(before.history, 3);
+	const get = (mark) => api("/api/queue-cleaner/logs?pageSize=25", undefined, undefined, mark);
+	const peer = new DatabaseSync(file);
+	try {
+		peer.exec("PRAGMA busy_timeout=0");
+		// At most two new GETs every three seconds under the normal route limit.
+		// Keep the controlled series within this run's real cooldown and deadline.
+		for (let i = 0; i < 96; i++) {
+			await delay(3000);
+			if (stopError) throw stopError;
+			assert(Date.now() + 20000 < Math.min(started + limit, before.timing.latestDue));
+			emit("trial", await holdTrial(i, locker, peer, get, before.activity));
+		}
+	} finally {
+		peer.close();
+	}
+	assert.deepEqual(verify(reader, target, journal, plexId, sonarrId), before);
 }
 
 async function foreground(profile) {
@@ -491,7 +515,35 @@ try {
 	const terminal = verify(reader, target, journal, plexId, sonarrId);
 	await visible(view().history);
 	assert.equal((await api("/health")).status, "ok");
+	// Freeze the original workload before controlled reads. Authenticated GETs
+	// may also update session timestamps. Never attribute them to a read-only path.
+	const wire = input.paired ? { ...fixture.stats } : fixture.stats;
+	if (input.paired) {
+		stage = "cooldown";
+		emit("window", { cutMs: Date.now() });
+		await pairedCooldown();
+		const requestMs = Date.now() - started;
+		const after = await api("/api/system/jobs");
+		const later = structuredClone(jobs);
+		inventorySample({ jobs: later }, after, requestMs, Date.now() - started, true);
+		for (const id of ["native-inventory", "native-inventory-retention"]) {
+			assert(!later[id].disabled && later[id].failures === 0);
+		}
+		assert.equal((await api("/health")).status, "ok");
+		emit("post", schedulerTimes(after));
+	}
 	await finishProviders(providers, fixture.stats);
+	for (const name of [
+		"pages",
+		"repeats",
+		"changes",
+		"passes",
+		"queue",
+		"denied",
+		"interruptions",
+	]) {
+		assert.equal(fixture.stats[name], wire[name]);
+	}
 	if (stopError) throw stopError;
 	const samples = Object.entries(latency).map(([name, a]) => [
 		name,
@@ -516,7 +568,7 @@ try {
 		checkpoint,
 		locks,
 		completed,
-		wire: fixture.stats,
+		wire,
 	});
 } catch (e) {
 	const lines = String(e.stack)

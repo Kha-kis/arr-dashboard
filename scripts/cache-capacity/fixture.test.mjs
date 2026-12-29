@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { COOLDOWNS_MIN, createProvider, finishProviders, providerFixture } from "./fixture.mjs";
 import {
@@ -11,6 +15,7 @@ import {
 	requestSample,
 	schedule,
 } from "./observe.mjs";
+import { condition, holdTrial, schedulerTimes } from "./timing.mjs";
 
 test("foreground samples expose timings and counts only, without request content", () => {
 	const trace = { startMs: 7, start: 13.125, headers: 13.375, private: "secret" };
@@ -389,4 +394,102 @@ test("captures bounded scheduler evidence before the final health assertion", ()
 			true,
 		),
 	);
+});
+
+test("scheduler diagnostics project timestamps and flags without operator text", () => {
+	const jobs = ["history-collection", "native-inventory", "native-inventory-retention"].map(
+		(id) => ({
+			id,
+			totalRuns: 2,
+			totalFailures: 1,
+			lastStartedAt: 10,
+			lastFinishedAt: 40,
+			lastFailureAt: 40,
+			lastDurationMs: 20,
+			lastError: "private",
+			state: "running",
+			description: "private",
+		}),
+	);
+	jobs[1].lastError = "Restore runtime admission is unavailable.";
+	const read = () => schedulerTimes({ data: { capturedAt: 50, jobs } });
+	assert.deepEqual(read(), {
+		snapshot: 50,
+		rows: [
+			[2, 1, 10, 40, 40, 20, true, false],
+			[2, 1, 10, 40, 40, 20, true, true],
+			[2, 1, 10, 40, 40, 20, true, false],
+		],
+	});
+	jobs.push(jobs[1]);
+	assert.throws(read);
+	jobs.splice(2);
+	assert.throws(read);
+});
+
+test("paired-only controls balance offsets, verify Activity and settle each peer lock", async () => {
+	const slots = Array.from({ length: 96 }, (_, i) => condition(i));
+	for (const offset of [null, -13, 0, 13])
+		assert.equal(slots.filter((v) => v === offset).length, 24);
+	assert.throws(() => condition(96));
+	const logs = [3, 2, 1].map((n) => ({
+		id: "event-" + n,
+		instanceId: "one",
+		startedAt: n * 10,
+		completedAt: n * 10 + 2,
+		itemsCleaned: 0,
+		itemsSkipped: 0,
+		itemsWarned: 0,
+		isDryRun: true,
+		status: "completed",
+	}));
+	const dir = mkdtempSync(join(tmpdir(), "capacity-cooldown-"));
+	const file = join(dir, "probe.db");
+	const a = new DatabaseSync(file);
+	const b = new DatabaseSync(file);
+	try {
+		a.exec("PRAGMA journal_mode=WAL");
+		b.exec("PRAGMA busy_timeout=0");
+		let seen = 0;
+		const request = async (mark) => {
+			seen++;
+			assert.throws(
+				() => b.exec("BEGIN IMMEDIATE"),
+				(e) => e.errcode === 5,
+			);
+			mark.headers = performance.now();
+			return { logs, totalCount: 3 };
+		};
+		const digest = activity(logs.toReversed());
+		for (let i = 0; i < 4; i++) {
+			const result = await holdTrial(i, a, b, request, digest);
+			assert.equal(result.offset, slots[i]);
+			assert.equal(result.companion === null, i === 0);
+			assert(!JSON.stringify(result).includes("event-"));
+			b.exec("BEGIN IMMEDIATE;ROLLBACK");
+		}
+		assert.equal(seen, 7);
+		await assert.rejects(holdTrial(1, a, b, request, "wrong"));
+		assert.equal(seen, 9);
+		b.exec("BEGIN IMMEDIATE;ROLLBACK");
+		// A response may arrive after release. Join it and retain the actual times.
+		const late = await holdTrial(
+			0,
+			a,
+			b,
+			async (mark) => {
+				const result = await request(mark);
+				await new Promise((resolve) => setTimeout(resolve, 350));
+				b.exec("BEGIN IMMEDIATE;ROLLBACK");
+				return result;
+			},
+			digest,
+		);
+		assert(late.primary[0] < late.heldUs);
+		assert(late.primary[0] + late.primary[2] > late.heldUs);
+	} finally {
+		b.close();
+		a.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
