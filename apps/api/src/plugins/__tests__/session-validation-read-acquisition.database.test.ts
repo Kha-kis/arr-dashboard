@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import fastifyCookie from "@fastify/cookie";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
@@ -13,6 +14,9 @@ import {
 import { createRuntimeSessionMetadataPrismaClient } from "../../lib/backup/restore-runtime-client.js";
 import { createNotificationOutboxNativeFixture } from "../../lib/notifications/__tests__/notification-outbox-native-fixture.js";
 import { registerSessionValidationHook } from "../../server.js";
+
+// Observe the real wait, including the reason it settles on socket close.
+vi.mock("node:timers/promises", { spy: true });
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const token = "synthetic-only-session-read-token";
@@ -248,6 +252,90 @@ describe.skipIf(process.env.NOTIFICATION_OUTBOX_TEST_ENGINE === "postgresql")(
 			},
 			20_000,
 		);
+
+		it("cancels the admission wait when the client disconnects", async () => {
+			const { app, native } = await boot();
+			const { databaseUrl } = getRestoreRuntimeClientContext(native.runtime);
+			const address = await app.listen({ host: "127.0.0.1", port: 0 });
+			const client = new AbortController();
+			const validate = vi.spyOn(app.sessionService, "validateRequest");
+			const writer = new Database(databaseUrl.slice(5), { fileMustExist: true, timeout: 0 });
+			const wait = vi.mocked(delay);
+			let attempts = 0;
+			app.restoreRuntime = {
+				...native.runtime,
+				async runIndependentOperation(operation, source) {
+					attempts++;
+					try {
+						return await native.runtime.runIndependentOperation(operation, source);
+					} catch (error) {
+						if (isRestoreRuntimeContention(error)) {
+							writer.exec("ROLLBACK");
+							// Disconnect on the next turn, after the hook has armed its wait.
+							wait.mockClear();
+							setImmediate(() => client.abort());
+						}
+						throw error;
+					}
+				},
+			};
+			try {
+				writer.exec("BEGIN EXCLUSIVE");
+				await expect(
+					fetch(`${address}/synthetic-protected`, {
+						signal: AbortSignal.any([client.signal, AbortSignal.timeout(5_000)]),
+						headers: { cookie: `fixture_session=${encodeURIComponent(app.signCookie(token))}` },
+					}),
+				).rejects.toMatchObject({ name: "AbortError" });
+				// Checking for a destroyed response after a full wait would prevent
+				// a second proof too. Confirm the actual timer was interrupted.
+				const index = wait.mock.calls.findIndex(([ms]) => ms === 200);
+				expect(index).toBeGreaterThanOrEqual(0);
+				await expect(wait.mock.results[index]?.value).rejects.toMatchObject({ name: "AbortError" });
+				expect(attempts).toBe(1);
+				expect(validate).not.toHaveBeenCalled();
+				expect(getRestoreRuntimeShutdownStatus(native.runtime).activeOperations).toBe(0);
+			} finally {
+				wait.mockClear();
+				writer.close();
+			}
+		}, 20_000);
+
+		it("does not request another proof after the admission deadline", async () => {
+			const { app, native, request } = await boot();
+			const { databaseUrl } = getRestoreRuntimeClientContext(native.runtime);
+			const writer = new Database(databaseUrl.slice(5), { fileMustExist: true, timeout: 0 });
+			const validate = vi.spyOn(app.sessionService, "validateRequest");
+			const clock = vi.spyOn(performance, "now");
+			let attempts = 0;
+			app.restoreRuntime = {
+				...native.runtime,
+				async runIndependentOperation(operation, source) {
+					attempts++;
+					try {
+						return await native.runtime.runIndependentOperation(operation, source);
+					} catch (error) {
+						if (isRestoreRuntimeContention(error) && attempts === 2) {
+							writer.exec("ROLLBACK");
+							// Advance only the monotonic clock, leaving the SQLite timers real.
+							const expired = performance.now() + 2_001;
+							clock.mockReturnValue(expired);
+						}
+						throw error;
+					}
+				},
+			};
+			try {
+				writer.exec("BEGIN EXCLUSIVE");
+				expect((await request()).statusCode).toBe(503);
+				expect(attempts).toBe(2);
+				expect(validate).not.toHaveBeenCalled();
+				expect(getRestoreRuntimeShutdownStatus(native.runtime).activeOperations).toBe(0);
+			} finally {
+				clock.mockRestore();
+				writer.close();
+			}
+		}, 20_000);
 
 		// Break caught: the real pre-handler must not wait on or borrow an unrelated
 		// ordinary transaction, including its uncommitted session/user changes.
