@@ -340,12 +340,17 @@ class Controls(unittest.TestCase):
                 paired()
                 lookup.assert_called_once_with("arr-dashboard:reference", BASE, "amd64")
                 self.assertEqual(
-                    [x.args[1] for x in run.call_args_list], [baseline, IMAGE, IMAGE, baseline]
+                    [x.args[1] for x in run.call_args_list], [IMAGE, baseline, baseline, IMAGE]
                 )
                 self.assertEqual(
-                    [x.args[4] for x in run.call_args_list], [BASE, REVISION, REVISION, BASE]
+                    [x.args[4] for x in run.call_args_list], [REVISION, BASE, BASE, REVISION]
                 )
-                self.assertTrue(all(x.kwargs == {"paired": True} for x in run.call_args_list))
+                self.assertTrue(
+                    all(
+                        x.kwargs == {"paired": True, "simultaneous": True}
+                        for x in run.call_args_list
+                    )
+                )
                 self.assertTrue(emit.call_args.kwargs["completedPair"])
 
         exercise()
@@ -359,6 +364,97 @@ class Controls(unittest.TestCase):
             other[idx] = value
             with self.assertRaises(AssertionError):
                 exercise(other)
+
+    def test_numeric_phase_windows(self):
+        rows = [
+            [n, 20 + n, 3, 15, 23, 32, 8, -1, 0, 6, 2, 0, 0, 6, 4, 4, 1, 0, 0, 1, 1, 0, 1]
+            for n in range(240)
+        ]
+        rows[1][7:9] = [8, 2]
+        rows[1][11:13] = [1, 1]
+        rows[2][17] = rows[2][21] = 1
+
+        def text(records):
+            return "\n".join("CAPACITY_PHASE " + json.dumps(row) for row in records)
+
+        self.assertEqual(host.phase_rows("unrelated\n" + text(reversed(rows)), 19, 260), rows)
+        for bad in (
+            text(rows[1:]),
+            text([*rows, rows[0]]),
+            text([rows[0] + [7], *rows[1:]]),
+            "CAPACITY_PHASE private",
+            "CAPACITY_PHASE " + json.dumps({"raw": "private"}),
+        ):
+            with self.assertRaises(AssertionError) as caught:
+                host.phase_rows(bad, 19, 260)
+            self.assertNotIn("private", str(caught.exception))
+        for i, value in (
+            (0, -1),
+            (0, 240),
+            (1, 19),
+            (1, 260),
+            (2, -1),
+            (2, True),
+            (3, 2),
+            (4, 14),
+            (5, 22),
+            (6, 33),
+            (7, 3),
+            (7, -2),
+            (8, 1),
+            (9, 1),
+            (10, 0),
+            (10, 7),
+            (11, 7),
+            (12, 1),
+            (14, 7),
+            (15, None),
+            (16, 0),
+            (16, 5),
+            (20, "private"),
+            (21, 1),
+            (22, 6),
+        ):
+            broken = rows[0].copy()
+            broken[i] = value
+            with self.assertRaises(AssertionError):
+                host.phase_rows(text([broken, *rows[1:]]), 19, 260)
+
+        empty = [*rows[0][:9], *([0] * 14)]
+        with self.assertRaises(AssertionError):
+            host.phase_rows(text([empty, *rows[1:]]), 19, 260)
+
+    def test_distinguish_server_arrival_from_client_overlap(self):
+        event = dict(
+            event="trial",
+            elapsed=410,
+            edges=[1000, 1275, 1276],
+            slot=0,
+            writer=True,
+            periodUs=275000,
+            primary=[0, 340000, 345000],
+            companion=[5, 350000, 351000],
+        )
+        self.assertTrue(host.verify_pair(event, 0))
+
+        def row(n, stamp, lag=0):
+            return [n, stamp, 4000, 10000, 15000, 20000, *([0] * 16), lag]
+
+        on_time = [row(0, 1004), row(1, 1003)]
+        late = [row(0, 1300), row(1, 1302)]
+        self.assertEqual(host.exposure(event, on_time), [[1, 1, 1], [1, 1, 1]])
+        self.assertEqual(host.exposure(event, late), [[0, 0, 0], [0, 0, 0]])
+        # Process paused before taking its wall sample. The handler could have
+        # started before release even though sample + elapsed suggests later.
+        paused = row(0, 1274, 10000)
+        paused[2] = 10000
+        self.assertEqual(host.exposure(event, [paused, late[1]]), [[-1, -1, 0], [0, 0, 0]])
+        self.assertEqual(
+            host.exposure(event, [row(0, 1265), row(1, 1277)]), [[1, -1, 0], [-1, 0, 0]]
+        )
+        for bad in (late[::-1], [row(0, 990), late[1]], [row(0, 1400), late[1]]):
+            with self.assertRaises(AssertionError):
+                host.exposure(event, bad)
 
     def test_only_fixed_numeric_foreground_samples_match_each_profile(self):
         row = dict(
@@ -433,12 +529,17 @@ class Controls(unittest.TestCase):
         ]
         diagnostic = {**result, "requests": [[name, 1, 2.02] for name in names]}
 
-        def collect(rows, paired=False):
+        def collect(rows, paired=False, simultaneous=False):
             with patch.object(host, "emit"), patch.object(host.subprocess, "Popen") as popen:
                 proc = popen.return_value.__enter__.return_value
                 proc.stdout = [json.dumps(r) for r in rows]
                 proc.wait.return_value = 0
-                data = dict(key="not-for-stdout", password="test-only", paired=paired)
+                data = dict(
+                    key="not-for-stdout",
+                    password="test-only",
+                    paired=paired,
+                    simultaneous=simultaneous,
+                )
                 value = host.exercise(C_ID, "wal", "first", "amd64", data)
                 proc.wait.assert_called_once_with(timeout=15)
                 return value
@@ -469,6 +570,44 @@ class Controls(unittest.TestCase):
             collect([*pre, cut, *steps, post, diagnostic], True), {**diagnostic, "window": cut}
         )
         # Responses can cross rollback. A late companion is retained, never filtered.
+        post = {**post, "snapshot": 400000}
+        dual = [
+            dict(
+                event="trial",
+                elapsed=11,
+                slot=n,
+                writer=n % 4 in (0, 3),
+                primary=[0, 20, 25],
+                companion=[5, 10, 11],
+                periodUs=275000,
+                edges=[3000 * n + 1000, 3000 * n + 1275, 3000 * n + 1276],
+            )
+            for n in range(120)
+        ]
+        self.assertEqual(
+            collect([*pre, cut, *dual, post, diagnostic], True, True),
+            {**diagnostic, "window": cut, "postMs": post["snapshot"], "pairs": dual},
+        )
+        for bad in (steps, dual[:-1], [*dual, dual[-1]], dual[::-1]):
+            with self.assertRaises(AssertionError):
+                collect([*pre, cut, *bad, post, diagnostic], True, True)
+        for patch_ in (
+            {"primary": [0, 1, 0]},
+            {"companion": None},
+            {"writer": 1},
+            {"writer": False},
+            {"slot": 1},
+            {"periodUs": 0},
+            {"periodUs": 5},
+            {"edges": [1000, 1000, 1275]},
+            {"edges": [1000, 1275, 1274]},
+            {"edges": [True, 276, 277]},
+            {"edges": dual[1]["edges"]},
+            {"companion": [25, 5, 6]},
+            {"extra": "private"},
+        ):
+            with self.assertRaises(AssertionError):
+                collect([*pre, cut, {**dual[0], **patch_}, *dual[1:], post, diagnostic], True, True)
         cross = {**steps[0], "primary": [17, 275000, 310000]}
         late = {**steps[1], "companion": [300000, 10, 20]}
         self.assertTrue(host.verify_trial(cross, 0))
@@ -479,6 +618,48 @@ class Controls(unittest.TestCase):
             {**diagnostic, "window": cut},
         )
         # Preserve safe stage/status on a failed request after the cutoff.
+        for status, bad in ((503, 0), (503, 1), (0, 0)):
+            outcomes = [[0, 200, True, 10, 20, 30], [1, 200, True, 20, 30, 40]]
+            outcomes[bad] = [bad, status, False, 15, 20 if status else -1, 35]
+            pair_error = dict(
+                event="pair-failure",
+                slot=0,
+                writer=True,
+                elapsed=20,
+                released=True,
+                outcomes=outcomes,
+            )
+            with (
+                patch.object(host, "emit") as feedback,
+                patch.object(host.subprocess, "Popen") as run,
+            ):
+                proc = run.return_value.__enter__.return_value
+                proc.stdout = list(
+                    map(
+                        json.dumps, [*pre, cut, pair_error, dict(event="failure", stage="cooldown")]
+                    )
+                )
+                with self.assertRaisesRegex(AssertionError, "driver failed"):
+                    host.exercise(
+                        C_ID,
+                        "wal",
+                        "first",
+                        "amd64",
+                        dict(key="secret", password="secret", paired=True, simultaneous=True),
+                    )
+                self.assertEqual(
+                    feedback.call_args_list[-2].kwargs, dict(step="first", unusablePair=pair_error)
+                )
+            for invalid in (
+                {"slot": 1},
+                {"raw": "private"},
+                {"released": 1},
+                {"outcomes": outcomes[:1]},
+                {"outcomes": outcomes[::-1]},
+                {"outcomes": [[0, 0, True, 5, 1, 3], outcomes[1]]},
+            ):
+                with self.assertRaises(AssertionError):
+                    host.verify_pair_failure({**pair_error, **invalid}, 0)
         with (
             patch.object(host, "emit") as feedback,
             patch.object(host.subprocess, "Popen") as popen,
@@ -845,6 +1026,7 @@ class Controls(unittest.TestCase):
         for fault in [
             "none",
             "pair",
+            "both",
             "lost",
             "lost-logs",
             "drift",
@@ -868,6 +1050,7 @@ class Controls(unittest.TestCase):
                     trace.append("retire")
                     return ""
                 if verb == "create":
+                    self.assertEqual("CAPACITY_OBSERVE_PAIRS=1" in args, fault == "both")
                     self.assertEqual(args[args.index("--network") + 1], "none")
                     self.assertEqual(
                         args[args.index("--mount") + 1], f"type=volume,src={VOLUME},dst=/config"
@@ -915,6 +1098,7 @@ class Controls(unittest.TestCase):
 
             def exercise(name, mode, phase, arch, data):
                 self.assertEqual((name, mode, arch), (cid, "wal", "amd64"))
+                self.assertEqual(data.get("simultaneous", False), fault == "both")
                 self.assertTrue(state["Running"])
                 trace.append(phase)
                 if fault in ("lost", "lost-logs"):
@@ -923,6 +1107,20 @@ class Controls(unittest.TestCase):
                     self.assertEqual(data["expected"]["history"], 3 if phase == "second" else 6)
                 return {
                     "window": {"cutMs": 1999},
+                    "postMs": 1796083201000,
+                    "pairs": [
+                        dict(
+                            slot=n,
+                            primary=[0, 4000, 4500],
+                            companion=[0, 4000, 4500],
+                            edges=[
+                                1796083200099 + n * 2,
+                                1796083200374 + n * 2,
+                                1796083200375 + n * 2,
+                            ],
+                        )
+                        for n in range(120)
+                    ],
                     "terminal": {
                         "activity": "a" * 64 if phase == "first" else "b" * 64,
                         "history": 3 if phase == "first" else 6,
@@ -953,16 +1151,77 @@ class Controls(unittest.TestCase):
                 command.return_value.stdout = logs().encode()
                 if fault == "lost-logs":
                     command.side_effect = TimeoutError("do-not-print")
-                if fault in ("none", "pair"):
-                    short = fault == "pair"
+                if fault in ("none", "pair", "both"):
+                    short = fault != "none"
                     if short:
 
                         def output(args, **_kw):
                             body = logs() if "--until" in args else logs() + "\n" + sensor(4002)
+                            if fault == "both" and "--until" not in args:
+                                for i in range(240):
+                                    key = f"{i:08x}"
+                                    body += "\n" + json.dumps(
+                                        dict(
+                                            msg="incoming request",
+                                            reqId=key,
+                                            time=f"2026-12-01T00:00:00.{i + 100:03d}Z",
+                                            req=dict(
+                                                method="GET",
+                                                url="/api/queue-cleaner/logs?pageSize=25",
+                                            ),
+                                        )
+                                    )
+                                    body += "\n" + json.dumps(
+                                        dict(msg="request completed", reqId=key, responseTime=42)
+                                    )
+                                    body += "\nCAPACITY_PHASE " + json.dumps(
+                                        [
+                                            i,
+                                            1796083200100 + i,
+                                            10,
+                                            20,
+                                            30,
+                                            40,
+                                            20,
+                                            -1,
+                                            0,
+                                            10,
+                                            3,
+                                            0,
+                                            0,
+                                            8,
+                                            2,
+                                            10,
+                                            4,
+                                            0,
+                                            0,
+                                            8,
+                                            2,
+                                            0,
+                                            1,
+                                        ]
+                                    )
                             return type("Output", (), {"stdout": body.encode()})
 
                         command.side_effect = output
-                    host.run("wal", IMAGE, OPTS, "amd64", REVISION, paired=short)
+                    host.run(
+                        "wal",
+                        IMAGE,
+                        OPTS,
+                        "amd64",
+                        REVISION,
+                        paired=short,
+                        simultaneous=fault == "both",
+                    )
+                    phases = [
+                        call.kwargs["requestPhases"]
+                        for call in emitted.call_args_list
+                        if "requestPhases" in call.kwargs
+                    ]
+                    self.assertEqual(
+                        [row[0] for pair in phases for row in pair],
+                        list(range(240)) if fault == "both" else [],
+                    )
                     self.assertEqual("passed" in emitted.call_args.kwargs, not short)
                     self.assertEqual("windowOnly" in emitted.call_args.kwargs, short)
                     self.assertEqual(

@@ -340,6 +340,109 @@ def verify_timing(event):
         assert type(running) is bool and type(admission) is bool
 
 
+def verify_pair(event, index):
+    assert set(event) == {
+        "event",
+        "elapsed",
+        "slot",
+        "writer",
+        "periodUs",
+        "primary",
+        "companion",
+        "edges",
+    }
+    assert counter(event["slot"]) and event["slot"] == index < 120
+    assert event["writer"] is (index % 4 in (0, 3))
+    assert counter(event["elapsed"]) and counter(event["periodUs"]) and event["periodUs"] > 0
+    assert isinstance(event["edges"], list) and len(event["edges"]) == 3
+    assert all(counter(t) for t in event["edges"])
+    began, release, settled = event["edges"]
+    assert began < release <= settled
+    assert abs(1000 * (release - began) - event["periodUs"]) <= 3000
+    left, right = event["primary"], event["companion"]
+    for row in (left, right):
+        assert isinstance(row, list) and len(row) == 3 and all(counter(x) for x in row)
+        assert row[1] <= row[2]
+    assert left[0] <= right[0]
+    # Preserve every scheduled start, including calls finishing after release.
+    return right[0] < min(event["periodUs"], left[0] + left[2])
+
+
+def verify_pair_failure(event, index):
+    assert set(event) == {"event", "elapsed", "slot", "writer", "released", "outcomes"}
+    assert event["event"] == "pair-failure" and counter(event["elapsed"])
+    assert counter(event["slot"]) and event["slot"] == index < 120
+    assert event["writer"] is (index % 4 in (0, 3))
+    assert type(event["released"]) is bool
+    outcomes = event["outcomes"]
+    assert isinstance(outcomes, list) and len(outcomes) == 2
+    for side, outcome in enumerate(outcomes):
+        assert isinstance(outcome, list) and len(outcome) == 6
+        ordinal, status, valid, launch, head, total = outcome
+        assert counter(ordinal) and ordinal == index * 2 + side
+        assert counter(status) and (status == 0 or 100 <= status <= 599)
+        assert type(valid) is bool and (not valid or status == 200)
+        assert counter(launch) and counter(total)
+        assert type(head) is int and (-1 == head if status == 0 else 0 <= head <= total)
+    assert not event["released"] or not all(row[2] for row in outcomes)
+
+
+def exposure(pair, stages):
+    # Ordinals are assigned only after the peer proves the reservation.
+    # Both processes use the same host clock. Leave a millisecond on either
+    # side of the measured release to avoid guessing at a rounded boundary.
+    began, release, settled = pair["edges"]
+
+    def classify(t, lag):
+        if t < release - 1:
+            return 1
+        if t - lag > settled + 1:
+            return 0
+        return -1
+
+    observed = []
+    assert len(stages) == 2
+    for side, (stage, name) in enumerate(zip(stages, ("primary", "companion"))):
+        ordinal, stamp, _, entry, _, end = stage[:6]
+        assert ordinal == 2 * pair["slot"] + side
+        launch, _, total = pair[name]
+        assert began + launch / 1000 - 2 <= stamp <= began + (launch + total) / 1000 + 2
+        # onRequest, actual route handler, response finish. A zero or
+        # uncertain overlap remains in the assigned writer/control group.
+        observed.append(
+            [classify(stamp + delta / 1000, stage[22] / 1000) for delta in (0, entry, end)]
+        )
+    return observed
+
+
+def phase_rows(log, start, end):
+    # Phase records come only from the diagnostic API preload. Reject incomplete,
+    # duplicated or malformed rows. Never echo untrusted output on failure.
+    rows = {}
+    for line in log.splitlines():
+        if not line.startswith("CAPACITY_PHASE "):
+            continue
+        try:
+            row = json.loads(line[15:])
+        except (ValueError, RecursionError):
+            raise AssertionError("phase record") from None
+        assert isinstance(row, list) and len(row) == 23
+        assert all(type(v) is int and 0 <= v <= 2**53 - 1 for i, v in enumerate(row) if i != 7)
+        ordinal, stamp, pre, entry, sending, end_us, gap, first, later = row[:9]
+        assert ordinal < 240 and ordinal not in rows and start < stamp < end
+        assert pre <= entry <= sending <= end_us and gap <= end_us
+        assert row[22] <= pre + 1  # ceiled conversion bound, rounded pre-handler time
+        assert type(first) is int and -1 <= first <= end_us
+        for calls, proofs, busy, proof_busy, total, longest in (row[9:15], row[15:21]):
+            assert 0 < proofs <= calls and proof_busy <= busy <= calls and longest <= total
+        assert row[21] <= row[11] + row[17] - row[12] - row[18]
+        assert (first >= 0) == (row[12] + row[18] > 0)
+        assert later <= row[9] + row[15] and (first >= 0 or later == 0)
+        rows[ordinal] = row
+    assert len(rows) == 240
+    return [rows[i] for i in range(240)]
+
+
 def verify_trial(event, index):
     assert set(event) == {"event", "elapsed", "slot", "offset", "heldUs", "primary", "companion"}
     assert counter(event["slot"]) and event["slot"] == index < 96
@@ -456,7 +559,14 @@ def exercise(cid, journal, phase, arch, data):
     sample = None
     timed = False
     cut = post = None
+    same = data.get("simultaneous", False)
+    assert type(same) is bool
+    if same:
+        assert data.get("paired") is True and (phase, journal, arch) == ("first", "wal", "amd64")
+    verify = verify_pair if same else verify_trial
+    expected_trials = 120 if same else 96
     trials = missed = 0
+    pairs = []
     http_failure = False
     series = {name: [] for name in ("idle", "normal", "stress", "locked")}
     with subprocess.Popen(
@@ -474,6 +584,7 @@ def exercise(cid, journal, phase, arch, data):
                 "failure",
                 "settled",
                 "http-failure",
+                "pair-failure",
                 "jobs",
                 "read-recovered",
                 "request",
@@ -509,6 +620,12 @@ def exercise(cid, journal, phase, arch, data):
                 )
                 raise AssertionError("driver failed")
             assert not http_failure
+            if event["event"] == "pair-failure":
+                assert same and cut and post is None and event["elapsed"] >= cut["elapsed"]
+                verify_pair_failure(event, trials)
+                emit(journal, step=phase, unusablePair=event)
+                http_failure = True
+                continue
             if event["event"] == "http-failure":
                 status = event.get("status")
                 assert type(status) is int and 100 <= status <= 599
@@ -536,13 +653,18 @@ def exercise(cid, journal, phase, arch, data):
                 cut = event
             if event["event"] == "trial":
                 assert cut and post is None
-                if not verify_trial(event, trials):
+                if not verify(event, trials):
                     missed += 1
+                if same:
+                    assert event["edges"][0] > (pairs[-1]["edges"][2] if pairs else cut["cutMs"])
+                    pairs.append(event)
                 trials += 1
             if event["event"] == "post":
-                assert cut and post is None and trials == 96
+                assert cut and post is None and trials == expected_trials
                 verify_timing(event)
                 assert event["snapshot"] >= cut["cutMs"]
+                if same:
+                    assert event["snapshot"] >= pairs[-1]["edges"][2]
                 for row, key in zip(event["rows"][1:], ("inventory", "retention")):
                     assert row[0] >= sample[key]["runs"] and row[1] == 0
                 post = event
@@ -551,7 +673,7 @@ def exercise(cid, journal, phase, arch, data):
                 sample_request(series, event)
             if event["event"] == "result" and data.get("paired"):
                 assert cut and post and post["elapsed"] <= event["elapsed"]
-                assert trials == 96 and missed == 0
+                assert trials == expected_trials and missed == 0
                 finish_requests(series, event["requests"])
             if event["event"] in ("jobs", "result"):
                 sample = inventory_event(sample, event)
@@ -562,6 +684,8 @@ def exercise(cid, journal, phase, arch, data):
                 assert event["journal"] == journal
                 result = event
         assert proc.wait(timeout=15) == 0 and result
+    if same:
+        return {**result, "window": cut, "postMs": post["snapshot"], "pairs": pairs}
     return {**result, "window": cut} if cut else result
 
 
@@ -600,8 +724,9 @@ def split_window(cid, journal, phase, log, window):
     return before
 
 
-def run(journal, image, opts, arch, rev, *, paired=False):
-    assert type(paired) is bool
+def run(journal, image, opts, arch, rev, *, paired=False, simultaneous=False):
+    assert type(paired) is bool and type(simultaneous) is bool
+    assert not simultaneous or paired
     if paired:
         assert journal == "wal" and arch == "amd64"
     label = secrets.token_hex(24)
@@ -619,6 +744,8 @@ def run(journal, image, opts, arch, rev, *, paired=False):
     started = time.monotonic()
     if paired:
         data["paired"] = True
+    if simultaneous:
+        data["simultaneous"] = True
     for phase in ("first",) if paired else ("first", "second", "check"):
         check_volume()
         cid = docker(
@@ -645,6 +772,7 @@ def run(journal, image, opts, arch, rev, *, paired=False):
             "CAPACITY_FIXTURE=isolated",
             "-e",
             "SQLITE_JOURNAL_MODE=" + journal,
+            *(("-e", "CAPACITY_OBSERVE_PAIRS=1") if simultaneous else ()),
             "-e",
             "NODE_OPTIONS=" + opts + " --require=/opt/capacity/sample.cjs",
             image,
@@ -708,6 +836,26 @@ def run(journal, image, opts, arch, rev, *, paired=False):
         stats = (
             split_window(cid, journal, phase, log, result["window"]) if paired else summarize(log)
         )
+        if simultaneous:
+            stages = phase_rows(log, result["window"]["cutMs"], result["postMs"])
+            timings = [row for row in http_timings(log) if row[0] > result["window"]["cutMs"]]
+            assert len(timings) == len(stages)
+            for slot in range(120):
+                # One-to-one by driver ordinal. The earlier of two server
+                # arrivals is not necessarily the first request sent.
+                stamps = sorted(r[1] for r in stages[2 * slot : 2 * slot + 2])
+                arrivals = timings[2 * slot : 2 * slot + 2]
+                assert all(
+                    result["pairs"][slot]["edges"][0] - 2 <= a[0] <= v + 2
+                    for v, a in zip(stamps, arrivals)
+                )
+                matched = stages[2 * slot : 2 * slot + 2]
+                emit(
+                    journal,
+                    step=phase,
+                    requestPhases=matched,
+                    beforeRelease=exposure(result["pairs"][slot], matched),
+                )
         emit(journal, step=phase, stats=stats)
         assert not stats["unhandled"] and not stats["failures"]
         if phase != "check":

@@ -369,8 +369,8 @@ jobs:
           done
           rm -rf /tmp/test-* 2>/dev/null || true
 
-  # A one-time comparison on this draft. Four full workloads plus one
-  # same-host first-window diagnostic. Only the full jobs can qualify recovery.
+  # New diagnostic only. The four full workloads have separate evidence.
+  # One same-host comparison, with no change to ordinary smoke tests.
   cache-capacity:
     name: Cache capacity (${{ matrix.series }}, ${{ matrix.arch }}, ${{ matrix.journal }})
     if: >-
@@ -379,20 +379,16 @@ jobs:
       github.repository == 'Kha-kis/arr-dashboard' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main' &&
-      github.event.before == '4113a5a2271cd2841aa3aea3b32ea2531f7cb257' &&
+      github.event.before == '6b2503a9c632c317ec1244c8712735b70c292713' &&
       github.event.after == github.event.pull_request.head.sha &&
       github.run_attempt == '1'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 285
+    timeout-minutes: 180
     permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {series: candidate, arch: amd64, runner: ubuntu-latest, journal: wal}
-          - {series: candidate, arch: amd64, runner: ubuntu-latest, journal: delete}
-          - {series: candidate, arch: arm64, runner: ubuntu-24.04-arm, journal: wal}
-          - {series: candidate, arch: arm64, runner: ubuntu-24.04-arm, journal: delete}
           - {series: paired, arch: amd64, runner: ubuntu-latest, journal: wal}
     env:
       TEST_SERIES: ${{ matrix.series }}
@@ -474,14 +470,13 @@ jobs:
               --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$BASELINE" \
               --tag arr-dashboard:reference capacity-reference
           fi
-      - name: Run the full workload or the separate first-window diagnostic
+      - name: Compare simultaneous reads with and without a reserved writer
         shell: bash
         env:
           RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
           case "$TEST_SERIES" in
-            candidate) python3 -I -B scripts/cache-capacity/compare.py ;;
             paired) python3 -I -B scripts/cache-capacity/paired.py ;;
             *) exit 1 ;;
           esac

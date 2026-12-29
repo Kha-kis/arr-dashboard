@@ -688,7 +688,7 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
 });
 
-test("the draft keeps four complete workloads and a separate same-host comparison", () => {
+test("the draft runs only one paired diagnostic alongside ordinary checks", () => {
 	const job = smoke.jobs["cache-capacity"];
 	assert(job.name.includes("${{ matrix.journal }}"));
 	assert.deepEqual(job.permissions, { contents: "read" });
@@ -700,24 +700,18 @@ test("the draft keeps four complete workloads and a separate same-host compariso
 			"github.repository == 'Kha-kis/arr-dashboard'",
 			"github.event.pull_request.head.repo.full_name == github.repository",
 			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
-			"github.event.before == '4113a5a2271cd2841aa3aea3b32ea2531f7cb257'",
+			"github.event.before == '6b2503a9c632c317ec1244c8712735b70c292713'",
 			"github.event.after == github.event.pull_request.head.sha",
 			"github.run_attempt == '1'",
 		].join(" && "),
 	);
-	assert.equal(job["timeout-minutes"], 285);
+	assert.equal(job["timeout-minutes"], 180);
 	assert.equal(job["runs-on"], "${{ matrix.runner }}");
-	const cells = ["amd64", "arm64"].flatMap((arch) =>
-		["wal", "delete"].map((journal) => ({
-			series: "candidate",
-			arch,
-			runner: arch === "amd64" ? "ubuntu-latest" : "ubuntu-24.04-arm",
-			journal,
-		})),
-	);
 	assert.deepEqual(job.strategy, {
 		"fail-fast": false,
-		matrix: { include: [...cells, { ...cells[0], series: "paired" }] },
+		matrix: {
+			include: [{ series: "paired", arch: "amd64", runner: "ubuntu-latest", journal: "wal" }],
+		},
 	});
 	assert.deepEqual(job.env, {
 		TEST_SERIES: "${{ matrix.series }}",
@@ -804,7 +798,6 @@ test("the draft keeps four complete workloads and a separate same-host compariso
 	assert.deepEqual(run.run.trimEnd().split("\n"), [
 		"set -euo pipefail",
 		'case "$TEST_SERIES" in',
-		"  candidate) python3 -I -B scripts/cache-capacity/compare.py ;;",
 		"  paired) python3 -I -B scripts/cache-capacity/paired.py ;;",
 		"  *) exit 1 ;;",
 		"esac",

@@ -8,6 +8,7 @@ if (
 	process.env.LAUNCHER_MANAGED === "true" &&
 	process.argv[1]?.endsWith("/dist/index.js")
 ) {
+	if (process.env.CAPACITY_OBSERVE_PAIRS === "1") require("./phases.cjs").start(process.argv[1]);
 	const sample = () => {
 		const { rss, heapUsed } = process.memoryUsage();
 		process.stderr.write(

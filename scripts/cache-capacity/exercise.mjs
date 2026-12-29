@@ -24,7 +24,7 @@ import {
 	when,
 } from "./observe.mjs";
 
-import { holdTrial, schedulerTimes } from "./timing.mjs";
+import { holdTrial, sameTurnTrial, schedulerTimes } from "./timing.mjs";
 
 const [journal, phase, arch] = process.argv.slice(2);
 const file = "/config/prod.db";
@@ -69,6 +69,8 @@ async function observeInventory(terminal) {
 
 function guard() {
 	assert(["first", "second", "check"].includes(phase));
+	if (input.simultaneous !== undefined)
+		assert(input.simultaneous === true && input.paired === true);
 	if (input.paired !== undefined)
 		assert(input.paired === true && first && arch === "amd64" && journal === "wal");
 	assert(["wal", "delete"].includes(journal) && process.env.SQLITE_JOURNAL_MODE === journal);
@@ -97,14 +99,18 @@ async function api(path, body, expected = [200], mark) {
 		signal: AbortSignal.timeout(14000),
 		headers: {
 			accept: "application/json",
+			...(mark?.ordinal !== undefined ? { "x-capacity-ordinal": String(mark.ordinal) } : {}),
 			...(cookie ? { cookie } : {}),
 			...(body ? { "content-type": "application/json" } : {}),
 		},
 		...(body ? { body: JSON.stringify(body) } : {}),
 	});
 	if (mark) mark.headers = performance.now();
+	if (mark?.ordinal !== undefined) mark.status = r.status;
 	if (!expected.includes(r.status)) {
-		emit("http-failure", { method, status: r.status, operation: path.split("/")[2] ?? "health" });
+		// Joined pairs emit both outcomes together after the release is settled.
+		if (mark?.ordinal === undefined)
+			emit("http-failure", { method, status: r.status, operation: path.split("/")[2] ?? "health" });
 		throw new Error("response");
 	}
 	if (path === "/auth/login") {
@@ -126,11 +132,15 @@ async function pairedCooldown() {
 		peer.exec("PRAGMA busy_timeout=0");
 		// At most two new GETs every three seconds under the normal route limit.
 		// Keep the controlled series within this run's real cooldown and deadline.
-		for (let i = 0; i < 96; i++) {
+		const trial = input.simultaneous ? sameTurnTrial : holdTrial;
+		for (let i = 0; i < (input.simultaneous ? 120 : 96); i++) {
 			await delay(3000);
 			if (stopError) throw stopError;
 			assert(Date.now() + 20000 < Math.min(started + limit, before.timing.latestDue));
-			emit("trial", await holdTrial(i, locker, peer, get, before.activity));
+			emit(
+				"trial",
+				await trial(i, locker, peer, get, before.activity, (pair) => emit("pair-failure", pair)),
+			);
 		}
 	} finally {
 		peer.close();

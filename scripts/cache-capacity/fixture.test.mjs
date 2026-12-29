@@ -15,7 +15,7 @@ import {
 	requestSample,
 	schedule,
 } from "./observe.mjs";
-import { condition, holdTrial, schedulerTimes } from "./timing.mjs";
+import { condition, holdTrial, sameTurnTrial, schedulerTimes } from "./timing.mjs";
 
 test("foreground samples expose timings and counts only, without request content", () => {
 	const trace = { startMs: 7, start: 13.125, headers: 13.375, private: "secret" };
@@ -458,6 +458,7 @@ test("paired-only controls balance offsets, verify Activity and settle each peer
 				(e) => e.errcode === 5,
 			);
 			mark.headers = performance.now();
+			mark.status = 200;
 			return { logs, totalCount: 3 };
 		};
 		const digest = activity(logs.toReversed());
@@ -487,9 +488,201 @@ test("paired-only controls balance offsets, verify Activity and settle each peer
 		);
 		assert(late.primary[0] < late.heldUs);
 		assert(late.primary[0] + late.primary[2] > late.heldUs);
+		const beforePairs = seen;
+		const ordinals = [];
+		for (let n = 0; n < 4; n++) {
+			const held = n === 0 || n === 3;
+			const pair = await sameTurnTrial(
+				n,
+				a,
+				b,
+				async (mark) => {
+					ordinals.push(mark.ordinal);
+					assert.equal(a.isTransaction, held);
+					if (held) return request(mark);
+					b.exec("BEGIN IMMEDIATE;ROLLBACK");
+					mark.headers = performance.now();
+					mark.status = 200;
+					return { logs, totalCount: 3 };
+				},
+				digest,
+			);
+			assert.equal(pair.writer, held);
+			const [began, release, settled] = pair.edges;
+			assert(began <= release && release <= settled);
+			assert(Math.abs(release - began - pair.periodUs / 1000) <= 3);
+			assert(pair.periodUs >= 250000 && pair.companion[0] < pair.periodUs);
+			assert(!JSON.stringify(pair).includes("event-"));
+			assert(!a.isTransaction && !b.isTransaction);
+		}
+		assert.deepEqual(ordinals, [0, 1, 2, 3, 4, 5, 6, 7]);
+		await assert.rejects(sameTurnTrial(120, a, b, request, digest));
+		await assert.rejects(sameTurnTrial(0, a, b, request, "wrong"));
+		assert.equal(seen - beforePairs, 6);
+		assert(!a.isTransaction && !b.isTransaction);
+		const complete = [];
+		await assert.rejects(
+			sameTurnTrial(
+				0,
+				a,
+				b,
+				async (mark) => {
+					if (mark.ordinal === 0) throw new Error("lost");
+					const value = await request(mark);
+					await new Promise((resolve) => setTimeout(resolve, 350));
+					complete.push(mark.ordinal);
+					return value;
+				},
+				digest,
+			),
+		);
+		assert.deepEqual(complete, [1]);
+		assert(!a.isTransaction && !b.isTransaction);
+		for (const [bad, status] of [
+			[0, 503],
+			[1, 503],
+			[0, 0],
+		]) {
+			const failures = [];
+			await assert.rejects(
+				sameTurnTrial(
+					0,
+					a,
+					b,
+					async (mark) => {
+						if (mark.ordinal !== bad) return request(mark);
+						if (status) {
+							mark.headers = performance.now();
+							mark.status = status;
+						}
+						throw new Error("private");
+					},
+					digest,
+					(event) => failures.push(event),
+				),
+			);
+			assert.equal(failures.length, 1);
+			const [{ slot, writer, released, outcomes }] = failures;
+			assert(slot === 0 && writer && released);
+			assert.equal(outcomes.length, 2);
+			assert(!JSON.stringify(failures).includes("private"));
+			for (const [n, outcome] of outcomes.entries()) {
+				assert.deepEqual(outcome.slice(0, 3), [n, n === bad ? status : 200, n !== bad]);
+				assert.equal(outcome[4] === -1, n === bad && status === 0);
+				assert(outcome[3] >= 0 && outcome[5] >= Math.max(0, outcome[4]));
+			}
+			assert(!a.isTransaction && !b.isTransaction);
+		}
 	} finally {
 		b.close();
 		a.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("phase observer records numeric stages and propagates a busy result only once", async () => {
+	const { channel } = await import("node:diagnostics_channel");
+	const { EventEmitter } = await import("node:events");
+	const { install } = await import("./phases.cjs");
+	const trouble = Object.assign(new Error("sensitive-value"), { code: "SQLITE_BUSY" });
+	let calls = 0;
+	class Statement {
+		constructor(text) {
+			this.source = text;
+		}
+		all() {
+			calls++;
+			if (this.source.includes("busy")) throw trouble;
+			return ["private-value"];
+		}
+		get() {
+			return 1;
+		}
+		run() {
+			return 1;
+		}
+	}
+	class Store {
+		prepare(sql) {
+			return new Statement(sql);
+		}
+	}
+	const events = [];
+	const hooks = new Map();
+	let loads = 0;
+	install(
+		() => {
+			loads++;
+			return Store;
+		},
+		(v) => events.push(v),
+	);
+	channel("fastify.initialization").publish({
+		fastify: { addHook: (name, f) => hooks.set(name, f) },
+	});
+	const req = (id) => ({
+		url: "/api/queue-cleaner/logs?pageSize=25",
+		method: "GET",
+		headers: { "x-capacity-ordinal": id },
+	});
+	const reply = { raw: new EventEmitter() };
+	const start = hooks.get("onRequest");
+	let bypass = 0;
+	for (const bad of [
+		{ ...req("9"), method: "POST" },
+		{ ...req("1"), url: "/health" },
+		req("240"),
+		req("x"),
+		req("01"),
+		req(undefined),
+	])
+		start(bad, reply, () => bypass++);
+	assert.equal(bypass, 6);
+	assert.equal(loads, 0);
+	const request = req("1");
+	const db = new Store();
+	await new Promise((resolve, reject) =>
+		start(request, reply, () => {
+			setImmediate(() => {
+				try {
+					hooks.get("preHandler")(request, reply, () => {});
+					assert.throws(
+						() => db.prepare("SELECT sensitive FROM RestoreRuntimeControl /* busy */").all(),
+						(e) => e === trouble,
+					);
+					assert.deepEqual(db.prepare("SELECT * FROM RestoreRuntimeControl").all(), [
+						"private-value",
+					]);
+					channel("tracing:fastify.request.handler:start").publish({ request });
+					assert.throws(
+						() => db.prepare("UPDATE sessions SET lastAccessedAt=? /* busy */").all(),
+						(e) => e === trouble,
+					);
+					hooks.get("onSend")(request, reply, "private-value", (e, v) => {
+						assert.equal(e, null);
+						assert.equal(v, "private-value");
+					});
+					reply.raw.emit("finish");
+					reply.raw.emit("close");
+					resolve();
+				} catch (err) {
+					reject(err);
+				}
+			});
+		}),
+	);
+	assert.equal(loads, 1);
+	assert.equal(calls, 3);
+	assert.equal(events.length, 1);
+	const [row] = events;
+	assert.equal(row.length, 23);
+	assert(row.every(Number.isSafeInteger));
+	assert.equal(row[0], 1);
+	assert(row[7] >= 0 && row[8] > 0);
+	assert.equal(row[11], 1);
+	assert.equal(row[12], 1);
+	assert.equal(row[17], 1);
+	assert.equal(row[18], 0);
+	assert.equal(row[21], 1);
+	assert(row[22] >= 0 && row[22] <= row[2] + 1);
 });

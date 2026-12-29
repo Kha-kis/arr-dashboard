@@ -15,9 +15,9 @@ def paired():
     prior, prior_opts = host.built_image("arr-dashboard:reference", BASE, "amd64")
     assert prior != current and prior_opts == opts
     old, new = (prior, BASE), (current, revision)
-    for position, (image, source) in enumerate((old, new, new, old), start=1):
+    for position, (image, source) in enumerate((new, old, old, new), start=1):
         host.emit(mode, position=position, image=image, revision=source)
-        host.run(mode, image, opts, arch, source, paired=True)
+        host.run(mode, image, opts, arch, source, paired=True, simultaneous=True)
     host.emit(mode, completedPair=True)
 
 
