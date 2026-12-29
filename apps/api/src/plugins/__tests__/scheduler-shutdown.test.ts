@@ -360,6 +360,29 @@ describe.each<Kind>(["hunting", "queue-cleaner"])("%s terminal shutdown", (kind)
 		expect(kind === "hunting" ? executors.hunt : executors.clean).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])("fences pending timer work after stop (restart=%s)", async (restart) => {
+		const fixture = await boot(kind, { automatic: true });
+		const wrapper = deferred<void>(undefined);
+		let pending = 0;
+		fixture.scheduler.setTrackTick((work) => {
+			pending++;
+			return wrapper.promise.then(work);
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(pending).toBe(1);
+		fixture.scheduler.stop();
+		if (restart) fixture.scheduler.start(fixture.app);
+		wrapper.resolve();
+		await settle();
+		expect(fixture.configModel.findMany).not.toHaveBeenCalled();
+		expect(executors.clean).not.toHaveBeenCalled();
+		expect(executors.hunt).not.toHaveBeenCalled();
+		if (!restart) fixture.scheduler.start(fixture.app);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(pending).toBe(2);
+		expect(fixture.configModel.findMany).toHaveBeenCalled();
+	});
+
 	it("awaits a queued tick wrapper but does not start its body after shutdown", async () => {
 		const fixture = await boot(kind, { automatic: true });
 		const wrapper = deferred<void>(undefined);

@@ -103,14 +103,19 @@ export class BackupScheduler {
 	}
 
 	private async runCheck(generation: number, errorMessage: string): Promise<void> {
-		if (this.admissionClosed || !this.intervalId || generation !== this.scheduleGeneration) return;
+		const current = () =>
+			!this.admissionClosed && Boolean(this.intervalId) && generation === this.scheduleGeneration;
+		if (!current()) return;
 		let settle!: () => void;
 		const completion = new Promise<void>((resolve) => {
 			settle = resolve;
 		});
 		this.pendingChecks.add(completion);
 		try {
-			await this.trackTick(() => this.checkAndRunBackup());
+			await this.trackTick(
+				() => (current() ? this.checkAndRunBackup() : Promise.resolve()),
+				current,
+			);
 		} catch (err) {
 			if (err instanceof CleanupMaintenanceConflictError) {
 				this.logger.debug("Backup check paused during database maintenance");

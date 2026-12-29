@@ -86,6 +86,16 @@ export function isSqliteReadProofTimeout(error: unknown): boolean {
 	);
 }
 
+// A client can fail its first control SELECT before Prisma wraps the error.
+// Only use these proofs to reselect read-only candidates before any writes.
+const refusedConnectionProofs = new WeakSet<Error>();
+export function isSqliteReadAdmissionBusy(error: unknown): boolean {
+	return (
+		(error instanceof Error && refusedConnectionProofs.has(error)) ||
+		isSqliteReadProofTimeout(error)
+	);
+}
+
 const rollbackSql = (sql: string) => /^\s*ROLLBACK\s*;?\s*$/i.test(sql);
 const commitSql = (sql: string) => /^\s*COMMIT\s*;?\s*$/i.test(sql);
 
@@ -887,6 +897,7 @@ function createGuardedPrismaClient(
 			let driver: Driver | undefined;
 			let native: Database.Database | undefined;
 			let connectionAttempted = false;
+			let checkingConnection = false;
 			let transactionGeneration = 0;
 			let disposePromise: Promise<void> | undefined;
 			const dispose = () =>
@@ -1123,7 +1134,11 @@ function createGuardedPrismaClient(
 				// Only isolated readers have a known purpose at lazy connect.
 				// An ordinary client could be opening for its first write.
 				if (yielding && options?.isolatedReadLane) await guardBeforeRead(context.captureTicket());
-				else await guard();
+				else {
+					checkingConnection = yielding;
+					await guard();
+					checkingConnection = false;
+				}
 				return new Proxy(actual, {
 					get(target, property) {
 						if (property === "dispose") return dispose;
@@ -1297,6 +1312,8 @@ function createGuardedPrismaClient(
 				});
 			} catch (error) {
 				await dispose();
+				// Disposal must have proved both physical close and lease release.
+				if (checkingConnection && isBusyGuardRead(error)) refusedConnectionProofs.add(error);
 				throw error;
 			}
 		});

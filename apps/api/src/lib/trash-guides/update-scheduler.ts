@@ -144,8 +144,9 @@ export class UpdateScheduler {
 		this.repoConfigResolver = options?.repoConfigResolver;
 		this.deploymentExecutor = options?.deploymentExecutor;
 		this.notifyFn = options?.notifyFn;
-		this.trackTick = options?.trackTick ?? (<T>(fn: () => Promise<T>) => fn());
 		this.trackProducer = options?.trackProducer ?? (<T>(fn: () => Promise<T>) => fn());
+		// A configured timer wrapper admits its own producer on every proof.
+		this.trackTick = options?.trackTick ?? this.trackProducer;
 	}
 
 	/**
@@ -246,11 +247,21 @@ export class UpdateScheduler {
 	}
 
 	private async runScheduledCheck(generation: number, errorMessage: string): Promise<void> {
-		if (this.admissionClosed || !this.intervalId || generation !== this.scheduleGeneration) return;
-		await this.runCheck(() => this.trackTick(() => this.checkForUpdates()), errorMessage);
+		const current = () =>
+			!this.admissionClosed && Boolean(this.intervalId) && generation === this.scheduleGeneration;
+		if (!current()) return;
+		await this.runCheck(
+			() => (current() ? this.checkForUpdates() : Promise.resolve()),
+			errorMessage,
+			current,
+		);
 	}
 
-	private async runCheck(operation: () => Promise<void>, errorMessage?: string): Promise<void> {
+	private async runCheck(
+		operation: () => Promise<void>,
+		errorMessage?: string,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		if (this.admissionClosed) throw new Error("TRaSH update scheduler is shutting down");
 		// Register synchronously before either wrapper can enter an asynchronous dependency.
 		let settle!: () => void;
@@ -259,7 +270,8 @@ export class UpdateScheduler {
 		});
 		this.pendingChecks.add(completion);
 		try {
-			await this.trackProducer(operation);
+			const admit = isCurrent ? this.trackTick : this.trackProducer;
+			await admit(operation, isCurrent);
 		} catch (error) {
 			// Manual callers keep the existing rejection semantics; timers log failures.
 			if (!errorMessage) throw error;

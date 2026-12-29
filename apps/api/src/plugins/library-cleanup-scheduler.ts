@@ -8,6 +8,7 @@ import {
 import { createQuiClient } from "../lib/qui/client-factory.js";
 import { runSchedulerInit } from "../lib/scheduler-registry/init-helpers.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -17,6 +18,9 @@ declare module "fastify" {
 
 const libraryCleanupSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.libraryCleanup, (fn) =>
+			app.notificationService.runProducer(fn),
+		);
 		app.addHook("onReady", async () => {
 			await runSchedulerInit(
 				{ registry: app.schedulerRegistry, log: app.log },
@@ -33,10 +37,7 @@ const libraryCleanupSchedulerPlugin = fastifyPlugin(
 						(payload, userId) =>
 							app.notificationService.notify(payload, userId ? { userId } : undefined),
 						{
-							trackTick: (fn) =>
-								app.notificationService.runProducer(() =>
-									app.schedulerRegistry.track(JOB_ID.libraryCleanup, fn),
-								),
+							trackTick,
 							quiClientFactory: (instance) => createQuiClient(app, instance),
 							quiFileHashIndexFactory: async (instance) => {
 								const client = createQuiClient(app, instance);

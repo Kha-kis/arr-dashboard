@@ -4,6 +4,7 @@ import { BackupScheduler } from "../lib/backup/backup-scheduler.js";
 import { runSchedulerInit } from "../lib/scheduler-registry/init-helpers.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { resolveSecretsPath } from "../lib/utils/secrets-path.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -13,6 +14,9 @@ declare module "fastify" {
 
 const backupSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.backup, (fn) =>
+			app.notificationService.runProducer(fn),
+		);
 		// Use onReady hook to ensure config and Prisma are fully initialized before creating scheduler
 		app.addHook("onReady", async () => {
 			await runSchedulerInit(
@@ -42,10 +46,7 @@ const backupSchedulerPlugin = fastifyPlugin(
 						(payload) => app.notificationService.notify(payload),
 						{
 							// The producer owns the sole shared lease so createBackup can upgrade it.
-							trackTick: (fn) =>
-								app.notificationService.runProducer(() =>
-									app.schedulerRegistry.track(JOB_ID.backup, fn),
-								),
+							trackTick,
 							secretsSynchronized: app.secretsSynchronized,
 							encryptor: app.encryptor,
 						},

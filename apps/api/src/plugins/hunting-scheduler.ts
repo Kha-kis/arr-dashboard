@@ -4,6 +4,7 @@ import { getHuntingSearchPauseReason } from "../lib/hunting/command-pause.js";
 import { getHuntingScheduler } from "../lib/hunting/scheduler.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { getErrorMessage } from "../lib/utils/error-message.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -16,6 +17,7 @@ declare module "fastify" {
 
 const huntingSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.hunting);
 		// Pre-decorate with disabled state (will be updated on successful init)
 		app.decorate("huntingSchedulerEnabled", false);
 		let initializedScheduler: ReturnType<typeof getHuntingScheduler> | null = null;
@@ -27,7 +29,7 @@ const huntingSchedulerPlugin = fastifyPlugin(
 				const scheduler = getHuntingScheduler();
 				await scheduler.initialize(app);
 				initializedScheduler = scheduler;
-				scheduler.setTrackTick((fn) => app.schedulerRegistry.track(JOB_ID.hunting, fn));
+				scheduler.setTrackTick(trackTick);
 				// Retain result handoff before the first lookup, for timer and manual entry points.
 				scheduler.setTrackHunt((fn) => app.notificationService.runProducer(fn));
 

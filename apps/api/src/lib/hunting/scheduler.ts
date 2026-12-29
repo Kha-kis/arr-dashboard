@@ -170,8 +170,11 @@ class HuntingScheduler {
 		this.inFlightTick = this.trackWork(
 			(async () => {
 				try {
-					await this.trackTick(() =>
-						this.shuttingDown ? Promise.resolve() : this.tick(scheduledRunGeneration),
+					const current = () =>
+						!this.shuttingDown && this.scheduledRunGeneration === scheduledRunGeneration;
+					await this.trackTick(
+						() => (current() ? this.tick(scheduledRunGeneration) : Promise.resolve()),
+						current,
 					);
 				} catch (error) {
 					log.error({ err: error }, "Scheduler tick failed");

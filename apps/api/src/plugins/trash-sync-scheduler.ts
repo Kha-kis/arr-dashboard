@@ -10,6 +10,7 @@ import fastifyPlugin from "fastify-plugin";
 import { runSchedulerInit } from "../lib/scheduler-registry/init-helpers.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { TrashSyncScheduler } from "../lib/trash-guides/sync-scheduler.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -19,6 +20,9 @@ declare module "fastify" {
 
 const trashSyncSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.trashSync, (fn) =>
+			app.notificationService.runProducer(fn),
+		);
 		app.addHook("onReady", async () => {
 			await runSchedulerInit(
 				{ registry: app.schedulerRegistry, log: app.log },
@@ -34,10 +38,7 @@ const trashSyncSchedulerPlugin = fastifyPlugin(
 						app.arrClientFactory,
 						(payload, options) => app.notificationService.notify(payload, options),
 						{
-							trackTick: (fn) =>
-								app.notificationService.runProducer(() =>
-									app.schedulerRegistry.track(JOB_ID.trashSync, fn),
-								),
+							trackTick,
 						},
 					);
 

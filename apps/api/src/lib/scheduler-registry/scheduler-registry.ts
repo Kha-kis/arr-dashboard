@@ -24,10 +24,10 @@
  * Plugins typically wire it as:
  *   trackTick: (fn) => app.schedulerRegistry.track(JOB_ID.x, fn)
  */
-export type TickWrapper = <T>(fn: () => Promise<T>) => Promise<T>;
+export type TickWrapper = <T>(fn: () => Promise<T>, isCurrent?: () => boolean) => Promise<T>;
 
 /** Default passthrough used when a class is constructed without a wrapper. */
-export const passthroughTickWrapper: TickWrapper = (fn) => fn();
+export const passthroughTickWrapper = <T>(fn: () => Promise<T>): Promise<T> => fn();
 
 export type JobConcurrency =
 	/** At most one tick in flight at a time (single-process singleton). */
@@ -105,6 +105,10 @@ export interface TrackOptions {
 	concurrency?: JobConcurrency;
 	/** Opt in to bounded fresh pre-entry proofs on SQLite contention. The job owns cancellation. */
 	retryBusyAdmission?: AbortSignal;
+	/** Acquire the check's independent producer lease outside both admission proofs. */
+	withProducer?: TickWrapper;
+	/** Discard retired timer attempts before either entry or a failed admission. */
+	isCurrent?: () => boolean;
 }
 
 export class SerialJobBusyError extends Error {
@@ -132,7 +136,7 @@ export class SchedulerRegistry {
 		private readonly clock: Clock = systemClock,
 		private readonly operationWrapper: <T>(
 			operation: () => Promise<T>,
-			retryBusyAdmission?: AbortSignal,
+			options: TrackOptions,
 		) => Promise<T> = passthroughTickWrapper,
 		private readonly isSkippedOperationError: (error: unknown) => boolean = () => false,
 	) {}
@@ -217,17 +221,25 @@ export class SchedulerRegistry {
 
 		const startedAt = this.clock.now();
 		record.activeRuns += 1;
+		let entered = false;
+		const retired = () => admission === "admit" && options.isCurrent?.() === false;
 
 		try {
 			const operation = () => {
+				// A stop/start while waiting must not clear a prior failure in Pulse.
+				if (retired()) {
+					return Promise.resolve(undefined as T);
+				}
 				// A rejected maintenance admission never entered the body. Recording
 				// only admitted starts avoids rolling back a newer overlapping run.
+				entered = true;
 				record.lastStartedAt = startedAt;
 				return fn();
 			};
 			const result = await (admission === "admit"
-				? this.operationWrapper(operation, options.retryBusyAdmission)
+				? this.operationWrapper(operation, options)
 				: passthroughTickWrapper(operation));
+			if (!entered) return result;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastSuccessAt = finishedAt;
@@ -244,6 +256,9 @@ export class SchedulerRegistry {
 				if (admission === "already-admitted") throw error;
 				return undefined as T;
 			}
+			// A proof may reject after stop/start without ever calling operation.
+			// Keep the error for the caller, but leave the previous Pulse status intact.
+			if (!entered && retired()) throw error;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastFailureAt = finishedAt;
