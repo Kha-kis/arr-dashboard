@@ -107,7 +107,7 @@ export interface TrackOptions {
 	retryBusyAdmission?: AbortSignal;
 	/** Acquire the check's independent producer lease outside both admission proofs. */
 	withProducer?: TickWrapper;
-	/** Recheck a stoppable timer after admission, before recording any start. */
+	/** Discard retired timer attempts before either entry or a failed admission. */
 	isCurrent?: () => boolean;
 }
 
@@ -221,24 +221,25 @@ export class SchedulerRegistry {
 
 		const startedAt = this.clock.now();
 		record.activeRuns += 1;
-		let retired = false;
+		let entered = false;
+		const retired = () => admission === "admit" && options.isCurrent?.() === false;
 
 		try {
 			const operation = () => {
 				// A stop/start while waiting must not clear a prior failure in Pulse.
-				if (admission === "admit" && options.isCurrent?.() === false) {
-					retired = true;
+				if (retired()) {
 					return Promise.resolve(undefined as T);
 				}
 				// A rejected maintenance admission never entered the body. Recording
 				// only admitted starts avoids rolling back a newer overlapping run.
+				entered = true;
 				record.lastStartedAt = startedAt;
 				return fn();
 			};
 			const result = await (admission === "admit"
 				? this.operationWrapper(operation, options)
 				: passthroughTickWrapper(operation));
-			if (retired) return result;
+			if (!entered) return result;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastSuccessAt = finishedAt;
@@ -255,6 +256,9 @@ export class SchedulerRegistry {
 				if (admission === "already-admitted") throw error;
 				return undefined as T;
 			}
+			// A proof may reject after stop/start without ever calling operation.
+			// Keep the error for the caller, but leave the previous Pulse status intact.
+			if (!entered && retired()) throw error;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastFailureAt = finishedAt;

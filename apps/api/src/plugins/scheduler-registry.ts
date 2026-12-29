@@ -18,6 +18,7 @@ async function admitPeriodicTick<T>(
 	admit: TickWrapper,
 	operation: () => Promise<T>,
 	signal: AbortSignal,
+	isCurrent?: () => boolean,
 ): Promise<T> {
 	let entered = false;
 	const attempt = (refusal?: unknown) =>
@@ -38,7 +39,13 @@ async function admitPeriodicTick<T>(
 		try {
 			return await attempt(refusal);
 		} catch (error) {
-			if (entered || signal.aborted || !isRestoreRuntimeContention(error)) throw error;
+			if (
+				entered ||
+				signal.aborted ||
+				!isRestoreRuntimeContention(error) ||
+				isCurrent?.() === false
+			)
+				throw error;
 			refusal = error;
 		}
 		try {
@@ -46,7 +53,7 @@ async function admitPeriodicTick<T>(
 		} catch {
 			throw refusal;
 		}
-		if (signal.aborted) throw refusal;
+		if (signal.aborted || isCurrent?.() === false) throw refusal;
 	}
 	return attempt(refusal);
 }
@@ -96,12 +103,12 @@ const schedulerRegistryPlugin = fastifyPlugin(
 			app.restoreRuntime.runIndependentOperation(operation, "scheduler");
 		const registry = new SchedulerRegistry(
 			undefined,
-			(operation, { retryBusyAdmission: signal, withProducer }) => {
+			(operation, { retryBusyAdmission: signal, withProducer, isCurrent }) => {
 				// Reacquire the producer on each proof. Never sleep holding its
 				// cleanup lease or a Restore ticket. Backup can upgrade this sole lease.
 				const guarded: TickWrapper = withProducer ? (fn) => withProducer(() => admit(fn)) : admit;
 				return signal
-					? admitPeriodicTick(guarded, operation, signal)
+					? admitPeriodicTick(guarded, operation, signal, isCurrent)
 					: guarded(() => withCleanupOperationGuard(operation));
 			},
 			(error) => error instanceof CleanupMaintenanceConflictError,

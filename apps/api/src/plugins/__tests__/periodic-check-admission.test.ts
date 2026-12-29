@@ -11,7 +11,7 @@ import { JOB_ID } from "../../lib/scheduler-registry/job-definitions.js";
 import backup from "../backup-scheduler.js";
 import librarySync from "../library-sync-scheduler.js";
 import queueCleaner from "../queue-cleaner-scheduler.js";
-import registry from "../scheduler-registry.js";
+import registry, { periodicCheck } from "../scheduler-registry.js";
 import seerrHealth from "../seerr-health-scheduler.js";
 import trashUpdate from "../trash-update-scheduler.js";
 
@@ -153,6 +153,83 @@ describe("periodic checks during SQLite contention", () => {
 			totalFailures: 2,
 			consecutiveFailures: 0,
 		});
+	});
+
+	it("abandons a retired check before asking a busy runtime for a new proof", async () => {
+		await app.register(queueCleaner);
+		await app.ready();
+		const job = JOB_ID.queueCleaner;
+		await expect(
+			app.schedulerRegistry.track(job, async () => {
+				throw new Error("previous warning");
+			}),
+		).rejects.toThrow("previous warning");
+		const previous = app.schedulerRegistry.getStatus(job);
+		admit.mockClear().mockRejectedValue(busy);
+		vi.mocked(delay).mockImplementationOnce(async () => {
+			app.queueCleanerScheduler.stop();
+			app.queueCleanerScheduler.start(app);
+		});
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(instances).not.toHaveBeenCalled();
+		expect(app.schedulerRegistry.getStatus(job)).toEqual(previous);
+		expect(admit).toHaveBeenCalledOnce();
+		expect(delay).toHaveBeenCalledOnce();
+
+		admit.mockImplementation(enter);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(instances).toHaveBeenCalled();
+		expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+			totalRuns: 2,
+			totalFailures: 1,
+			consecutiveFailures: 0,
+		});
+	});
+
+	it("leaves Pulse unchanged when the last admission rejects after retirement", async () => {
+		const job = JOB_ID.queueCleaner;
+		const check = periodicCheck(app, job);
+		await app.ready();
+		const previous = app.schedulerRegistry.getStatus(job);
+		let current = true;
+		admit
+			.mockRejectedValueOnce(busy)
+			.mockRejectedValueOnce(busy)
+			.mockImplementationOnce(async () => {
+				current = false;
+				throw busy;
+			});
+
+		await expect(check(instances, () => current)).rejects.toBe(busy);
+		expect(instances).not.toHaveBeenCalled();
+		expect(app.schedulerRegistry.getStatus(job)).toEqual(previous);
+		expect(admit).toHaveBeenCalledTimes(3);
+		expect(delay).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps a failure from a check that entered before retirement", async () => {
+		const job = JOB_ID.queueCleaner;
+		const check = periodicCheck(app, job);
+		await app.ready();
+		let current = true;
+		await expect(
+			check(
+				async () => {
+					current = false;
+					throw busy;
+				},
+				() => current,
+			),
+		).rejects.toBe(busy);
+		expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+			totalRuns: 1,
+			totalFailures: 1,
+			consecutiveFailures: 1,
+			lastError: busy.message,
+		});
+		expect(admit).toHaveBeenCalledOnce();
+		expect(delay).not.toHaveBeenCalled();
 	});
 
 	it("cancels the wait before closing the producer, without entering work", async () => {
