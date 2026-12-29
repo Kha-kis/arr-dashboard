@@ -15,9 +15,10 @@ import {
 import {
 	activity,
 	inspect,
-	jobSample,
+	inventorySample,
 	manualEvidence,
 	p95,
+	requestSample,
 	schedule,
 	verify,
 	when,
@@ -56,9 +57,17 @@ let largestWal = 0,
 	manual = 0;
 let peakPages = 0;
 const jobs = {};
+const observer = { jobs };
+async function observeInventory(terminal) {
+	const requestMs = Date.now() - started;
+	const response = await api("/api/system/jobs");
+	emit("jobs", inventorySample(observer, response, requestMs, Date.now() - started, terminal));
+}
 
 function guard() {
 	assert(["first", "second", "check"].includes(phase));
+	if (input.paired !== undefined)
+		assert(input.paired === true && first && arch === "amd64" && journal === "wal");
 	assert(["wal", "delete"].includes(journal) && process.env.SQLITE_JOURNAL_MODE === journal);
 	assert.equal(process.platform, "linux");
 	assert.equal(process.getuid(), 911);
@@ -77,7 +86,7 @@ function guard() {
 	assert.equal(statSync(file).uid, 911);
 	assert.equal(statfsSync("/config").type, 0xef53);
 }
-async function api(path, body, expected = [200]) {
+async function api(path, body, expected = [200], mark) {
 	const method = body ? "POST" : "GET";
 	const r = await fetch("http://127.0.0.1:3001" + path, {
 		method,
@@ -90,6 +99,7 @@ async function api(path, body, expected = [200]) {
 		},
 		...(body ? { body: JSON.stringify(body) } : {}),
 	});
+	if (mark) mark.headers = performance.now();
 	if (!expected.includes(r.status)) {
 		emit("http-failure", { method, status: r.status, operation: path.split("/")[2] ?? "health" });
 		throw new Error("response");
@@ -105,10 +115,15 @@ async function api(path, body, expected = [200]) {
 }
 
 async function foreground(profile) {
+	const mark = input.paired ? { startMs: Date.now() - started } : undefined;
 	const t = performance.now();
-	const r = await api("/api/queue-cleaner/logs?pageSize=25");
+	if (mark) mark.start = t;
+	const r = await api("/api/queue-cleaner/logs?pageSize=25", undefined, undefined, mark);
 	assert(Array.isArray(r.logs) && r.logs.length === r.totalCount);
-	latency[profile].push(performance.now() - t);
+	const duration = performance.now() - t;
+	latency[profile].push(duration);
+	if (mark)
+		emit("request", requestSample(profile, mark, duration, r.logs.length, fixture.stats.pages));
 	return r;
 }
 function view() {
@@ -431,7 +446,7 @@ async function loop() {
 			}
 		}
 		if (Date.now() - lastJobs >= 15000) {
-			jobSample(jobs, await api("/api/system/jobs"));
+			await observeInventory(false);
 			lastJobs = Date.now();
 		}
 		const active = Boolean(run?.activeSlotKey || count > cleared || pending);
@@ -467,7 +482,7 @@ try {
 	stage = "scheduling";
 	const reuse = check ? 0 : await loop();
 	stage = "final";
-	jobSample(jobs, await api("/api/system/jobs"));
+	await observeInventory(true);
 	if (!check) {
 		for (const id of ["native-inventory", "native-inventory-retention"]) {
 			assert(!jobs[id].disabled && jobs[id].runs > 0 && jobs[id].failures === 0);

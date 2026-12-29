@@ -9,6 +9,21 @@ export function when(value) {
 	return t;
 }
 
+// Only the paired first-window measurement records per-request numbers.
+export function requestSample(profile, mark, duration, rows, pages) {
+	assert(["idle", "normal", "stress", "locked"].includes(profile));
+	const head = mark.headers - mark.start;
+	assert(Number.isFinite(duration) && head >= 0 && head <= duration);
+	return {
+		profile,
+		startMs: mark.startMs,
+		headUs: Math.round(head * 1000),
+		totalUs: Math.round(duration * 1000),
+		rows,
+		pages,
+	};
+}
+
 export function p95(values) {
 	assert(values.length && values.every((v) => Number.isFinite(v) && v >= 0));
 	return +[...values].sort((a, b) => a - b)[Math.ceil(0.95 * values.length) - 1].toFixed(2);
@@ -274,4 +289,23 @@ export function manualEvidence(before, observed, after, since) {
 	assert.equal(when(after.lastAttemptAt), when(observed.lastAttemptAt));
 	assert.equal(observed.generationId, after.generationId);
 	return { result: "error", hadGeneration: Boolean(observed.generationId), changed: false };
+}
+
+// Keep one small record per existing poll, including zero-progress polls.
+// A run can finish between the server snapshot and receipt of its response.
+// Bound a new failure by the previous request start and this response end.
+export function inventorySample(observer, response, requestMs, observedMs, terminal) {
+	observer.jobs ??= {};
+	const samples = observer.jobs;
+	const priorRequestMs = observer.requestMs ?? null;
+	assert(Number.isSafeInteger(requestMs) && requestMs >= (observer.observedMs ?? 0));
+	assert(Number.isSafeInteger(observedMs) && observedMs >= requestMs);
+	assert.equal(typeof terminal, "boolean");
+	jobSample(samples, response);
+	const inventory = samples["native-inventory"];
+	const retention = samples["native-inventory-retention"];
+	assert(inventory.failures <= inventory.runs && retention.failures <= retention.runs);
+	observer.requestMs = requestMs;
+	observer.observedMs = observedMs;
+	return { priorRequestMs, requestMs, observedMs, terminal, inventory, retention };
 }

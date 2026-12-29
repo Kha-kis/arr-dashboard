@@ -2,7 +2,31 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
 import { COOLDOWNS_MIN, createProvider, finishProviders, providerFixture } from "./fixture.mjs";
-import { activity, jobSample, manualEvidence, p95, schedule } from "./observe.mjs";
+import {
+	activity,
+	inventorySample,
+	jobSample,
+	manualEvidence,
+	p95,
+	requestSample,
+	schedule,
+} from "./observe.mjs";
+
+test("foreground samples expose timings and counts only, without request content", () => {
+	const trace = { startMs: 7, start: 13.125, headers: 13.375, private: "secret" };
+	const row = requestSample("locked", trace, 0.7521, 2, 24);
+	assert.deepEqual(row, {
+		profile: "locked",
+		startMs: 7,
+		headUs: 250,
+		totalUs: 752,
+		rows: 2,
+		pages: 24,
+	});
+	assert.throws(() => requestSample("unused", trace, 1, 0, 0));
+	assert.throws(() => requestSample("stress", { ...trace, headers: undefined }, 1, 0, 0));
+	assert.throws(() => requestSample("stress", trace, 0.2, 0, 0));
+});
 
 function catalog(fixture) {
 	return fixture.plex(new URL("http://127.0.0.1/library/sections")).MediaContainer.Directory[0];
@@ -262,4 +286,107 @@ test("a 202 and an interrupted read need a fresh, settled claim with a consisten
 	}
 	assert.throws(() => manualEvidence(observed, observed, after, 2));
 	assert.throws(() => manualEvidence(before, observed, after, 4));
+});
+
+test("a delayed response cannot hide progress or exclude a failure between samples", () => {
+	const query = (s, began, received, runs, failures) =>
+		inventorySample(
+			s,
+			{
+				success: true,
+				data: {
+					count: 2,
+					jobs: ["native-inventory", "native-inventory-retention"].map((id) => ({
+						id,
+						totalRuns: runs,
+						totalFailures: failures,
+						disabled: false,
+						lastStartedAt: runs ? 1700000000000 + runs : null,
+					})),
+				},
+			},
+			began,
+			received,
+			false,
+		);
+	const progress = {};
+	// The server took the first snapshot at 10. A failure at 11 is visible
+	// only in the next response. The first response arrived at 12.
+	const first = query(progress, 8, 12, 0, 0);
+	const failure = query(progress, 15008, 15012, 1, 1);
+	assert.equal(first.requestMs, 8);
+	assert.equal(failure.priorRequestMs, 8);
+	assert(failure.priorRequestMs <= 11 && failure.observedMs >= 11);
+	const next = query(progress, 30008, 30012, 2, 1);
+	assert.equal(next.inventory.runs, 2);
+	assert.equal(next.retention.failures, 1);
+	const stopped = {};
+	query(stopped, 8, 12, 0, 0);
+	const empty = query(stopped, 15008, 15012, 0, 0);
+	assert.equal(empty.inventory.runs, 0);
+	assert.equal(empty.terminal, false);
+	assert.throws(() => query(stopped, 15011, 15019, 0, 0));
+});
+
+test("captures bounded scheduler evidence before the final health assertion", () => {
+	const start = 1700000000000;
+	const s = {};
+	const job = (retention, runs, failures, disabled = false) => ({
+		id: retention ? "native-inventory-retention" : "native-inventory",
+		totalRuns: runs,
+		totalFailures: failures,
+		disabled,
+		lastStartedAt: runs ? start + runs : null,
+		metadata: "MUST-NOT-LOG",
+		lastError: "MUST-NOT-LOG",
+	});
+	const observe = (time, terminal, ...jobs) =>
+		inventorySample(s, { success: true, data: { jobs, count: jobs.length } }, time, time, terminal);
+	const a = observe(12, false, job(true, 0, 0), job(false, 1, 0));
+	assert.deepEqual(a, {
+		priorRequestMs: null,
+		requestMs: 12,
+		observedMs: 12,
+		terminal: false,
+		inventory: { first: start + 1, last: start + 1, runs: 1, failures: 0, disabled: false },
+		retention: { first: null, last: null, runs: 0, failures: 0, disabled: false },
+	});
+	assert.equal(observe(15100, false, job(true, 1, 0), job(false, 2, 0)).inventory.runs, 2);
+	const bad = observe(30400, false, job(true, 2, 1), job(false, 3, 0), {
+		...job(true, 2, 1),
+		id: "MUST-NOT-LOG",
+	});
+	assert.equal(bad.priorRequestMs, 15100);
+	assert.equal(bad.retention.failures, 1);
+	assert.equal(bad.inventory.failures, 0);
+	assert.equal(bad.retention.first, start + 1);
+	assert.equal(bad.retention.last, start + 2);
+	assert.equal(a.retention.last, null);
+	assert.equal(
+		observe(46000, false, job(false, 4, 0, true), job(true, 3, 1)).inventory.disabled,
+		true,
+	);
+	const end = observe(46001, true, job(false, 4, 0, true), job(true, 3, 1));
+	assert(end.terminal && end.inventory.disabled && end.retention.failures === 1);
+	assert.equal(end.priorRequestMs, 46000);
+	assert(!JSON.stringify([a, bad, end]).includes("MUST-NOT-LOG"));
+	assert.throws(() => observe(46000, false, job(true, 3, 1), job(false, 4, 0)));
+	const idle = inventorySample(
+		{},
+		{ success: true, data: { jobs: [job(false, 0, 0), job(true, 0, 0)], count: 2 } },
+		0,
+		0,
+		true,
+	);
+	assert.equal(idle.inventory.runs, 0);
+	assert.equal(idle.priorRequestMs, null);
+	assert.throws(() =>
+		inventorySample(
+			{},
+			{ success: true, data: { jobs: [job(false, 0, 1), job(true, 1, 0)], count: 2 } },
+			5,
+			5,
+			true,
+		),
+	);
 });

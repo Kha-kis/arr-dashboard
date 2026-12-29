@@ -41,7 +41,8 @@ def identity():
     if not (__debug__ and sys.flags.isolated and sys.flags.dont_write_bytecode):
         raise RuntimeError("run in isolated mode with assertions enabled")
     assert (
-        os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_KIND") == "github-hosted"
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_KIND") == "github-hosted"
     )
     assert os.environ.get("GITHUB_REPOSITORY") == "Kha-kis/arr-dashboard"
     assert os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
@@ -58,17 +59,24 @@ def identity():
         docker("context", "inspect", "default", "--format", "{{.Endpoints.docker.Host}}")
         == "unix:///var/run/docker.sock"
     )
-    built = inspect("image", "arr-dashboard:capacity")
+    image, opts = built_image("arr-dashboard:capacity", rev, arch)
+    mode = os.environ["TEST_JOURNAL"]
+    assert mode in ("wal", "delete")
+    return mode, image, opts, arch, rev
+
+
+def built_image(tag, rev, arch):
+    built = inspect("image", tag)
     assert built["Architecture"] == arch and built["Os"] == "linux"
     assert built["Config"]["Labels"]["org.opencontainers.image.revision"] == rev
     assert re.fullmatch("sha256:" + HEX, built["Id"])
     (opts,) = [
-        v.removeprefix("NODE_OPTIONS=") for v in built["Config"]["Env"] if v.startswith("NODE_OPTIONS=")
+        v.removeprefix("NODE_OPTIONS=")
+        for v in built["Config"]["Env"]
+        if v.startswith("NODE_OPTIONS=")
     ]
     assert "--max-old-space-size=768" in opts.split()
-    mode = os.environ["TEST_JOURNAL"]
-    assert mode in ("wal", "delete")
-    return mode, built["Id"], opts, arch, rev
+    return built["Id"], opts
 
 
 def validate_container(info, cid, label, volume, image):
@@ -81,7 +89,9 @@ def validate_container(info, cid, label, volume, image):
     assert host["RestartPolicy"]["Name"] in ("", "no")
     (mount,) = info["Mounts"]
     assert mount["RW"] is True
-    assert mount["Type"] == "volume" and mount["Name"] == volume and mount["Destination"] == "/config"
+    assert (
+        mount["Type"] == "volume" and mount["Name"] == volume and mount["Destination"] == "/config"
+    )
     assert info["RestartCount"] == 0
     return info["State"]
 
@@ -155,7 +165,9 @@ def summarize(log):
         failures=failures,
         unhandled=bool(
             re.search(
-                "uncaught exception|unhandled( promise)? rejection|ERR_UNHANDLED_REJECTION", log, re.I
+                "uncaught exception|unhandled( promise)? rejection|ERR_UNHANDLED_REJECTION",
+                log,
+                re.I,
             )
         ),
     )
@@ -228,6 +240,106 @@ def cold_copy(volume, image):
     )
 
 
+def verify_jobs(event):
+    # Check exactly what the stdout bridge can emit. A failure may carry
+    # free-form messages in the original registry, never in this projection.
+    assert set(event) == {
+        "event",
+        "elapsed",
+        "priorRequestMs",
+        "requestMs",
+        "observedMs",
+        "terminal",
+        "inventory",
+        "retention",
+    }
+
+    def valid(n):
+        return type(n) is int and 0 <= n <= 2**53 - 1
+
+    assert event["event"] == "jobs" and type(event["terminal"]) is bool
+    before, after = event["priorRequestMs"], event["observedMs"]
+    assert valid(after) and valid(event["elapsed"]) and after <= event["elapsed"]
+    assert valid(event["requestMs"]) and event["requestMs"] <= after
+    assert before is None or (valid(before) and before <= event["requestMs"])
+    for name in ("inventory", "retention"):
+        row = event[name]
+        assert isinstance(row, dict) and set(row) == {
+            "first",
+            "last",
+            "runs",
+            "failures",
+            "disabled",
+        }
+        assert type(row["disabled"]) is bool
+        assert valid(row["runs"]) and valid(row["failures"]) and row["failures"] <= row["runs"]
+        first, last = row["first"], row["last"]
+        assert (first is last is None) or (valid(first) and valid(last) and first <= last)
+
+
+def inventory_event(prior, event):
+    if event["event"] == "jobs":
+        verify_jobs(event)
+        if prior is None:
+            assert event["priorRequestMs"] is None
+        else:
+            assert not prior["terminal"]
+            assert event["priorRequestMs"] == prior["requestMs"]
+            assert event["requestMs"] >= prior["observedMs"]
+            for name in ("inventory", "retention"):
+                current, older = event[name], prior[name]
+                assert current["runs"] >= older["runs"]
+                assert current["failures"] >= older["failures"]
+                if older["first"] is not None:
+                    assert current["first"] == older["first"]
+                    assert current["last"] >= older["last"]
+        return event
+
+    assert event["event"] == "result"
+    assert prior and prior["terminal"]
+    assert type(event["elapsed"]) is int and prior["elapsed"] <= event["elapsed"]
+    jobs = event.get("jobs")
+    assert isinstance(jobs, dict)
+    # Revalidate the projected rows. Python equality alone accepts 0 == False.
+    rows = {
+        "inventory": jobs.get("native-inventory"),
+        "retention": jobs.get("native-inventory-retention"),
+    }
+    verify_jobs({**prior, **rows})
+    assert all(prior[name] == row for name, row in rows.items())
+    return prior
+
+
+def sample_request(stream, event):
+    assert set(event) == {
+        "event",
+        "elapsed",
+        "profile",
+        "startMs",
+        "headUs",
+        "totalUs",
+        "rows",
+        "pages",
+    }
+    profile = event["profile"]
+    assert event["event"] == "request" and profile in stream
+    for k in ("elapsed", "startMs", "headUs", "totalUs", "rows", "pages"):
+        assert type(event[k]) is int and 0 <= event[k] <= 2**53 - 1
+    assert event["startMs"] <= event["elapsed"] and event["headUs"] <= event["totalUs"]
+    assert event["rows"] <= 3 and event["pages"] <= 72
+    stream[profile].append(event["totalUs"])
+
+
+def finish_requests(stream, reported):
+    assert len(reported) == len(stream) and {r[0] for r in reported} == stream.keys()
+    for profile, count, p95 in reported:
+        samples = stream[profile]
+        assert samples and type(count) is int and count == len(samples)
+        estimate = sorted(samples)[(95 * count - 1) // 100] / 1000
+        # Per-request times use microseconds. The result rounds milliseconds to 0.01.
+        assert type(p95) in (int, float) and abs(estimate - p95) <= 0.006
+
+
 def exercise(cid, journal, phase, arch, data):
     args = [
         "docker",
@@ -244,6 +356,8 @@ def exercise(cid, journal, phase, arch, data):
         arch,
     ]
     result = None
+    sample = None
+    series = {name: [] for name in ("idle", "normal", "stress", "locked")}
     with subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
     ) as proc:
@@ -259,8 +373,18 @@ def exercise(cid, journal, phase, arch, data):
                 "failure",
                 "settled",
                 "http-failure",
+                "jobs",
                 "read-recovered",
+                "request",
             }
+            assert result is None
+            if event["event"] == "request":
+                assert data.get("paired") is True
+                sample_request(series, event)
+            if event["event"] == "result" and data.get("paired"):
+                finish_requests(series, event["requests"])
+            if event["event"] in ("jobs", "result"):
+                sample = inventory_event(sample, event)
             assert data["key"] not in line and data["password"] not in line
             emit(journal, step=phase, record=event)
             if event["event"] == "result":
@@ -271,7 +395,10 @@ def exercise(cid, journal, phase, arch, data):
     return result
 
 
-def run(journal, image, opts, arch, rev):
+def run(journal, image, opts, arch, rev, *, paired=False):
+    assert type(paired) is bool
+    if paired:
+        assert journal == "wal" and arch == "amd64"
     label = secrets.token_hex(24)
     assert journal in ("wal", "delete")
     volume = docker("volume", "create", "--driver", "local", "--label", f"{MARK}={label}")
@@ -285,7 +412,9 @@ def run(journal, image, opts, arch, rev):
     data = {"key": secrets.token_hex(16), "password": "Test-" + secrets.token_hex(16) + "!"}
     first_activity = None
     started = time.monotonic()
-    for phase in ("first", "second", "check"):
+    if paired:
+        data["paired"] = True
+    for phase in ("first",) if paired else ("first", "second", "check"):
         check_volume()
         cid = docker(
             "create",
@@ -329,10 +458,8 @@ def run(journal, image, opts, arch, rev):
         verified = False
         try:
             probe = "fetch('http://127.0.0.1:3001/health').then(async r=>{if(r.ok && (await r.json()).status==='ok')console.log('ok')}).catch(()=>{})"
-            # The API can be healthy before the packaged web → /live proxy.
-            web_probe = (
-                "require('/app/runtime-health.cjs').checkWebHealth().then(ok=>{if(ok)console.log('ok')})"
-            )
+            # The API can be healthy before the packaged web â†’ /live proxy.
+            web_probe = "require('/app/runtime-health.cjs').checkWebHealth().then(ok=>{if(ok)console.log('ok')})"
 
             def ready():
                 return all(
@@ -393,13 +520,23 @@ def run(journal, image, opts, arch, rev):
         digest = verify_stopped(
             cold_copy(volume, image), journal, {**expected, "firstActivity": first_activity}
         )
-        emit(journal, step=phase, cold=digest, history=expected["history"], snapshots=expected["heads"])
+        emit(
+            journal,
+            step=phase,
+            cold=digest,
+            history=expected["history"],
+            snapshots=expected["heads"],
+        )
         data["expected"] = expected
         assert current()["Status"] == "exited"
         docker("rm", cid)
     check_volume()
     docker("volume", "rm", volume)
-    emit(journal, passed=True, seconds=round(time.monotonic() - started))
+    duration = round(time.monotonic() - started)
+    if paired:
+        emit(journal, windowOnly=True, seconds=duration)
+    else:
+        emit(journal, passed=True, seconds=duration)
 
 
 if __name__ == "__main__":

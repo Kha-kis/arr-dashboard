@@ -688,7 +688,7 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
 });
 
-test("the isolated timer probe cannot replace a smoke job or publish an image", () => {
+test("the draft keeps four complete workloads and a separate same-host comparison", () => {
 	const job = smoke.jobs["cache-capacity"];
 	assert(job.name.includes("${{ matrix.journal }}"));
 	assert.deepEqual(job.permissions, { contents: "read" });
@@ -700,50 +700,87 @@ test("the isolated timer probe cannot replace a smoke job or publish an image", 
 			"github.repository == 'Kha-kis/arr-dashboard'",
 			"github.event.pull_request.head.repo.full_name == github.repository",
 			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
-			"github.event.before == 'd291bfff2734afb1354c722a59865665e3d09ef9'",
+			"github.event.before == '058add40c0c44c6c5cff8e7a4c76a11867e2bb64'",
 			"github.event.after == github.event.pull_request.head.sha",
 			"github.run_attempt == '1'",
 		].join(" && "),
 	);
-	assert.equal(job["timeout-minutes"], 25);
-	assert.equal(job["runs-on"], "${{ matrix.platform.runner }}");
-	assert.equal(job.strategy["fail-fast"], false);
-	assert.deepEqual(job.strategy.matrix.journal, ["delete"]);
-	assert.equal(job.env.TEST_JOURNAL, "${{ matrix.journal }}");
-	assert.deepEqual(job.strategy.matrix.platform, [{ arch: "amd64", runner: "ubuntu-latest" }]);
-	assert.deepEqual(job.strategy.matrix.source, [
-		{
-			name: "scheduler",
-			sha: "e477eb339d5dba9d2b582e0191ccd7c0cee863c3",
-			tree: "a47f11a5400816565fd72dac03e4d1d162a501bf",
-		},
+	assert.equal(job["timeout-minutes"], 285);
+	assert.equal(job["runs-on"], "${{ matrix.runner }}");
+	const cells = ["amd64", "arm64"].flatMap((arch) =>
+		["wal", "delete"].map((journal) => ({
+			series: "candidate",
+			arch,
+			runner: arch === "amd64" ? "ubuntu-latest" : "ubuntu-24.04-arm",
+			journal,
+		})),
+	);
+	assert.deepEqual(job.strategy, {
+		"fail-fast": false,
+		matrix: { include: [...cells, { ...cells[0], series: "paired" }] },
+	});
+	assert.deepEqual(job.env, {
+		TEST_SERIES: "${{ matrix.series }}",
+		TEST_JOURNAL: "${{ matrix.journal }}",
+		EXPECTED_ARCH: "${{ matrix.arch }}",
+		TEST_REVISION: "66a2d8b6cec65905ee22d04f28e99ea7fab94b8c",
+		TEST_TREE: "7b3a2b3b0b5a0489c27bd295653771846cdc7375",
+		BASELINE: "76e5c9212676d46dc0e40c8d7f8bac0019f17690",
+		BASELINE_TREE: "fd8e4dcb998d3dad1225b99b7edd2f586f5fa5d3",
+	});
+	assert.equal(job.steps.length, 8);
+	const [runner, driver, source, reference, control, builder, image, run] = job.steps;
+	assert.equal(runner.if, undefined);
+	assert.deepEqual(runner.env, { RUNNER_KIND: "${{ runner.environment }}" });
+	assert.deepEqual(runner.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'test "$RUNNER_KIND" = github-hosted',
+		'test "$RUNNER_OS" = Linux',
+		'test -z "${DOCKER_CONTEXT:-}"',
+		'test -z "${DOCKER_HOST:-}"',
+		'active="$(docker context show)"',
+		"endpoint=\"$(docker context inspect default --format '{{.Endpoints.docker.Host}}')\"",
+		'test "$active" = default',
+		'test "$endpoint" = unix:///var/run/docker.sock',
 	]);
-	assert.equal(job.steps.length, 6);
-	const [driver, source, control, builder, image, run] = job.steps;
 	assert.equal(driver.uses, smoke.jobs.build.steps[0].uses);
 	assert.equal(source.uses, driver.uses);
+	assert.equal(reference.uses, driver.uses);
 	assert.deepEqual(driver.with, { "fetch-depth": 3, "persist-credentials": false });
 	assert.deepEqual(source.with, {
-		ref: "${{ matrix.source.sha }}",
-		"fetch-depth": 3,
+		ref: "${{ env.TEST_REVISION }}",
 		path: "capacity-input",
 		"persist-credentials": false,
 	});
+	assert.equal(reference.if, "matrix.series == 'paired'");
+	assert.deepEqual(reference.with, {
+		ref: "${{ env.BASELINE }}",
+		path: "capacity-reference",
+		"persist-credentials": false,
+	});
+	for (const step of [driver, source, control, builder, image, run])
+		assert.equal(step.if, undefined);
 	assert.deepEqual(control.env, {
-		EXPECTED_BASE: "4a6ae0cce109e4083915d0c4a253f2afdf4a8d6c",
-		EXPECTED_PREVIOUS: "a30ce690af17ccda1446361889b936f660134e94",
 		DRAFT_HEAD: "${{ github.event.pull_request.head.sha }}",
 		DRAFT_BEFORE: "${{ github.event.before }}",
 	});
 	assert.deepEqual(control.run.trimEnd().split("\n"), [
 		"set -euo pipefail",
-		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $EXPECTED_BASE $DRAFT_HEAD"',
+		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"',
 		'test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"',
 		'test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"',
 		`test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"`,
-		'test -z "$(git -C capacity-input status --porcelain)"',
-		'test "$(git -C capacity-input rev-list --parents -1 HEAD)" = "$TEST_REVISION $EXPECTED_PREVIOUS"',
-		'test "$(git -C capacity-input rev-list --parents -1 HEAD^)" = "$EXPECTED_PREVIOUS $EXPECTED_BASE"',
+		'input_changes="$(git -C capacity-input status --porcelain)"',
+		'test -z "$input_changes"',
+		'if [ "$TEST_SERIES" = paired ]; then',
+		'  test "$EXPECTED_ARCH/$TEST_JOURNAL" = amd64/wal',
+		'  test "$(git -C capacity-reference rev-parse HEAD)" = "$BASELINE"',
+		`  test "$(git -C capacity-reference rev-parse 'HEAD^{tree}')" = "$BASELINE_TREE"`,
+		'  ref_changes="$(git -C capacity-reference status --porcelain)"',
+		'  test -z "$ref_changes"',
+		"else",
+		'  test "$TEST_SERIES" = candidate',
+		"fi",
 		"node --test scripts/cache-capacity/fixture.test.mjs scripts/cache-capacity/timer.test.mjs",
 		"python3 -I -B scripts/cache-capacity/controls.py",
 		"python3 -I -B scripts/cache-capacity/timer_controls.py",
@@ -752,11 +789,26 @@ test("the isolated timer probe cannot replace a smoke job or publish an image", 
 		builder.uses,
 		smoke.jobs.build.steps.find((s) => s.uses?.startsWith("docker/setup-buildx-action@")).uses,
 	);
-	assert.ok(
-		image.run.includes("--load") && image.run.endsWith("arr-dashboard:capacity capacity-input\n"),
-	);
+	assert.deepEqual(image.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'docker buildx build --platform "linux/$EXPECTED_ARCH" --load \\',
+		'  --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$TEST_REVISION" \\',
+		"  --tag arr-dashboard:capacity capacity-input",
+		'if [ "$TEST_SERIES" = paired ]; then',
+		"  docker buildx build --platform linux/amd64 --load \\",
+		'    --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$BASELINE" \\',
+		"    --tag arr-dashboard:reference capacity-reference",
+		"fi",
+	]);
 	assert.deepEqual(run.env, { RUNNER_KIND: "${{ runner.environment }}" });
-	assert.equal(run.run, "python3 -I -B scripts/cache-capacity/timer.py");
+	assert.deepEqual(run.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'case "$TEST_SERIES" in',
+		"  candidate) python3 -I -B scripts/cache-capacity/compare.py ;;",
+		"  paired) python3 -I -B scripts/cache-capacity/paired.py ;;",
+		"  *) exit 1 ;;",
+		"esac",
+	]);
 	assert.doesNotMatch(
 		JSON.stringify(job),
 		/--push|--output|--cache-to|secrets\.|packages:|upload-artifact|continue-on-error|self-hosted|docker\/login/,

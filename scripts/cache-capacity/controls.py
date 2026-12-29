@@ -108,7 +108,9 @@ class Controls(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(img, {key: "wrong"}):
                     with self.assertRaises(AssertionError):
                         host.identity()
-            with patch.dict(img["Config"]["Labels"], {"org.opencontainers.image.revision": "0" * 40}):
+            with patch.dict(
+                img["Config"]["Labels"], {"org.opencontainers.image.revision": "0" * 40}
+            ):
                 with self.assertRaises(AssertionError):
                     host.identity()
 
@@ -143,9 +145,13 @@ class Controls(unittest.TestCase):
                     lambda: db.execute("UPDATE ServiceInstance SET identityGeneration=2"),
                     lambda: db.execute("UPDATE ServiceInstance SET enabled=0"),
                     lambda: db.execute("UPDATE queue_cleaner_configs SET instanceId='p'"),
-                    lambda: db.execute("UPDATE provider_native_inventory_runs SET workKey='library'"),
+                    lambda: db.execute(
+                        "UPDATE provider_native_inventory_runs SET workKey='library'"
+                    ),
                     lambda: db.execute("UPDATE provider_native_inventory_runs SET instanceId='s'"),
-                    lambda: db.execute("UPDATE provider_native_inventory_runs SET connectionGeneration=1"),
+                    lambda: db.execute(
+                        "UPDATE provider_native_inventory_runs SET connectionGeneration=1"
+                    ),
                 )
             ):
                 with self.subTest(case=i), self.assertRaises(AssertionError):
@@ -166,7 +172,9 @@ class Controls(unittest.TestCase):
                     cold.verify_receipts(owner, [invalid, invalid], [forged, forged])
         with self.assertRaises(AssertionError):
             cold.verify_receipts(owner, [passes[0], (scope, content)], [row, row])
-        for i, bad in enumerate(("s", 1, 2, scope, content, 2, None, None, "pending", "unexpected")):
+        for i, bad in enumerate(
+            ("s", 1, 2, scope, content, 2, None, None, "pending", "unexpected")
+        ):
             changed = (*row[:i], bad, *row[i + 1 :])
             with self.subTest(field=i), self.assertRaises(AssertionError):
                 cold.verify_receipts(owner, passes, [row, changed])
@@ -241,7 +249,9 @@ class Controls(unittest.TestCase):
 
     def test_samples_and_failed_ticks(self):
         measured = host.summarize(logs())
-        self.assertEqual((measured["ticks"], measured["reclaimed"], measured["samples"]), (1, 72075, 2))
+        self.assertEqual(
+            (measured["ticks"], measured["reclaimed"], measured["samples"]), (1, 72075, 2)
+        )
         self.assertEqual(measured["firstTick"], 1796083200000)
         self.assertFalse(measured["failures"] or measured["unhandled"])
         for suffix in [sensor(2002), sensor(32002), sensor(3002, pid=102)]:
@@ -287,8 +297,12 @@ class Controls(unittest.TestCase):
                 ]
                 for i in range(6)
             ]
-            db.executemany("INSERT INTO queue_cleaner_logs VALUES (?,?,?,?,'completed',1,0,0,0)", rows)
-            db.execute("INSERT INTO queue_cleaner_configs VALUES ('one',0,1,?,0,0)", (rows[-1][-1],))
+            db.executemany(
+                "INSERT INTO queue_cleaner_logs VALUES (?,?,?,?,'completed',1,0,0,0)", rows
+            )
+            db.execute(
+                "INSERT INTO queue_cleaner_configs VALUES ('one',0,1,?,0,0)", (rows[-1][-1],)
+            )
             stamps = [[key, owner, ms(start), ms(end)] for key, owner, start, end in rows]
             expected = dict(
                 finished=7, history=6, activity=digest(stamps), firstActivity=digest(stamps[:3])
@@ -302,6 +316,252 @@ class Controls(unittest.TestCase):
                 verify_history(db, expected)
         finally:
             db.close()
+
+    def test_single_host_window_order_and_refusals(self):
+        from paired import BASE, paired
+
+        baseline = "sha256:" + "f" * 64
+        specs = ("wal", IMAGE, OPTS, "amd64", REVISION)
+
+        def exercise(spec=specs, old=baseline, opts=OPTS, fail=False):
+            with (
+                patch.object(host, "identity", return_value=spec),
+                patch.object(host, "built_image", return_value=(old, opts)) as lookup,
+                patch.object(host, "emit") as emit,
+                patch.object(host, "run") as run,
+            ):
+                if fail:
+                    run.side_effect = [None, TimeoutError("unknown")]
+                    with self.assertRaises(TimeoutError):
+                        paired()
+                    self.assertEqual(run.call_count, 2)
+                    self.assertFalse(any("completedPair" in x.kwargs for x in emit.call_args_list))
+                    return
+                paired()
+                lookup.assert_called_once_with("arr-dashboard:reference", BASE, "amd64")
+                self.assertEqual(
+                    [x.args[1] for x in run.call_args_list], [baseline, IMAGE, IMAGE, baseline]
+                )
+                self.assertEqual(
+                    [x.args[4] for x in run.call_args_list], [BASE, REVISION, REVISION, BASE]
+                )
+                self.assertTrue(all(x.kwargs == {"paired": True} for x in run.call_args_list))
+                self.assertTrue(emit.call_args.kwargs["completedPair"])
+
+        exercise()
+        exercise(fail=True)
+        with self.assertRaises(AssertionError):
+            exercise(old=IMAGE)
+        with self.assertRaises(AssertionError):
+            exercise(opts=OPTS + " --different")
+        for idx, value in ((0, "delete"), (3, "arm64"), (4, BASE)):
+            other = list(specs)
+            other[idx] = value
+            with self.assertRaises(AssertionError):
+                exercise(other)
+
+    def test_only_fixed_numeric_foreground_samples_match_each_profile(self):
+        row = dict(
+            event="request",
+            elapsed=14,
+            profile="stress",
+            startMs=2,
+            headUs=7403,
+            totalUs=8100,
+            rows=2,
+            pages=4,
+        )
+        stream = {k: [] for k in ("idle", "normal", "stress", "locked")}
+        for key in stream:
+            host.sample_request(stream, {**row, "profile": key})
+        expected = [[key, 1, 8.1] for key in stream]
+        host.finish_requests(stream, expected)
+        for change in (
+            dict(extra="secret"),
+            dict(profile="cold"),
+            dict(elapsed=True),
+            dict(startMs=18),
+            dict(rows=8),
+            dict(headUs=8101),
+            dict(totalUs=-1),
+            dict(pages="secret"),
+        ):
+            with self.assertRaises(AssertionError):
+                host.sample_request(stream, {**row, **change})
+        for altered in (
+            expected[:-1],
+            expected[:3] + expected[:1],
+            expected[:3] + [["locked", 1, 8.2]],
+            expected[:3] + [["locked", 0, 8.1]],
+        ):
+            with self.assertRaises(AssertionError):
+                host.finish_requests(stream, altered)
+
+    def test_workload_stdout_agrees_with_terminal_outcome(self):
+        row = dict(first=5, last=7, runs=2, failures=0, disabled=False)
+        record = dict(
+            event="jobs",
+            elapsed=10,
+            priorRequestMs=None,
+            requestMs=8,
+            observedMs=9,
+            terminal=True,
+            inventory=row,
+            retention=row,
+        )
+        result = dict(
+            event="result",
+            phase="first",
+            journal="wal",
+            arch="amd64",
+            elapsed=12,
+            jobs={"native-inventory": row, "native-inventory-retention": row},
+        )
+        names = ("idle", "normal", "stress", "locked")
+        observations = [
+            dict(
+                event="request",
+                elapsed=9,
+                startMs=2,
+                rows=1,
+                pages=2,
+                profile=name,
+                headUs=1863,
+                totalUs=2020,
+            )
+            for name in names
+        ]
+        diagnostic = {**result, "requests": [[name, 1, 2.02] for name in names]}
+
+        def collect(rows, paired=False):
+            with patch.object(host, "emit"), patch.object(host.subprocess, "Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                proc.stdout = [json.dumps(r) for r in rows]
+                proc.wait.return_value = 0
+                data = dict(key="not-for-stdout", password="test-only", paired=paired)
+                value = host.exercise(C_ID, "wal", "first", "amd64", data)
+                proc.wait.assert_called_once_with(timeout=15)
+                return value
+
+        self.assertEqual(collect([record, result]), result)
+        self.assertEqual(collect([*observations, record, diagnostic], True), diagnostic)
+        for stream, paired in (
+            ([result], False),
+            ([record, result, record], False),
+            ([{**record, "terminal": False}, result], False),
+            ([{**record, "event": "failure"}], False),
+            ([*observations, record, diagnostic], False),
+            ([*observations[1:], record, diagnostic], True),
+        ):
+            with self.assertRaises(AssertionError):
+                collect(stream, paired)
+
+    def test_numeric_percentile_uses_each_profile_separately(self):
+        series = {"stress": [x * 1000 for x in range(20, 0, -1)], "idle": [3000]}
+        host.finish_requests(series, [["stress", 20, 19], ["idle", 1, 3]])
+        for wrong in (18, 20, 3, 11):
+            with self.assertRaises(AssertionError):
+                host.finish_requests(series, [["stress", 20, wrong], ["idle", 1, 3]])
+
+    def test_inventory_events_are_bounded(self):
+        row = dict(first=None, last=None, runs=0, failures=0, disabled=False)
+        item = dict(
+            event="jobs",
+            elapsed=200,
+            priorRequestMs=None,
+            requestMs=195,
+            observedMs=198,
+            terminal=False,
+            inventory=row,
+            retention=dict(first=5, last=10, runs=5, failures=1, disabled=True),
+        )
+        host.verify_jobs(item)
+        for change in (
+            dict(priorRequestMs=-1),
+            dict(requestMs=199),
+            dict(priorRequestMs=196),
+            dict(terminal=1),
+            dict(priorRequestMs=199),
+            dict(observedMs=201),
+            dict(secret="do-not-print"),
+            dict(inventory=None),
+            dict(retention={}),
+            *(
+                dict(inventory={**row, **x})
+                for x in (
+                    dict(first=False),
+                    dict(last=14),
+                    dict(first=10, last=1),
+                    dict(runs=True),
+                    dict(failures=1),
+                    dict(disabled=1),
+                    dict(secret="do-not-print"),
+                )
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                host.verify_jobs({**item, **change})
+
+    def test_inventory_terminal_requires_a_matching_final_observation(self):
+        row = dict(first=None, last=None, runs=0, failures=0, disabled=False)
+        ready = dict(first=7, last=9, runs=2, failures=0, disabled=False)
+        start = dict(
+            event="jobs",
+            elapsed=2,
+            priorRequestMs=None,
+            requestMs=0,
+            observedMs=1,
+            terminal=False,
+            inventory=row,
+            retention=row,
+        )
+        final = dict(
+            event="jobs",
+            elapsed=18,
+            priorRequestMs=0,
+            requestMs=14,
+            observedMs=17,
+            terminal=True,
+            inventory=ready,
+            retention=ready,
+        )
+        jobs = {"native-inventory": ready, "native-inventory-retention": ready}
+        result = dict(event="result", jobs=jobs, elapsed=22)
+        hold = host.inventory_event(None, start)
+        observed = host.inventory_event(hold, final)
+        self.assertIs(host.inventory_event(observed, result), observed)
+        # A cold check can have its first and only sample at the end.
+        heard = host.inventory_event(None, {**start, "terminal": True})
+        cold = {name: row for name in jobs}
+        host.inventory_event(heard, dict(event="result", jobs=cold, elapsed=10))
+        for prior, changed in (
+            (None, result),
+            (None, final),
+            (hold, result),
+            (observed, final),
+            (observed, {**result, "elapsed": 16}),
+            (observed, {**result, "jobs": {}}),
+            (observed, {**result, "jobs": {**jobs, "native-inventory": row}}),
+            (observed, {**result, "jobs": {**jobs, "native-inventory-retention": row}}),
+            (
+                observed,
+                {
+                    **result,
+                    "jobs": {
+                        **jobs,
+                        "native-inventory": {**ready, "disabled": 0},
+                    },
+                },
+            ),
+            (hold, {**final, "priorRequestMs": 1}),
+            (hold, {**final, "requestMs": 0}),
+            (
+                {**final, "terminal": False},
+                {**final, "priorRequestMs": 14, "requestMs": 17, "retention": row},
+            ),
+        ):
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                host.inventory_event(prior, changed)
 
     def test_failed_phase_reports_only_fixed_counts(self):
         hidden = "http://secret/key?session=do-not-print"
@@ -327,15 +587,25 @@ class Controls(unittest.TestCase):
                 )
             ),
             json.dumps(dict(msg="unmapped Prisma error", prismaCode=hidden, err=[hidden])),
-            json.dumps(dict(msg="SQLite read admission timed out", prismaCode="P1008", reqId=hidden)),
+            json.dumps(
+                dict(msg="SQLite read admission timed out", prismaCode="P1008", reqId=hidden)
+            ),
             json.dumps(dict(msg="SQLite read admission timed out", prismaCode="P2010", err=hidden)),
-            json.dumps(dict(msg="SQLite read admission timed out", prismaCode=hidden, msgExtra=hidden)),
+            json.dumps(
+                dict(msg="SQLite read admission timed out", prismaCode=hidden, msgExtra=hidden)
+            ),
             json.dumps(dict(msg="SQLite read admission timed out!", prismaCode="P2010")),
             json.dumps(dict(msg="request failed", err=dict(code="P1008"))),
-            json.dumps(dict(msg="application error", err=dict(type="RestoreRuntimeAdmissionError"))),
-            json.dumps(dict(msg="request failed", err=dict(type=hidden, meta={"modelName": hidden}))),
+            json.dumps(
+                dict(msg="application error", err=dict(type="RestoreRuntimeAdmissionError"))
+            ),
+            json.dumps(
+                dict(msg="request failed", err=dict(type=hidden, meta={"modelName": hidden}))
+            ),
             json.dumps(dict(msg=hidden, prismaCode="P2010", err=dict(type=hidden))),
-            json.dumps(dict(msg=["unmapped Prisma error"], err=dict(type="RestoreRuntimeAdmissionError"))),
+            json.dumps(
+                dict(msg=["unmapped Prisma error"], err=dict(type="RestoreRuntimeAdmissionError"))
+            ),
         ]
         result = host.failure_counts("\n".join(sample))
         self.assertEqual(
@@ -358,6 +628,7 @@ class Controls(unittest.TestCase):
     def test_three_lifetimes_without_repeated_effects(self):
         for fault in [
             "none",
+            "pair",
             "lost",
             "lost-logs",
             "drift",
@@ -397,7 +668,9 @@ class Controls(unittest.TestCase):
                 if verb == "start":
                     state.update(Status="running", Running=True)
                 elif verb == "stop":
-                    state.update(Status="exited", Running=False, ExitCode=0, OOMKilled=fault == "oom")
+                    state.update(
+                        Status="exited", Running=False, ExitCode=0, OOMKilled=fault == "oom"
+                    )
                 elif verb == "exec":
                     self.assertEqual(args[:3], (cid, "node", "-e"))
                     if "checkWebHealth" in args[-1]:
@@ -463,15 +736,18 @@ class Controls(unittest.TestCase):
                 command.return_value.stdout = logs().encode()
                 if fault == "lost-logs":
                     command.side_effect = TimeoutError("do-not-print")
-                if fault == "none":
-                    host.run("wal", IMAGE, OPTS, "amd64", REVISION)
+                if fault in ("none", "pair"):
+                    short = fault == "pair"
+                    host.run("wal", IMAGE, OPTS, "amd64", REVISION, paired=short)
+                    self.assertEqual("passed" in emitted.call_args.kwargs, not short)
+                    self.assertEqual("windowOnly" in emitted.call_args.kwargs, short)
                     self.assertEqual(
                         trace,
                         [
                             "volume",
                             *[
                                 step
-                                for phase in ("first", "second", "check")
+                                for phase in (("first",) if short else ("first", "second", "check"))
                                 for step in (
                                     "create",
                                     "start",
@@ -497,7 +773,9 @@ class Controls(unittest.TestCase):
                         self.assertEqual(
                             command.call_args.args[0], ["docker", "logs", "--tail", "256", cid]
                         )
-                        endings = [c.kwargs for c in emitted.call_args_list if "failureTail" in c.kwargs]
+                        endings = [
+                            c.kwargs for c in emitted.call_args_list if "failureTail" in c.kwargs
+                        ]
                         self.assertEqual(len(endings), 1)
                         self.assertEqual(endings[0]["step"], "first")
                         self.assertEqual(
@@ -506,7 +784,9 @@ class Controls(unittest.TestCase):
                         )
                         self.assertNotIn("do-not-print", repr(endings))
                     self.assertNotIn("retire", trace)
-                    self.assertEqual(trace.count("start"), {"drift": 0, "mismatch": 3}.get(fault, 1))
+                    self.assertEqual(
+                        trace.count("start"), {"drift": 0, "mismatch": 3}.get(fault, 1)
+                    )
                     self.assertEqual(trace.count("start"), trace.count("stop"))
                     self.assertLessEqual(trace.count("first"), 1)
                     if fault in ("web-start", "web-end"):
