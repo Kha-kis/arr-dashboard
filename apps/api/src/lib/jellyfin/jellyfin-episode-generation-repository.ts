@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createEvidenceFingerprintArrayAccumulator } from "../evidence-fingerprint.js";
 import { Prisma, type PrismaClient } from "../prisma.js";
+import type { ProviderCacheRefreshAttempt } from "../services/provider-cache-status.js";
 import {
 	fingerprintJellyfinEpisodeRows,
 	type JellyfinEpisodeRowFingerprintInput,
@@ -15,7 +16,51 @@ import {
 import type { JellyfinSeriesProgressCoordinate } from "./jellyfin-mapped-series-progress.js";
 import { retryJellyfinSnapshotTransaction } from "./jellyfin-snapshot-transaction.js";
 
+export type JellyfinPreparationRecovery = {
+	attempt: ProviderCacheRefreshAttempt;
+	statusId: string;
+	priorCacheGenerationId: string | null;
+	connectionGeneration: number;
+	identityGeneration: number;
+};
+
+// Recovery must still own the exact attempt before even an invisible write.
+// Keep this predicate in the SQLite write itself, including standalone resets,
+// so the lease write obtains write intent without an earlier unlocked read.
+export function preparationRecoveryPredicate(input: {
+	userId: string;
+	instanceId: string;
+	runId: string;
+	recovery?: JellyfinPreparationRecovery;
+}): Prisma.Sql {
+	const recovery = input.recovery;
+	if (!recovery) return Prisma.empty;
+	return Prisma.sql`AND EXISTS (
+		SELECT 1 FROM "cache_refresh_status" AS status
+		JOIN "ServiceInstance" AS owner ON owner."id" = status."instanceId"
+		JOIN "provider_observation_runs" AS run ON run."instanceId" = owner."id"
+		WHERE status."id" = ${recovery.statusId}
+		  AND status."instanceId" = ${input.instanceId}
+		  AND status."cacheType" = 'jellyfin_episode'
+		  AND status."lastAttemptResult" = ${recovery.attempt.resultMarker}
+		  AND status."lastAttemptAt" = ${recovery.attempt.attemptedAt}
+		  AND status."generationId" IS ${recovery.priorCacheGenerationId}
+		  AND status."connectionGeneration" = ${recovery.connectionGeneration}
+		  AND status."identityGeneration" = ${recovery.identityGeneration}
+		  AND owner."userId" = ${input.userId} AND owner."enabled" = TRUE
+		  AND owner."identityStatus" = 'verified'
+		  AND owner."connectionGeneration" = status."connectionGeneration"
+		  AND owner."identityGeneration" = status."identityGeneration"
+		  AND run."id" = ${input.runId} AND run."state" = 'running'
+		  AND run."activeSlotKey" IS NOT NULL
+		  AND run."provider" = 'jellyfin_episode' AND run."cacheType" = status."cacheType"
+		  AND run."connectionGeneration" = status."connectionGeneration"
+		  AND run."identityGeneration" = status."identityGeneration"
+	)`;
+}
+
 type PreparationInput = {
+	recovery?: JellyfinPreparationRecovery;
 	userId: string;
 	instanceId: string;
 	runId: string;
@@ -535,6 +580,14 @@ function leaseExpiration(now: Date): Date {
 	return new Date(now.getTime() + JELLYFIN_EPISODE_PREPARATION_LEASE_MS);
 }
 
+async function ownsRecoveryAttempt(tx: Prisma.TransactionClient, input: PreparationInput) {
+	if (!input.recovery) return true;
+	const rows = await tx.$queryRaw<
+		Array<{ owned: number }>
+	>`SELECT 1 AS owned WHERE 1=1 ${preparationRecoveryPredicate(input)}`;
+	return rows.length === 1;
+}
+
 async function eligibleUnpublishedRun(
 	tx: Prisma.TransactionClient,
 	input: PreparationInput,
@@ -599,7 +652,8 @@ export async function acquireJellyfinEpisodePreparation(
 	if (!validInput(input)) return null;
 	return await retryJellyfinSnapshotTransaction(() =>
 		prisma.$transaction(async (tx) => {
-			if (!(await eligibleUnpublishedRun(tx, input))) return null;
+			if (!(await eligibleUnpublishedRun(tx, input)) || !(await ownsRecoveryAttempt(tx, input)))
+				return null;
 			const token = randomUUID();
 			const existing = await tx.jellyfinEpisodePreparation.findUnique({
 				where: { runId: input.runId },
@@ -666,6 +720,7 @@ export async function renewJellyfinEpisodePreparation(
 			AND "token" = ${input.token}
 			AND "state" IN ('preparing', 'verified')
 			AND "leaseExpiresAt" > ${input.now}
+		${preparationRecoveryPredicate(input)}
 			AND EXISTS (
 				SELECT 1 FROM "ServiceInstance"
 				WHERE "id" = ${input.instanceId} AND "userId" = ${input.userId}
@@ -714,6 +769,9 @@ export async function releaseJellyfinEpisodePreparation(
 		});
 		if (status?.generationId === input.generationId && status.lastResult === "success")
 			return false;
+		// Do not shorten another attempt's lease. The unchanged expiry lets
+		// its next eligible owner take over and reset incomplete staging.
+		if (!(await ownsRecoveryAttempt(tx, input))) return false;
 		const released = await tx.jellyfinEpisodePreparation.updateMany({
 			where: {
 				runId: input.runId,

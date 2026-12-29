@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { type JellyfinNativeWatchRow, Prisma, type PrismaClient } from "../prisma.js";
-import { JELLYFIN_EPISODE_PREPARATION_LEASE_MS } from "./jellyfin-episode-generation-repository.js";
+import {
+	JELLYFIN_EPISODE_PREPARATION_LEASE_MS,
+	type JellyfinPreparationRecovery,
+	preparationRecoveryPredicate,
+} from "./jellyfin-episode-generation-repository.js";
 import { parseNativeWatchScopeDiagnostics } from "./jellyfin-native-watch-diagnostics.js";
 import type { NativeWatchCandidate } from "./jellyfin-native-watch-projection.js";
+import { writePostgresWatches } from "./jellyfin-publication-postgres.js";
 import { retryJellyfinSnapshotTransaction } from "./jellyfin-snapshot-transaction.js";
 
 function diagnosticJson(value: string | null | undefined): string | null {
@@ -160,6 +165,7 @@ export type NativeWatchPublicationInput = {
 };
 
 type OwnedNativeWatchPreparation = NativeWatchPublicationInput & {
+	recovery?: JellyfinPreparationRecovery;
 	userId: string;
 	preparationToken: string;
 };
@@ -305,6 +311,7 @@ async function acquireNativeWatchStagingWriteIntent(
 			AND "token" = ${input.preparationToken}
 			AND "state" = 'verified'
 			AND "leaseExpiresAt" > ${leaseNow}
+		${preparationRecoveryPredicate(input)}
 			AND EXISTS (
 				SELECT 1 FROM "ServiceInstance"
 				WHERE "id" = ${input.instanceId} AND "userId" = ${input.userId}
@@ -381,6 +388,7 @@ export async function prepareNativeWatchGeneration(
 							AND preparation."token" = ${input.preparationToken}
 							AND preparation."state" = 'verified'
 							AND preparation."leaseExpiresAt" > ${leaseNow}
+					${preparationRecoveryPredicate(input)}
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM "jellyfin_native_watch_publications" AS pointer
@@ -423,6 +431,7 @@ export async function prepareNativeWatchGeneration(
 							AND preparation."token" = ${input.preparationToken}
 							AND preparation."state" = 'verified'
 							AND preparation."leaseExpiresAt" > ${leaseNow}
+					${preparationRecoveryPredicate(input)}
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM "jellyfin_native_watch_publications" AS pointer
@@ -760,6 +769,7 @@ export async function publishPreparedNativeWatchGeneration(
 export async function publishNativeWatchGeneration(
 	tx: Prisma.TransactionClient,
 	input: NativeWatchPublicationInput,
+	postgres = false,
 ): Promise<void> {
 	if (
 		!input.instanceId ||
@@ -838,20 +848,27 @@ export async function publishNativeWatchGeneration(
 	const prior = await tx.jellyfinNativeWatchPublication.findUnique({
 		where: { instanceId: input.instanceId },
 	});
-	if (prior?.activeRunId === input.runId) return;
+	if (prior?.activeRunId === input.runId) {
+		if (postgres) throw new Error("Inline publication already has an active watch pointer");
+		return;
+	}
 	if (prior && prior.activeObservedAt > input.observedAt)
 		throw new Error("Native watch publication is older than the active generation");
-	for (let start = 0; start < input.candidates.length; start += PUBLICATION_CHUNK_SIZE) {
-		await tx.jellyfinNativeWatchRow.createMany({
-			data: input.candidates.slice(start, start + PUBLICATION_CHUNK_SIZE).map((candidate) => ({
-				instanceId: input.instanceId,
-				runId: input.runId,
-				...candidate,
-				observedAt: input.observedAt,
-				connectionGeneration: input.connectionGeneration,
-				identityGeneration: input.identityGeneration,
-			})),
-		});
+	if (postgres) {
+		await writePostgresWatches(tx, input, input.candidates);
+	} else {
+		for (let start = 0; start < input.candidates.length; start += PUBLICATION_CHUNK_SIZE) {
+			await tx.jellyfinNativeWatchRow.createMany({
+				data: input.candidates.slice(start, start + PUBLICATION_CHUNK_SIZE).map((candidate) => ({
+					instanceId: input.instanceId,
+					runId: input.runId,
+					...candidate,
+					observedAt: input.observedAt,
+					connectionGeneration: input.connectionGeneration,
+					identityGeneration: input.identityGeneration,
+				})),
+			});
+		}
 	}
 	await tx.jellyfinNativeWatchScopeReceipt.createMany({
 		data: input.receipts.map((receipt) => ({

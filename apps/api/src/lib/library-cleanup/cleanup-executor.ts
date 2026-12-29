@@ -28,6 +28,7 @@ import {
 import { runJellyfinCacheRefreshSingleFlight } from "../jellyfin/jellyfin-cache-singleflight.js";
 import { createJellyfinClient } from "../jellyfin/jellyfin-client.js";
 import { refreshOwnedJellyfinEpisodeCache } from "../jellyfin/jellyfin-episode-cache-refresher.js";
+import { inlineEpisodeReaderFor } from "../jellyfin/jellyfin-episode-inline-evidence.js";
 import {
 	type JellyfinEpisodeRow,
 	type JellyfinObservation,
@@ -368,6 +369,7 @@ export function jellyfinReaderFromTransaction(
 	tx: Prisma.TransactionClient,
 ): JellyfinTransactionReader {
 	return {
+		readInlineEpisodes: inlineEpisodeReaderFor(tx),
 		serviceInstance: tx.serviceInstance,
 		cacheRefreshStatus: tx.cacheRefreshStatus,
 		jellyfinCache: tx.jellyfinCache,
@@ -868,7 +870,8 @@ async function revalidateExactProviderCacheAuthority(
 			currentInstances,
 			jellyfinCacheType,
 			(instance) =>
-				readOwnedJellyfinObservationInTransaction(jellyfinReaderFromTransaction(tx), {
+				readOwnedJellyfinObservation({
+					prisma: deps.prisma as never,
 					userId: instance.userId,
 					instanceId: instance.id,
 					cacheType: jellyfinCacheType,
@@ -7227,7 +7230,7 @@ async function loadJellyfinEpisodeDataSnapshot(
 		);
 		if (!observations) return undefined;
 		const generations = new Map<string, ProviderCacheGeneration>();
-		const generationRows: JellyfinEpisodeRow[] = [];
+		const map: PlexEpisodeMap = new Map();
 		const rowsByInstance = new Map<string, unknown[]>();
 		for (const instance of instances) {
 			const observation = observations.get(instance.id)!;
@@ -7243,21 +7246,17 @@ async function loadJellyfinEpisodeDataSnapshot(
 			});
 			const rows = observation.rows as JellyfinEpisodeRow[];
 			rowsByInstance.set(instance.id, rows);
-			generationRows.push(...rows);
+			for (const row of rows) {
+				const show = map.get(row.showTmdbId) ?? { total: 0, watched: 0, seasons: new Map() };
+				show.total++;
+				if (row.watched) show.watched++;
+				const season = show.seasons.get(row.seasonNumber) ?? { total: 0, watched: 0 };
+				season.total++;
+				if (row.watched) season.watched++;
+				show.seasons.set(row.seasonNumber, season);
+				map.set(row.showTmdbId, show);
+			}
 		}
-
-		const map: PlexEpisodeMap = new Map();
-		for (const row of generationRows) {
-			const show = map.get(row.showTmdbId) ?? { total: 0, watched: 0, seasons: new Map() };
-			show.total++;
-			if (row.watched) show.watched++;
-			const season = show.seasons.get(row.seasonNumber) ?? { total: 0, watched: 0 };
-			season.total++;
-			if (row.watched) season.watched++;
-			show.seasons.set(row.seasonNumber, season);
-			map.set(row.showTmdbId, show);
-		}
-
 		const snapshot = createProviderCacheSnapshot(
 			map,
 			"jellyfin_episode",

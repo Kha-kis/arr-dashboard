@@ -139,6 +139,8 @@ export type JellyfinEpisodeFinalizationWorkerPayload = {
 	now: Date;
 	cleanupRunClaimToken?: string;
 	allowScopeReplay?: true;
+	/** One previously entered publication. Never replan, invalidate, or adopt a winner. */
+	recoveryOnly?: true;
 };
 
 type WorkerLike = {

@@ -12,6 +12,10 @@ import {
 	isJellyfinEpisodeCatalogCompatible,
 	jellyfinEpisodeCatalogScopesFromReceipt,
 } from "./jellyfin-episode-catalog-provenance.js";
+import {
+	InlineEpisodeLimitError,
+	inlineEpisodeReaderFor,
+} from "./jellyfin-episode-inline-evidence.js";
 import { fingerprintJellyfinEpisodeParentDependency } from "./jellyfin-episode-parent-dependency.js";
 import {
 	DISTINCT_JELLYFIN_GENERATION_PREFIX,
@@ -290,7 +294,7 @@ export type TransactionReader = Pick<
 	| "jellyfinEpisodeCache"
 	| "jellyfinEpisodeGenerationRow"
 	| "jellyfinEpisodePreparation"
->;
+> & { readInlineEpisodes?: ReturnType<typeof inlineEpisodeReaderFor> };
 
 function validDate(value: unknown): value is Date {
 	return value instanceof Date && Number.isFinite(value.getTime());
@@ -322,6 +326,7 @@ function unavailableStatus(
 		| "identity-changed"
 		| "receipt-invalid"
 		| "rows-inconsistent"
+		| "provider-limit"
 		| "unknown-failure",
 	latestAttempt: "idle" | "running" | "failed" | "successful" = "idle",
 ): ProviderObservationStatus {
@@ -846,6 +851,7 @@ function resultFor(
 	providerStatus: ProviderObservationStatus,
 	available: boolean,
 	mutationAvailable: boolean,
+	inlineRowFingerprint?: string,
 ): JellyfinObservation {
 	const safeRows = available && (mode === "display" || mutationAvailable) ? rows : [];
 	const safeMetadata = !available ? null : metadata;
@@ -867,7 +873,7 @@ function resultFor(
 					connectionGeneration: status.connectionGeneration,
 					identityGeneration: status.identityGeneration,
 					statusFingerprint: authorityStatusFingerprint(instance, status),
-					rowFingerprint: authorityRowFingerprint(rows),
+					rowFingerprint: inlineRowFingerprint ?? authorityRowFingerprint(rows),
 				}
 			: null;
 	const common = {
@@ -941,6 +947,7 @@ type OwnedObservationSnapshot =
 			status: CacheStatus;
 			rows: JellyfinLibraryRow[] | JellyfinEpisodeRow[];
 			generationScopedMutation: boolean | null | undefined;
+			inlineProof?: { contentFingerprint: string; rowFingerprint?: string };
 	  };
 
 /** Complete owned library snapshot; validation never reads the database. */
@@ -980,24 +987,50 @@ async function materializeOwnedJellyfinObservation(
 	}
 	let rows: JellyfinLibraryRow[] | JellyfinEpisodeRow[];
 	const decodedEpisode =
-		input.cacheType === "jellyfin_episode" &&
-		input.mode === "mutation" &&
-		status?.generationMetadata
+		input.cacheType === "jellyfin_episode" && status?.generationMetadata
 			? decodeJellyfinEpisodeGenerationMetadata(status.generationMetadata)
 			: null;
 	const generationScopedMutation =
+		input.mode === "mutation" &&
 		decodedEpisode?.ok &&
 		decodedEpisode.metadata.version === 4 &&
 		decodedEpisode.metadata.publicationLevel === "authoritative";
+	let inlineProof: { contentFingerprint: string; rowFingerprint?: string } | undefined;
 	try {
-		rows = await readRows(
-			tx,
-			instance.id,
-			input.userId,
-			input.cacheType,
-			generationScopedMutation ? (status?.generationId ?? undefined) : undefined,
-		);
-	} catch {
+		// Only exact inline v2 publications have the complete canonical inventory.
+		// Preserve the generic cap for legacy, partial and generation-scoped reads.
+		const readInline =
+			instance.service === "JELLYFIN" &&
+			status &&
+			status.itemCount >= 10_000 &&
+			decodedEpisode?.ok &&
+			decodedEpisode.metadata.version === 2 &&
+			decodedEpisode.metadata.publicationLevel === "authoritative" &&
+			decodedEpisode.metadata.itemCount === status.itemCount
+				? (tx.readInlineEpisodes ?? inlineEpisodeReaderFor(tx))
+				: undefined;
+		if (readInline && status) {
+			const result = await readInline(
+				instance.id,
+				input.userId,
+				status.itemCount,
+				input.mode === "mutation",
+			);
+			rows = result.rows;
+			inlineProof = {
+				contentFingerprint: result.contentFingerprint,
+				rowFingerprint: result.rowFingerprint,
+			};
+		} else {
+			rows = await readRows(
+				tx,
+				instance.id,
+				input.userId,
+				input.cacheType,
+				generationScopedMutation ? (status?.generationId ?? undefined) : undefined,
+			);
+		}
+	} catch (error) {
 		return {
 			observation: resultFor(
 				instance,
@@ -1006,7 +1039,9 @@ async function materializeOwnedJellyfinObservation(
 				status,
 				null,
 				[],
-				unavailableStatus("rows-inconsistent"),
+				unavailableStatus(
+					error instanceof InlineEpisodeLimitError ? "provider-limit" : "rows-inconsistent",
+				),
 				false,
 				false,
 			),
@@ -1066,7 +1101,7 @@ async function materializeOwnedJellyfinObservation(
 			),
 		};
 	}
-	return { instance, status, rows, generationScopedMutation };
+	return { instance, status, rows, generationScopedMutation, inlineProof };
 }
 
 async function validateOwnedJellyfinObservationSnapshot(
@@ -1158,7 +1193,8 @@ async function validateOwnedJellyfinObservationSnapshot(
 		);
 	}
 	const fingerprint =
-		input.mode === "display"
+		snapshot.inlineProof?.contentFingerprint ??
+		(input.mode === "display"
 			? await displayRowsFingerprint(rows, input.cacheType)
 			: input.cacheType === "jellyfin"
 				? fingerprintJellyfinLibraryRows(
@@ -1166,7 +1202,7 @@ async function validateOwnedJellyfinObservationSnapshot(
 					)
 				: fingerprintJellyfinEpisodeRows(
 						rows as JellyfinEpisodeRow[] as JellyfinEpisodeRowFingerprintInput[],
-					);
+					));
 	if (fingerprint !== strict.metadata.contentFingerprint) {
 		return resultFor(
 			instance,
@@ -1377,6 +1413,7 @@ async function validateOwnedJellyfinObservationSnapshot(
 		finalProviderStatus,
 		true,
 		mutationAvailable,
+		snapshot.inlineProof?.rowFingerprint,
 	);
 }
 
@@ -1633,11 +1670,63 @@ export async function readOwnedJellyfinObservation(
 			return fallback;
 		}
 	}
-	return runSerializable(
+	// A concurrent publisher can commit while our serializable reader still
+	// sees its original snapshot. Recheck the publication and parent in a
+	// fresh snapshot before returning a large inline result. Locked callers
+	// use readOwnedJellyfinObservationInTransaction on their own transaction.
+	const result = await runSerializable(
 		input.prisma,
-		(tx) => readOwnedJellyfinObservationCore(tx, input, now, maxAgeMs),
-		fallback,
+		async (tx) => {
+			const snapshot = await materializeOwnedJellyfinObservation(tx, input);
+			const observation = await validateOwnedJellyfinObservationSnapshot(
+				snapshot,
+				tx,
+				input,
+				now,
+				maxAgeMs,
+			);
+			if (
+				"observation" in snapshot ||
+				!snapshot.inlineProof ||
+				!snapshot.status ||
+				!observation?.available
+			)
+				return { observation, stamp: null };
+			const parent = await readStatus(tx, input.instanceId, input.userId, "jellyfin");
+			return parent
+				? {
+						observation,
+						stamp: {
+							episode: authorityStatusFingerprint(snapshot.instance, snapshot.status),
+							parent: statusFingerprint(parent),
+						},
+					}
+				: { observation: fallback, stamp: null };
+		},
+		{ observation: fallback, stamp: null },
 	);
+	const { stamp, observation } = result;
+	if (!stamp) return observation;
+	const unchanged = await runSerializable(
+		input.prisma,
+		async (tx) => {
+			const instance = await tx.serviceInstance.findFirst({
+				where: { id: input.instanceId, userId: input.userId },
+				select: INSTANCE_SELECT,
+			});
+			if (!instance || !currentProviderService(instance.service)) return false;
+			const status = await readStatus(tx, input.instanceId, input.userId, "jellyfin_episode");
+			const parent = await readStatus(tx, input.instanceId, input.userId, "jellyfin");
+			return (
+				!!status &&
+				!!parent &&
+				authorityStatusFingerprint(instance, status) === stamp.episode &&
+				statusFingerprint(parent) === stamp.parent
+			);
+		},
+		false,
+	);
+	return unchanged ? observation : fallback;
 }
 
 function isCurrentPublication(

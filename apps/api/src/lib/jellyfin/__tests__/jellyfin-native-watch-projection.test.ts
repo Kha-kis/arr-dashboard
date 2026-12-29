@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
 	deriveNativeWatchCandidates,
+	deriveNativeWatchCandidatesCooperatively,
+	fingerprintNativeWatchScope,
 	type NativeWatchStageRow,
 } from "../jellyfin-native-watch-projection.js";
 
@@ -286,5 +289,125 @@ describe("deriveNativeWatchCandidates", () => {
 			changedObservationCoordinates: 0,
 			verifyOnlyCoordinates: 0,
 		});
+	});
+});
+
+describe("cooperative native watch projection", () => {
+	const fixtures = (n: number) =>
+		Array.from({ length: n }, (_, i) => ({
+			...one,
+			userKeyDigest: `user-${i % 6}`,
+			libraryId: `library-${i % 3}`,
+			jellyfinId: (i % 2 ? "\u00e9" : "e\u0301") + String(n - i),
+			episodeNumber: i,
+			played: i % 3 === 0,
+			playCount: i % 2 ? null : i,
+			lastPlayedAt: i % 4 ? new Date(1700000000000 + i) : null,
+		}));
+	const noPause = () => undefined;
+	async function compare(collect: NativeWatchStageRow[], verify: NativeWatchStageRow[]) {
+		const diagnostic = vi.fn(),
+			scoped = vi.fn(),
+			actual = vi.fn(),
+			perScope = vi.fn();
+		const reference = deriveNativeWatchCandidates(collect, verify, diagnostic, scoped);
+		let steps = 0;
+		const result = await deriveNativeWatchCandidatesCooperatively(
+			collect,
+			verify,
+			() => (++steps % 127 === 0 ? Promise.resolve() : undefined),
+			actual,
+			perScope,
+		);
+		expect(result).toStrictEqual(reference);
+		expect(result.every((row, i) => row === reference[i])).toBe(true);
+		expect(actual.mock.calls).toStrictEqual(diagnostic.mock.calls);
+		expect(perScope.mock.calls).toStrictEqual(scoped.mock.calls);
+		return result;
+	}
+	it("retains the reference order, exact observation values and both diagnostic levels", async () => {
+		await compare([], []);
+		const rows = fixtures(1025);
+		const result = await compare(rows, [...rows].reverse());
+		expect(result).toHaveLength(rows.length);
+		expect(result.map((r) => [r.userKeyDigest, r.libraryId, r.jellyfinId].join("\0"))).toEqual(
+			rows.map((r) => [r.userKeyDigest, r.libraryId, r.jellyfinId].join("\0")).sort(),
+		);
+		const conflict = { ...rows[0]!, seriesId: "changed", libraryId: "later" };
+		const changed = { ...rows[1]!, lastPlayedAt: new Date(123) };
+		const invalid = { ...rows[2]!, episodeNumber: -1 };
+		const late = await compare(
+			[...rows, rows[3]!, invalid],
+			[...rows.slice(2), rows[4]!, changed, rows[0]!, conflict],
+		);
+		expect(late).toHaveLength(rows.length - 5);
+		expect(late.some((r) => r.jellyfinId === rows[0]!.jellyfinId)).toBe(false);
+	});
+	it("preserves late ambiguity, invalid data and rejected observers", async () => {
+		const rows = fixtures(513);
+		const only = { ...one, jellyfinId: "only" };
+		for (const bad of [
+			{ seriesId: "other" },
+			{ libraryId: "x\0y" },
+			{ lastPlayedAt: new Date(Number.NaN) },
+			{ seasonNumber: -1 },
+			{ playCount: -2 },
+		]) {
+			const last = { ...rows[0]!, ...bad };
+			await compare([...rows, last], [...rows, only, last]);
+		}
+		const fail = () => {
+			throw Error("observer");
+		};
+		expect(
+			await deriveNativeWatchCandidatesCooperatively([one], [one], noPause, fail, fail),
+		).toEqual([one]);
+	});
+	it("matches the exact ordered JSON receipt, including empty scopes, escaping and dates", async () => {
+		const rows = [...fixtures(1025), { ...one, jellyfinId: '"\\\n🚀' }];
+		for (const n of [0, 1, 127, 128, 129, 1025, 1026]) {
+			const selected = rows.slice(0, n);
+			const tuple = selected.map((r) => [
+				r.jellyfinId,
+				r.seriesId,
+				r.seasonNumber,
+				r.episodeNumber,
+				r.played,
+				r.playCount,
+				r.lastPlayedAt?.toISOString() ?? null,
+			]);
+			const expected = createHash("sha256").update(JSON.stringify(tuple)).digest("hex");
+			expect(await fingerprintNativeWatchScope(selected, noPause)).toBe(expected);
+		}
+	});
+	it("interrupts both passes, matching and ordering on a real event-loop turn", async () => {
+		const rows = fixtures(1025);
+		for (const at of [
+			1,
+			rows.length + 1,
+			rows.length * 2 + 1,
+			rows.length * 3 + 1,
+			rows.length * 4 + 2,
+		]) {
+			const abort = new AbortController();
+			let calls = 0;
+			const pause = () => {
+				if (++calls !== at) return;
+				setImmediate(() => abort.abort(new Error("cancelled")));
+				return new Promise<void>((resolve) => setImmediate(resolve)).then(() =>
+					abort.signal.throwIfAborted(),
+				);
+			};
+			await expect(deriveNativeWatchCandidatesCooperatively(rows, rows, pause)).rejects.toThrow(
+				"cancelled",
+			);
+			expect(calls).toBe(at);
+		}
+		let count = 0;
+		await expect(
+			fingerprintNativeWatchScope(rows, () =>
+				++count === rows.length ? Promise.reject(Error("late cancellation")) : undefined,
+			),
+		).rejects.toThrow("late cancellation");
 	});
 });

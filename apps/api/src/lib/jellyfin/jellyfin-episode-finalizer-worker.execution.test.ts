@@ -127,6 +127,9 @@ describe("Jellyfin episode finalizer worker execution", () => {
 		mocks.finalize.mockResolvedValue({ published: true, itemCount: 17 });
 		mocks.prepare.mockResolvedValue({
 			kind: "ready",
+			authority: { connectionGeneration: 3, identityGeneration: 4 },
+			priorCacheGenerationId: "previous",
+			statusId: "synthetic-status",
 			cacheGenerationId: payload.runId,
 			publishedRows: [],
 			contentFingerprint: "synthetic",
@@ -702,6 +705,54 @@ describe("Jellyfin episode finalizer worker execution", () => {
 			timeout: 60_000,
 		});
 		expect(mocks.cleanup).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		"invalid",
+		"replay-rejected",
+		"replay-pending",
+		"eligible",
+		"read-failed",
+		"lease-lost",
+		"winner",
+	] as const)("withholds invalidation, replay, and cleanup on recovery with %s", async (reason) => {
+		if (reason === "read-failed")
+			mocks.readCompleted.mockRejectedValueOnce(new Error("no readback"));
+		else if (reason === "winner") mocks.readCompleted.mockResolvedValueOnce(17);
+		else if (reason === "lease-lost") mocks.renewEpisode.mockResolvedValueOnce(false);
+		else if (reason === "eligible")
+			mocks.prepare.mockResolvedValueOnce({ kind: "ready", replayEligible: true });
+		else mocks.prepare.mockResolvedValueOnce({ kind: reason });
+		const result = await executeJellyfinEpisodeFinalization({
+			...payload,
+			recoveryOnly: true,
+			allowScopeReplay: true,
+		});
+		expect(result.status).toBe(
+			reason === "winner" ? "superseded" : reason === "read-failed" ? "failed" : "not-published",
+		);
+		if (reason === "lease-lost") {
+			expect(result).toMatchObject({ reason: "lease-lost" });
+			for (const step of [mocks.acquireEpisode, mocks.stageEpisode, mocks.renewEpisode]) {
+				expect(step).toHaveBeenCalledWith(
+					expect.anything(),
+					expect.objectContaining({
+						recovery: {
+							attempt: payload.attempt,
+							statusId: "synthetic-status",
+							priorCacheGenerationId: "previous",
+							connectionGeneration: 3,
+							identityGeneration: 4,
+						},
+					}),
+				);
+			}
+		} else expect(mocks.acquireEpisode).not.toHaveBeenCalled();
+		expect(mocks.commit).not.toHaveBeenCalled();
+		expect(mocks.cleanup).not.toHaveBeenCalled();
+		expect(mocks.cleanupEpisode).not.toHaveBeenCalled();
+		expect(mocks.settleInvalid).not.toHaveBeenCalled();
+		expect(mocks.reserveReplay).not.toHaveBeenCalled();
 	});
 
 	it("acknowledges a previously committed exact run without staging a second time", async () => {

@@ -21,6 +21,7 @@ import type { JellyfinClient } from "./jellyfin-client.js";
 import {
 	classifyJellyfinEpisodeScopeFailure,
 	createJellyfinEpisodeWorkItemRunner,
+	type JellyfinEpisodePublicationRetry,
 	logJellyfinEpisodePrePageFailure,
 	refreshOwnedJellyfinEpisodeCache,
 } from "./jellyfin-episode-cache-refresher.js";
@@ -1505,6 +1506,71 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		},
 	);
 
+	it.each(["unreadable", "lost", "acknowledged", "lease-lost"] as const)(
+		"binds the SQLite worker retry and withholds ambiguous results when %s",
+		async (outcome) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			const client = configureDurableRun(state, 2);
+			const binding = vi.fn<(retry: JellyfinEpisodePublicationRetry) => void>();
+			const context = {
+				prisma: state.prisma,
+				instance: state.instance,
+				log,
+				encryptor: { decrypt: vi.fn() },
+				databaseUrl: "file:/config/prod.db",
+				onPublicationEntry: binding,
+			};
+			const attempt = {
+				attemptedAt: new Date("2026-09-07T00:00:00.000Z"),
+				resultMarker: "in_progress:11111111-1111-4111-8111-111111111111",
+			};
+			durable.outer = { status: "already-running", attempt };
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			finalizerWorker.run.mockClear();
+			finalizerWorker.run.mockRejectedValueOnce(new Error("lost worker reply"));
+			durable.readCompleted.mockRejectedValueOnce(new Error("unavailable"));
+			expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+				complete: false,
+				retryableDependencyFailure: true,
+			});
+			expect(binding).toHaveBeenCalledOnce();
+			const retry = binding.mock.calls[0]![0];
+			expect(finalizerWorker.run.mock.calls[0]?.[0]).not.toHaveProperty("recoveryOnly");
+			durable.readCompleted.mockClear();
+			durable.readCompleted.mockResolvedValue(42);
+			finalizerWorker.run.mockImplementationOnce(async () => {
+				if (outcome === "unreadable") return { status: "failed", failureStage: "read-completed" };
+				if (outcome === "lease-lost") return { status: "not-published", reason: "lease-lost" };
+				if (durable.run) durable.run.state = "complete";
+				if (outcome === "lost") throw Error("same-time winner");
+				return { status: "published", itemCount: 2 };
+			});
+			const result = await refreshOwnedJellyfinEpisodeCache({
+				...context,
+				publicationRetry: retry,
+				expectedCompletedRunId: retry.runId,
+			});
+			expect(finalizerWorker.run).toHaveBeenCalledTimes(2);
+			expect(finalizerWorker.run.mock.lastCall?.[0]).toMatchObject({
+				runId: retry.runId,
+				attempt,
+				recoveryOnly: true,
+			});
+			expect(finalizerWorker.run.mock.lastCall?.[0]).not.toHaveProperty("allowScopeReplay");
+			expect(result).toMatchObject(
+				outcome === "acknowledged"
+					? { complete: true, upserted: 2 }
+					: { complete: false, upserted: 0, superseded: true },
+			);
+			expect(durable.readCompleted).not.toHaveBeenCalled();
+			expect(durable.finishFailure).not.toHaveBeenCalled();
+			expect(durable.invalidate).not.toHaveBeenCalled();
+			expect(durable.invalidateAttempt).not.toHaveBeenCalled();
+			expect(client.getEpisodeItemsPageWithCoverage).toHaveBeenCalledTimes(2);
+		},
+	);
+
 	it("reconciles an exact committed run when the worker publication acknowledgement is lost", async () => {
 		const state = ownedFixture("JELLYFIN");
 		configureDurableRun(state);
@@ -1966,6 +2032,51 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		},
 	);
 
+	it.each(["matching", "competing", "uncertain"] as const)(
+		"attributes an inline lost reply only to its captured proposal (%s)",
+		async (outcome) => {
+			const state = ownedFixture("JELLYFIN", { v3: true });
+			configureDurableRun(state, 2);
+			const context = {
+				prisma: state.prisma,
+				encryptor: { decrypt: vi.fn() },
+				instance: state.instance,
+				log,
+			};
+			await refreshOwnedJellyfinEpisodeCache(context);
+			await refreshOwnedJellyfinEpisodeCache(context);
+			const proposal = {
+				generationId: "proposed",
+				metadata: "receipt",
+				watchCount: 4,
+				scopeCount: 1,
+				identityFingerprint: "identity",
+				successAt: 0,
+				receiptFingerprint: "scope",
+			};
+			durable.finalize.mockImplementationOnce(async ({ onInlineProposal, now }) => {
+				onInlineProposal(proposal);
+				if (outcome !== "uncertain" && durable.run) {
+					durable.run.state = "complete";
+					durable.run.completedAt = now;
+				}
+				throw new Error("lost commit reply");
+			});
+			if (outcome === "uncertain")
+				durable.readCompleted.mockRejectedValueOnce(new Error("unavailable"));
+			else durable.readCompleted.mockResolvedValueOnce(outcome === "matching" ? 4 : null);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+			expect(durable.readCompleted).toHaveBeenCalledWith(
+				state.prisma,
+				expect.objectContaining({ inlineV3: true, proposal }),
+			);
+			expect(result.upserted).toBe(outcome === "matching" ? 4 : 0);
+			expect(durable.finalize).toHaveBeenCalledOnce();
+			expect(durable.invalidate).not.toHaveBeenCalled();
+			expect(durable.finishFailure).not.toHaveBeenCalled();
+		},
+	);
+
 	it.each([true, false])(
 		"keeps the inline run after a lost reply when readback is available=%s",
 		async (available) => {
@@ -1982,12 +2093,13 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			durable.finalize.mockRejectedValueOnce(new Error("Synthetic lost transaction reply"));
 			replay.active.mockResolvedValueOnce(false);
 			if (available) replay.active.mockResolvedValueOnce(true);
-			else durable.readCompleted.mockRejectedValueOnce(new Error("Synthetic unavailable readback"));
+
 			expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
 				complete: false,
 				progressed: available,
 				errors: available ? 0 : 1,
 			});
+			expect(durable.readCompleted).not.toHaveBeenCalled();
 			expect(durable.recordedFailureCount).toBe(0);
 			expect(durable.invalidate).not.toHaveBeenCalled();
 		},

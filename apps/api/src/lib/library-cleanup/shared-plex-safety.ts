@@ -13,6 +13,7 @@ import type {
 } from "arr-sdk/sonarr";
 import { evidenceFingerprint } from "../evidence-fingerprint.js";
 import { createOwnedJellyfinPublicationSnapshot } from "../jellyfin/jellyfin-cache-refresher.js";
+import { inlineEpisodeReaderFor } from "../jellyfin/jellyfin-episode-inline-evidence.js";
 import {
 	type TransactionReader as JellyfinEvidenceTransactionReader,
 	type JellyfinObservationAuthority,
@@ -1386,6 +1387,7 @@ function jellyfinEvidenceReaderFromTransaction(
 		cacheRefreshStatus: tx.cacheRefreshStatus,
 		jellyfinCache: tx.jellyfinCache,
 		jellyfinEpisodeCache: tx.jellyfinEpisodeCache,
+		readInlineEpisodes: inlineEpisodeReaderFor(tx),
 	} as unknown as JellyfinEvidenceTransactionReader;
 }
 

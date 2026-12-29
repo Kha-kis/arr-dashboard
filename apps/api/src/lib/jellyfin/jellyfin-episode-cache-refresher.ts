@@ -88,6 +88,7 @@ import {
 	claimJellyfinEpisodeReplayPage,
 	finalizeJellyfinEpisodeRun,
 	hasActiveJellyfinEpisodeReplay,
+	type InlineEpisodeProposal,
 	invalidateJellyfinEpisodeRun,
 	JELLYFIN_EPISODE_NEW_RUN_PAGE_SIZE,
 	JELLYFIN_EPISODE_PARENT_MUTATION_AUTHORITY_MAX_AGE_MS,
@@ -139,6 +140,94 @@ export type JellyfinEpisodeRefreshResult = {
 	parentRefreshPending?: true;
 };
 
+/** Kept in the scheduler closure only. Never return the opaque claim in a refresh result. */
+export type JellyfinEpisodePublicationRetry = Readonly<{
+	userId: string;
+	instanceId: string;
+	connectionGeneration: number;
+	identityGeneration: number;
+	runId: string;
+	authorityKey: string;
+	activeSlotKey: string | null;
+	parentGenerationId: string | null;
+	targetDigest: string;
+	totalUnits: number;
+	totalWork: number;
+	attemptedAt: number;
+	resultMarker: string;
+}>;
+
+/** Runs inside the existing provider authority lock, BEFORE claim creation or takeover. */
+async function canResumeJellyfinEpisodePublication(
+	tx: Prisma.TransactionClient,
+	authority: ProviderPublicationAuthority,
+	retry: JellyfinEpisodePublicationRetry,
+): Promise<boolean> {
+	if (
+		authority.id !== retry.instanceId ||
+		authority.userId !== retry.userId ||
+		authority.connectionGeneration !== retry.connectionGeneration ||
+		authority.identityGeneration !== retry.identityGeneration ||
+		!retry.runId ||
+		!retry.activeSlotKey ||
+		!retry.authorityKey ||
+		!retry.parentGenerationId ||
+		!retry.targetDigest ||
+		!(retry.totalUnits > 0) ||
+		!Number.isFinite(retry.attemptedAt) ||
+		!JELLYFIN_REFRESH_MARKER.test(retry.resultMarker)
+	)
+		return false;
+	const run = await tx.providerObservationRun.findFirst({
+		where: {
+			id: retry.runId,
+			instanceId: authority.id,
+			provider: "jellyfin_episode",
+			cacheType: "jellyfin_episode",
+			connectionGeneration: authority.connectionGeneration,
+			identityGeneration: authority.identityGeneration,
+			state: "running",
+			completedAt: null,
+			activeSlotKey: retry.activeSlotKey,
+			authorityKey: retry.authorityKey,
+			parentGenerationId: retry.parentGenerationId,
+			targetDigest: retry.targetDigest,
+			totalUnits: retry.totalUnits,
+			completedUnits: retry.totalUnits,
+			totalWork: retry.totalWork,
+			completedWork: retry.totalWork,
+			units: { some: {}, every: { state: "complete", claimToken: null } },
+		},
+		select: { id: true },
+	});
+	if (!run) return false;
+	// Startup reconciliation may update the status without the instance lock.
+	// At READ COMMITTED keep this row stable through the claim's own status read.
+	// Missing rows must never fall through to claim creation.
+	if (/^postgres(ql)?:\/\//i.test(process.env.DATABASE_URL ?? "")) {
+		const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "cache_refresh_status"
+			WHERE "instanceId" = ${authority.id} AND "cacheType" = 'jellyfin_episode' FOR UPDATE`;
+		if (locked.length !== 1) return false;
+	}
+	const status = await tx.cacheRefreshStatus.findUnique({
+		where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "jellyfin_episode" } },
+		select: {
+			connectionGeneration: true,
+			identityGeneration: true,
+			lastAttemptAt: true,
+			lastAttemptResult: true,
+			lastAttemptErrorMessage: true,
+		},
+	});
+	return (
+		status?.connectionGeneration === authority.connectionGeneration &&
+		status.identityGeneration === authority.identityGeneration &&
+		status.lastAttemptAt?.getTime() === retry.attemptedAt &&
+		status.lastAttemptResult === retry.resultMarker &&
+		status.lastAttemptErrorMessage === null
+	);
+}
+
 export type JellyfinEpisodePublicationContext = {
 	signal?: AbortSignal;
 	prisma: PrismaClient;
@@ -152,6 +241,8 @@ export type JellyfinEpisodePublicationContext = {
 	automaticRenewal?: AutomaticObservationRenewalMode;
 	/** A delayed publication retry may resume only this fully staged run. */
 	expectedCompletedRunId?: string;
+	publicationRetry?: JellyfinEpisodePublicationRetry;
+	onPublicationEntry?: (retry: JellyfinEpisodePublicationRetry) => void;
 	now?: Date;
 };
 
@@ -842,7 +933,10 @@ export function createJellyfinEpisodeWorkItemRunner(
 			// Preserve the existing admission path when this advisory early check is
 			// unavailable; it still performs the authoritative parent read below.
 		}
-		const expectedRunId = context.expectedCompletedRunId;
+		const retry = context.publicationRetry;
+		const expectedRunId = retry?.runId ?? context.expectedCompletedRunId;
+		if (retry && (!expectedRunId || expectedRunId !== context.expectedCompletedRunId))
+			return { ...emptyEpisodeProgress(), superseded: true };
 		let outer: Awaited<ReturnType<typeof claimProviderCacheRefreshAttempt>>;
 		try {
 			outer = await observeWorkStage("outer-attempt-claim", () =>
@@ -851,25 +945,27 @@ export function createJellyfinEpisodeWorkItemRunner(
 					"jellyfin_episode",
 					authority,
 					guardOptions,
-					expectedRunId
-						? async (tx) => {
-								const run = await tx.providerObservationRun.findFirst({
-									where: {
-										id: expectedRunId,
-										instanceId: authority.id,
-										provider: "jellyfin_episode",
-										cacheType: "jellyfin_episode",
-										connectionGeneration: authority.connectionGeneration,
-										identityGeneration: authority.identityGeneration,
-										state: "running",
-										activeSlotKey: { not: null },
-										totalUnits: { gt: 0 },
-									},
-									select: { totalUnits: true, completedUnits: true },
-								});
-								return run !== null && run.completedUnits === run.totalUnits;
-							}
-						: undefined,
+					retry
+						? (tx) => canResumeJellyfinEpisodePublication(tx, authority, retry)
+						: expectedRunId
+							? async (tx) => {
+									const run = await tx.providerObservationRun.findFirst({
+										where: {
+											id: expectedRunId,
+											instanceId: authority.id,
+											provider: "jellyfin_episode",
+											cacheType: "jellyfin_episode",
+											connectionGeneration: authority.connectionGeneration,
+											identityGeneration: authority.identityGeneration,
+											state: "running",
+											activeSlotKey: { not: null },
+											totalUnits: { gt: 0 },
+										},
+										select: { totalUnits: true, completedUnits: true },
+									});
+									return run !== null && run.completedUnits === run.totalUnits;
+								}
+							: undefined,
 				),
 			);
 		} catch (error) {
@@ -897,6 +993,13 @@ export function createJellyfinEpisodeWorkItemRunner(
 				? { ...emptyEpisodeProgress(), superseded: true }
 				: emptyEpisodeProgress();
 		}
+		if (
+			retry &&
+			(outer.status !== "already-running" ||
+				outer.attempt.attemptedAt.getTime() !== retry.attemptedAt ||
+				outer.attempt.resultMarker !== retry.resultMarker)
+		)
+			return { ...emptyEpisodeProgress(), superseded: true };
 		const attempt = outer.attempt;
 		cancellation.attempt = attempt;
 		const canFinishAttempt = outer.status === "acquired";
@@ -1097,6 +1200,13 @@ export function createJellyfinEpisodeWorkItemRunner(
 			expectedRunId &&
 			(savedPlan?.kind !== "valid" ||
 				savedPlan.run.id !== expectedRunId ||
+				(retry &&
+					(savedPlan.run.authorityKey !== retry.authorityKey ||
+						savedPlan.run.activeSlotKey !== retry.activeSlotKey ||
+						savedPlan.run.parentGenerationId !== retry.parentGenerationId ||
+						savedPlan.run.targetDigest !== retry.targetDigest ||
+						savedPlan.run.totalUnits !== retry.totalUnits ||
+						savedPlan.run.totalWork !== retry.totalWork)) ||
 				savedPlan.run.state !== "running" ||
 				savedPlan.run.completedUnits !== savedPlan.run.totalUnits)
 		) {
@@ -1419,7 +1529,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 					progress.completedUnits !== progress.totalUnits)
 			) {
 				await preRenewal.settle();
-				return { ...progress, superseded: true };
+				return { ...emptyEpisodeProgress(), superseded: true };
 			}
 			if (progress.completedUnits !== progress.totalUnits) {
 				const deferred = progress.state === "failed" ? await finishAttemptIfRetryDeferred() : null;
@@ -1505,6 +1615,8 @@ export function createJellyfinEpisodeWorkItemRunner(
 			const failFinalization = async (
 				invalidateRun: boolean,
 			): Promise<JellyfinEpisodeWorkProgress> => {
+				// This wake may publish the unchanged work, never invalidate it or settle a successor.
+				if (retry) return { ...emptyEpisodeProgress(), superseded: true };
 				if (!replayInput)
 					return await failAttempt(
 						"coverage-incomplete",
@@ -1538,17 +1650,22 @@ export function createJellyfinEpisodeWorkItemRunner(
 					);
 				return deferredForReplay ? { ...progress, progressed: true } : emptyEpisodeProgress();
 			};
+			let inlineProposal: InlineEpisodeProposal | undefined;
 			const reconcileFinalization = async (
 				inlineV3?: true,
 			): Promise<JellyfinEpisodeWorkProgress | null> => {
 				try {
-					const publishedItemCount = await readCompletedJellyfinEpisodePublication(context.prisma, {
-						userId: current.userId,
-						instanceId: current.id,
-						runId: run.id,
-						attempt,
-						...(inlineV3 && { inlineV3 }),
-					});
+					// A winner for the same run and millisecond could be another claimant.
+					const publishedItemCount =
+						inlineV3 && !inlineProposal
+							? null
+							: await readCompletedJellyfinEpisodePublication(context.prisma, {
+									userId: current.userId,
+									instanceId: current.id,
+									runId: run.id,
+									attempt,
+									...(inlineV3 && { inlineV3, proposal: inlineProposal }),
+								});
 					if (publishedItemCount !== null)
 						return {
 							...(await runProgress(context.prisma, run.id)),
@@ -1607,6 +1724,9 @@ export function createJellyfinEpisodeWorkItemRunner(
 				}
 				return { ...progress, retryableDependencyFailure: true, progressed: false };
 			}
+			if (retry && (!activeCatalog || catalogScopeMismatch(activeCatalog, finalScopes))) {
+				return { ...emptyEpisodeProgress(), superseded: true };
+			}
 			// Discovery can be slow. Re-read the parent before entering a finalizer
 			// that intentionally invalidates stale authority inside its transaction.
 			const finalNow = context.now ?? new Date();
@@ -1644,6 +1764,23 @@ export function createJellyfinEpisodeWorkItemRunner(
 				return await failFinalization(true);
 			}
 			logAdmission("admitted");
+			if (replayInput) {
+				context.onPublicationEntry?.({
+					userId: authority.userId,
+					instanceId: authority.id,
+					connectionGeneration: authority.connectionGeneration,
+					identityGeneration: authority.identityGeneration,
+					runId: run.id,
+					authorityKey: run.authorityKey,
+					activeSlotKey: run.activeSlotKey,
+					parentGenerationId: run.parentGenerationId,
+					targetDigest: run.targetDigest,
+					totalUnits: run.totalUnits,
+					totalWork: run.totalWork,
+					attemptedAt: attempt.attemptedAt.getTime(),
+					resultMarker: attempt.resultMarker,
+				});
+			}
 			let workerWaitMs: number | undefined;
 			const workerUnavailable = async (
 				reasonCode:
@@ -1680,7 +1817,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 				}
 				// A transport refusal cannot distinguish a committed fallback from no
 				// commit. Keep the V3 attempt for the next durable-state inspection.
-				if (replayInput && reasonCode === "transport-failed")
+				if (replayInput && (reasonCode === "transport-failed" || stage === "read-completed"))
 					return { ...progress, retryableDependencyFailure: true, progressed: false };
 				if (canFinishAttempt || runOwnsAttempt) {
 					try {
@@ -1743,6 +1880,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 								attempt,
 								now: finalNow,
 								...(allowScopeReplay && { allowScopeReplay }),
+								...(retry && { recoveryOnly: true as const }),
 								...(context.cleanupRunClaimToken
 									? { cleanupRunClaimToken: context.cleanupRunClaimToken }
 									: {}),
@@ -1751,6 +1889,10 @@ export function createJellyfinEpisodeWorkItemRunner(
 						);
 					} catch (error) {
 						workerWaitMs = Math.max(0, Math.round(performance.now() - workerWaitStartedAt));
+						if (retry) {
+							checkEpisodeCancellation(context.signal);
+							return { ...emptyEpisodeProgress(), superseded: true };
+						}
 						const reconciled = await reconcileFinalization();
 						if (reconciled) return reconciled;
 						checkEpisodeCancellation(context.signal);
@@ -1766,17 +1908,19 @@ export function createJellyfinEpisodeWorkItemRunner(
 						);
 					}
 					workerWaitMs = Math.max(0, Math.round(performance.now() - workerWaitStartedAt));
+					if (workerResult.status === "cancelled")
+						throw new ProviderIdentityGuardError(
+							"PUBLICATION_CANCELLED",
+							"Episode publication cancelled.",
+						);
+					if (retry && workerResult.status !== "published")
+						return { ...emptyEpisodeProgress(), superseded: true };
 					if (
 						workerResult.status === "replay-reserved" ||
 						workerResult.status === "replay-fallback" ||
 						workerResult.status === "replay-pending"
 					)
 						return { ...progress, progressed: true };
-					if (workerResult.status === "cancelled")
-						throw new ProviderIdentityGuardError(
-							"PUBLICATION_CANCELLED",
-							"Episode publication cancelled.",
-						);
 					if (workerResult.status === "identity-unavailable") {
 						return { ...progress, retryableDependencyFailure: true, progressed: false };
 					}
@@ -1838,6 +1982,15 @@ export function createJellyfinEpisodeWorkItemRunner(
 							await finalizeJellyfinEpisodeRun({
 								prisma: context.prisma,
 								transaction: tx,
+								databaseUrl: context.databaseUrl,
+								checkCancellation: () => checkEpisodeCancellation(context.signal),
+								...(retry && {
+									canResumePublication: (locked) =>
+										canResumeJellyfinEpisodePublication(locked, authority, retry),
+								}),
+								onInlineProposal: (proposal) => {
+									inlineProposal = proposal;
+								},
 								userId: current.userId,
 								instance: current,
 								runId: run.id,
@@ -2278,7 +2431,10 @@ export function createJellyfinEpisodeWorkItemRunner(
 			const pendingFailure = pendingFailures.get(context.prisma)?.get(context.instance.id);
 			// A publication-only retry must not settle page work queued by a
 			// later generation. Leave those obligations to ordinary admission.
-			if (context.expectedCompletedRunId && (pendingRelease || pendingFailure))
+			if (
+				(context.expectedCompletedRunId || context.publicationRetry) &&
+				(pendingRelease || pendingFailure)
+			)
 				return { ...emptyEpisodeProgress(), superseded: true };
 			if (pendingRelease) {
 				const release = await settlePendingRelease(context, pendingRelease);
@@ -2639,7 +2795,7 @@ function isParentRefreshPending(
 	return value !== null && "parentRefreshPending" in value && value.parentRefreshPending === true;
 }
 
-const JELLYFIN_PARENT_REFRESH_MARKER =
+const JELLYFIN_REFRESH_MARKER =
 	/^in_progress:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function isCurrentJellyfinLibraryRefreshStatus(
@@ -2657,7 +2813,7 @@ function isCurrentJellyfinLibraryRefreshStatus(
 		Number.isFinite(status.lastAttemptAt.getTime()) &&
 		status.lastAttemptAt.getTime() <= now.getTime() &&
 		typeof status.lastAttemptResult === "string" &&
-		JELLYFIN_PARENT_REFRESH_MARKER.test(status.lastAttemptResult) &&
+		JELLYFIN_REFRESH_MARKER.test(status.lastAttemptResult) &&
 		status.connectionGeneration === authority.connectionGeneration &&
 		status.identityGeneration === authority.identityGeneration
 	);
