@@ -541,6 +541,7 @@ test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke c
 	const { build, "smoke-sqlite": sqlite, "smoke-postgres": postgres, supervision } = smoke.jobs;
 	assert.deepEqual(Object.keys(smoke.jobs).sort(), [
 		"build",
+		"scheduler-ext4",
 		"smoke-postgres",
 		"smoke-sqlite",
 		"supervision",
@@ -560,7 +561,7 @@ test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke c
 		),
 	);
 	const upload = build.steps.find((item) => item.name === "Upload image artifact");
-	for (const consumer of [sqlite, postgres, supervision]) {
+	for (const consumer of [sqlite, postgres, supervision, smoke.jobs["scheduler-ext4"]]) {
 		assert.equal(consumer.needs, "build");
 		assert.equal(consumer["continue-on-error"], undefined);
 		assert.equal(
@@ -685,4 +686,51 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 		{ cwd: root, encoding: "utf8" },
 	);
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
+});
+
+test("the ext4 measurement only consumes this repository's draft smoke image", () => {
+	const job = smoke.jobs["scheduler-ext4"];
+	assert.equal(
+		job.if,
+		[
+			"github.event_name == 'pull_request'",
+			"github.event.action == 'opened'",
+			"github.event.pull_request.base.sha == '6a09e78e43ca3e1c91f2e73569473dcc864691e7'",
+			"github.repository == 'Kha-kis/arr-dashboard'",
+			"github.event.pull_request.head.repo.full_name == github.repository",
+			"github.event.pull_request.user.login == 'Kha-kis'",
+			"github.head_ref == 'codex/queue-sqlite-ext4-949'",
+			"github.base_ref == 'main'",
+			"github.event.pull_request.draft",
+			"github.run_attempt == '1'",
+		].join(" && "),
+	);
+	assert.equal(job["runs-on"], "ubuntu-latest");
+	assert.deepEqual(job.permissions, { contents: "read" });
+	assert.equal(job["timeout-minutes"], 18);
+	assert.equal(job.steps.length, 5);
+	assert.equal(job.steps[0].with["persist-credentials"], false);
+	assert.equal(job.steps[0].with["fetch-depth"], 2);
+	assert.equal(job.steps[2].with.path, "/tmp");
+	assert.match(job.steps[1].run, /git diff --exit-code --quiet/);
+	assert.deepEqual(
+		[...job.steps[1].run.matchAll(/':\(exclude\)([^']+)'/g)].map((m) => m[1]),
+		[
+			".github/workflows/docker-smoke.yml",
+			"scripts/ci-workflow.test.mjs",
+			"scripts/sqlite-overlap/controls.py",
+			"scripts/sqlite-overlap/measure.py",
+			"scripts/sqlite-overlap/observe.mjs",
+			"scripts/sqlite-overlap/observe.test.mjs",
+		],
+	);
+	assert.match(job.steps[1].run, /observe\.test\.mjs/);
+	assert.match(job.steps[1].run, /controls\.py/);
+	assert.match(job.steps[3].run, /docker load -i \/tmp\/smoke-image\.tar/);
+	assert.equal(job.steps[4].env.ARR_MEASUREMENT_HOST, "${{ runner.environment }}");
+	assert.match(job.steps[4].run, /python3 -IB scripts\/sqlite-overlap\/measure\.py/);
+	assert.doesNotMatch(
+		JSON.stringify(job),
+		/secrets\.|--privileged|docker (push|login)|upload-artifact/,
+	);
 });
