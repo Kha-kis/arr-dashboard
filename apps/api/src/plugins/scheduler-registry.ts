@@ -12,7 +12,7 @@ import {
 	type TickWrapper,
 } from "../lib/scheduler-registry/scheduler-registry.js";
 
-// An inventory tick can outlast a short SQLite writer. A callback or a
+// A periodic check can outlast a short SQLite writer. A callback or a
 // release failure can follow real work, so only pre-entry refusals may wait.
 async function admitPeriodicTick<T>(
 	admit: TickWrapper,
@@ -51,6 +51,25 @@ async function admitPeriodicTick<T>(
 	return attempt(refusal);
 }
 
+/**
+ * Bind only the timer's due-work check during plugin registration. Manual
+ * actions and work launched by an admitted check stay single-attempt.
+ */
+export function periodicCheck(
+	app: FastifyInstance,
+	jobId: string,
+	withProducer?: TickWrapper,
+): TickWrapper {
+	const shutdown = new AbortController();
+	app.addHook("preClose", async () => shutdown.abort());
+	return (operation, isCurrent) =>
+		app.schedulerRegistry.track(jobId, operation, {
+			retryBusyAdmission: shutdown.signal,
+			isCurrent,
+			withProducer,
+		});
+}
+
 declare module "fastify" {
 	interface FastifyInstance {
 		/**
@@ -77,10 +96,14 @@ const schedulerRegistryPlugin = fastifyPlugin(
 			app.restoreRuntime.runIndependentOperation(operation, "scheduler");
 		const registry = new SchedulerRegistry(
 			undefined,
-			(operation, signal) =>
-				signal
-					? admitPeriodicTick(admit, operation, signal)
-					: admit(() => withCleanupOperationGuard(operation)),
+			(operation, { retryBusyAdmission: signal, withProducer }) => {
+				// Reacquire the producer on each proof. Never sleep holding its
+				// cleanup lease or a Restore ticket. Backup can upgrade this sole lease.
+				const guarded: TickWrapper = withProducer ? (fn) => withProducer(() => admit(fn)) : admit;
+				return signal
+					? admitPeriodicTick(guarded, operation, signal)
+					: guarded(() => withCleanupOperationGuard(operation));
+			},
 			(error) => error instanceof CleanupMaintenanceConflictError,
 		);
 		// Pre-register every known job so the /api/system/jobs surface always

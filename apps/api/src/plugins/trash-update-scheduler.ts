@@ -8,6 +8,7 @@ import type { FastifyInstance } from "fastify";
 import fastifyPlugin from "fastify-plugin";
 import { runSchedulerInit } from "../lib/scheduler-registry/init-helpers.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
+import type { TickWrapper } from "../lib/scheduler-registry/scheduler-registry.js";
 import { createCacheManager } from "../lib/trash-guides/cache-manager.js";
 import { createTrashFetcher } from "../lib/trash-guides/github-fetcher.js";
 import { getGlobalRepoConfig } from "../lib/trash-guides/repo-config.js";
@@ -17,6 +18,7 @@ import {
 	type UpdateScheduler,
 } from "../lib/trash-guides/update-scheduler.js";
 import { createVersionTracker } from "../lib/trash-guides/version-tracker.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -26,6 +28,8 @@ declare module "fastify" {
 
 const trashUpdateSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const withProducer: TickWrapper = (fn) => app.notificationService.runProducer(fn);
+		const trackTick = periodicCheck(app, JOB_ID.trashUpdate, withProducer);
 		// Use onReady hook to ensure config and Prisma are fully initialized
 		app.addHook("onReady", async () => {
 			await runSchedulerInit(
@@ -87,8 +91,8 @@ const trashUpdateSchedulerPlugin = fastifyPlugin(
 							repoConfigResolver,
 							deploymentExecutor: app.deploymentExecutor,
 							notifyFn: (payload, options) => app.notificationService.notify(payload, options),
-							trackTick: (fn) => app.schedulerRegistry.track(JOB_ID.trashUpdate, fn),
-							trackProducer: (fn) => app.notificationService.runProducer(fn),
+							trackTick,
+							trackProducer: withProducer,
 						},
 					);
 

@@ -96,6 +96,7 @@ function nativeBusy() {
 async function withFixture(
 	operation: (fixture: {
 		databaseUrl: string;
+		runtime: Awaited<ReturnType<typeof openRestoreRuntime>>;
 		prisma: PrismaClient;
 		writer: Database.Database;
 		seedOld: (id: string) => Promise<void>;
@@ -204,6 +205,7 @@ async function withFixture(
 			await seedOld("old-A");
 			writer = new Database(path, { timeout: 0 });
 			await operation({
+				runtime,
 				databaseUrl: `file:${path}`,
 				prisma,
 				writer,
@@ -237,6 +239,8 @@ type TransactionOperation = (tx: Prisma.TransactionClient) => Promise<unknown>;
 function observeTransactions(
 	prisma: PrismaClient,
 	options: {
+		onReadFailure?: () => void;
+		onPage?: (length: number) => void;
 		before?: (attempt: number) => void;
 		afterRefusal?: (attempt: number, error: unknown) => void;
 		enteredError?: unknown;
@@ -246,6 +250,24 @@ function observeTransactions(
 	const observed = { attempts: 0, callbacks: 0 };
 	const proxy = new Proxy(prisma, {
 		get(target, property) {
+			if (property === "providerNativeInventoryRun" && (options.onReadFailure || options.onPage)) {
+				const runs = target.providerNativeInventoryRun;
+				return new Proxy(runs, {
+					get(delegate, key) {
+						if (key !== "findMany") return Reflect.get(delegate, key, delegate);
+						return async (args: Prisma.ProviderNativeInventoryRunFindManyArgs) => {
+							try {
+								const page = await delegate.findMany(args);
+								options.onPage?.(page.length);
+								return page;
+							} catch (error) {
+								options.onReadFailure?.();
+								throw error;
+							}
+						};
+					},
+				});
+			}
 			if (property === "$transaction")
 				return async (operation: TransactionOperation, settings: unknown) => {
 					const attempt = ++observed.attempts;
@@ -513,6 +535,114 @@ it("retires two scaled cohorts with the default scheduler limits", async () => {
 }, 35_000);
 
 describe("bounded native retention admission retry", () => {
+	it.each(["cold", "warm"] as const)(
+		"reselects once after a real %s candidate proof is blocked, before any write",
+		async (temperature) => {
+			await withFixture(async ({ runtime, prisma, writer, assertProtected }) => {
+				const fresh =
+					temperature === "cold"
+						? createRuntimePrismaClient(runtime, { sqliteTransactionIntent: "write" })
+						: undefined;
+				try {
+					let refusals = 0;
+					const observed = observeTransactions(fresh?.prisma ?? prisma, {
+						onReadFailure: () => {
+							refusals++;
+							writer.exec("ROLLBACK");
+						},
+					});
+					writer.exec("BEGIN EXCLUSIVE");
+					const result = await pruneNativeInventoryRetentionSlice(observed.prisma, CUTOFF, {
+						skipProtectedWriteAdmission: true,
+					});
+					expect(refusals).toBe(1);
+					expect(result).toMatchObject({ scannedRuns: 1, deletedRows: 2, hasMore: false });
+					expect(observed.observed).toEqual({ attempts: 1, callbacks: 1 });
+					await assertProtected();
+				} finally {
+					await fresh?.close();
+				}
+			}, "delete");
+		},
+	);
+
+	it("reports one exhausted candidate retry without opening a writer", async () => {
+		await withFixture(async ({ prisma, writer, assertProtected }) => {
+			let refusals = 0;
+			const observed = observeTransactions(prisma, { onReadFailure: () => refusals++ });
+			writer.exec("BEGIN EXCLUSIVE");
+			const failure = await pruneNativeInventoryRetentionSlice(observed.prisma, CUTOFF).catch(
+				(error: unknown) => error,
+			);
+			writer.exec("ROLLBACK");
+			expect(nativeInventoryRetentionDiagnosticsFrom(failure).retentionBoundary).toEqual({
+				operation: "candidate-enumeration",
+				transactionEntered: false,
+				nativeCode: "SQLITE_BUSY",
+				retryObserved: true,
+			});
+			expect(refusals).toBe(2);
+			expect(observed.observed).toEqual({ attempts: 0, callbacks: 0 });
+			await assertProtected();
+		}, "delete");
+	});
+
+	it("keeps the cursor and closes a cancelled selection before the next proof", async () => {
+		await withFixture(async ({ prisma, writer, assertProtected }) => {
+			const controller = new AbortController();
+			const cursor = { id: "a" };
+			const observed = observeTransactions(prisma, {
+				onReadFailure: () => {
+					writer.exec("ROLLBACK");
+					setImmediate(() => controller.abort());
+				},
+			});
+			writer.exec("BEGIN EXCLUSIVE");
+			const result = await pruneNativeInventoryRetentionSlice(observed.prisma, CUTOFF, {
+				cursor,
+				signal: controller.signal,
+			});
+			expect(result).toEqual({
+				deletedRows: 0,
+				deletedRuns: 0,
+				scannedRuns: 0,
+				nextCursor: cursor,
+				hasMore: true,
+			});
+			expect(observed.observed).toEqual({ attempts: 0, callbacks: 0 });
+			await assertProtected();
+		}, "delete");
+	});
+
+	it("retains the unscanned cursor when a short retry page settles after cancellation", async () => {
+		await withFixture(async ({ prisma, writer, assertProtected }) => {
+			const controller = new AbortController();
+			const cursor = { id: "a" };
+			const pages: number[] = [];
+			const observed = observeTransactions(prisma, {
+				onReadFailure: () => writer.exec("ROLLBACK"),
+				onPage: (size) => {
+					pages.push(size);
+					controller.abort();
+				},
+			});
+			writer.exec("BEGIN EXCLUSIVE");
+			const result = await pruneNativeInventoryRetentionSlice(observed.prisma, CUTOFF, {
+				cursor,
+				signal: controller.signal,
+			});
+			expect(pages).toEqual([1]);
+			expect(result).toMatchObject({
+				nextCursor: cursor,
+				hasMore: true,
+				scannedRuns: 0,
+				deletedRows: 0,
+			});
+			expect(observed.observed).toEqual({ attempts: 0, callbacks: 0 });
+			await assertProtected();
+		}, "delete");
+	});
+
 	it("advances over pass-less attempt metadata without reserving the writer", async () => {
 		await withFixture(async ({ prisma, seedOld, assertProtected }) => {
 			await seedOld("old-0");

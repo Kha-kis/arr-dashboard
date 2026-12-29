@@ -49,6 +49,7 @@ export class SchedulerNotInitializedError extends Error {
 class QueueCleanerScheduler {
 	private app: FastifyInstance | null = null;
 	private running = false;
+	private scheduleGeneration = 0;
 	private intervalId: NodeJS.Timeout | null = null;
 	private trackTick: TickWrapper = passthroughTickWrapper;
 	private trackClean: TickWrapper = passthroughTickWrapper;
@@ -156,16 +157,20 @@ class QueueCleanerScheduler {
 		}
 
 		this.running = true;
+		const generation = ++this.scheduleGeneration;
+		const current = () =>
+			this.running && !this.shuttingDown && generation === this.scheduleGeneration;
 
 		this.intervalId = setInterval(() => {
-			if (this.shuttingDown) return;
+			if (!current()) return;
 			let tickStarted = false;
 			this.trackWork(
 				this.trackTick(() => {
-					if (this.shuttingDown) return Promise.resolve();
+					// A pending proof can outlive stop(), including a stop/start pair.
+					if (!current()) return Promise.resolve();
 					tickStarted = true;
 					return this.tick();
-				})
+				}, current)
 					.then(() => {
 						if (!tickStarted) return;
 						// Success - reset failure tracking
@@ -174,6 +179,7 @@ class QueueCleanerScheduler {
 						this.lastSuccessfulTick = new Date();
 					})
 					.catch((error) => {
+						if (!tickStarted && !current()) return;
 						// Track failures for health monitoring
 						this.consecutiveTickFailures++;
 						this.lastTickError = getErrorMessage(error, "Unknown error");

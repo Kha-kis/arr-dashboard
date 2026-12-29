@@ -1,0 +1,204 @@
+import { setTimeout as delay } from "node:timers/promises";
+import Fastify from "fastify";
+import fp from "fastify-plugin";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as runtime from "../../lib/backup/restore-runtime-admission.js";
+import {
+	withCleanupMaintenanceGuard,
+	withIndependentCleanupOperationGuard,
+} from "../../lib/library-cleanup/cleanup-maintenance-gate.js";
+import { JOB_ID } from "../../lib/scheduler-registry/job-definitions.js";
+import backup from "../backup-scheduler.js";
+import librarySync from "../library-sync-scheduler.js";
+import queueCleaner from "../queue-cleaner-scheduler.js";
+import registry from "../scheduler-registry.js";
+import seerrHealth from "../seerr-health-scheduler.js";
+import trashUpdate from "../trash-update-scheduler.js";
+
+vi.mock("node:timers/promises", { spy: true });
+
+// Use the actual startup checks. Substitute the two admission boundaries and
+// stop at the first configuration read, before any backup or provider effect.
+describe("periodic checks during SQLite contention", () => {
+	const busy = new Error("typed admission refusal");
+	const settings = vi.fn(async () => null);
+	const instances = vi.fn(async () => []);
+	const enter = async (operation: () => Promise<unknown>) => operation();
+	const admit = vi.fn(enter);
+	const producer = vi.fn(withIndependentCleanupOperationGuard);
+	let app: ReturnType<typeof Fastify>;
+
+	beforeEach(async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		vi.spyOn(runtime, "isRestoreRuntimeContention").mockImplementation((err) => err === busy);
+		vi.mocked(delay).mockReset().mockResolvedValue(undefined);
+		admit.mockReset();
+		producer.mockReset();
+		settings.mockReset();
+		instances.mockReset();
+		app = Fastify();
+		app.decorate("restoreRuntime", { runIndependentOperation: admit } as never);
+		app.decorate("config", { DATABASE_URL: "file:./unused.db" } as never);
+		app.decorate("notificationService", { runProducer: producer } as never);
+		await app.register(
+			fp(
+				async (server: typeof app) => {
+					server.decorate("prisma", {
+						backupSettings: { findUnique: settings },
+						trashSettings: { findFirst: async () => null },
+						serviceInstance: { findMany: instances },
+						queueCleanerLog: { findMany: async () => [] },
+						queueCleanerConfig: { findMany: instances },
+					} as never);
+				},
+				{ name: "prisma" },
+			),
+		);
+		await app.register(fp(async () => {}, { name: "security" }));
+		await app.register(fp(async () => {}, { name: "seerr-circuit-breaker" }));
+		await app.register(fp(async () => {}, { name: "arr-client" }));
+		await app.register(fp(async () => {}, { name: "deployment-executor" }));
+		await app.register(fp(async () => {}, { name: "notification-service" }));
+		await app.register(registry);
+	});
+
+	afterEach(async () => {
+		await app.close();
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		vi.useRealTimers();
+	});
+
+	it("admits the Seerr timer once after a busy proof", async () => {
+		admit.mockRejectedValueOnce(busy);
+		await app.register(seerrHealth);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(instances).toHaveBeenCalledOnce();
+		expect(admit).toHaveBeenCalledTimes(2);
+		expect(app.schedulerRegistry.getStatus(JOB_ID.seerrHealth)).toMatchObject({
+			totalRuns: 1,
+			totalFailures: 0,
+		});
+	});
+
+	it.each([JOB_ID.backup, JOB_ID.librarySync, JOB_ID.trashUpdate])(
+		"releases the producer between both proofs and enters %s only once",
+		async (job) => {
+			producer.mockRejectedValueOnce(busy);
+			admit.mockRejectedValueOnce(busy);
+			const free = vi.fn();
+			vi.mocked(delay).mockImplementation(async () => {
+				await withCleanupMaintenanceGuard(async () => free());
+			});
+			vi.stubEnv("TRASH_UPDATE_SCHEDULER_ENABLED", "true");
+			if (job === JOB_ID.trashUpdate) await app.register(trashUpdate);
+			else if (job === JOB_ID.librarySync) await app.register(librarySync);
+			else await app.register(backup);
+			await app.ready();
+			if (job === JOB_ID.trashUpdate) {
+				// Replace the first method that can contact GitHub before starting the real timer.
+				const scheduler = app.trashUpdateScheduler as unknown as {
+					checkForUpdates: () => Promise<void>;
+				};
+				const check = vi.spyOn(scheduler, "checkForUpdates").mockResolvedValue(undefined);
+				app.trashUpdateScheduler.start();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(check).toHaveBeenCalledOnce();
+			} else if (job === JOB_ID.librarySync) {
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(instances).toHaveBeenCalledOnce();
+			} else {
+				await vi.advanceTimersByTimeAsync(0);
+				expect(settings).toHaveBeenCalledOnce();
+			}
+			expect(free).toHaveBeenCalledTimes(2);
+			expect(producer).toHaveBeenCalledTimes(3);
+			expect(admit).toHaveBeenCalledTimes(2);
+			expect(vi.mocked(delay).mock.calls.map(([ms]) => ms)).toEqual([200, 4_800]);
+			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+				totalRuns: 1,
+				totalFailures: 0,
+			});
+		},
+	);
+
+	it("preserves the last failures when a queued check is retired during the wait", async () => {
+		await app.register(queueCleaner);
+		await app.ready();
+		const job = JOB_ID.queueCleaner;
+		// Seed a Pulse warning. Only a real check from the new schedule may clear it.
+		for (let i = 0; i < 2; i++) {
+			await expect(
+				app.schedulerRegistry.track(job, async () => {
+					throw new Error("earlier failure");
+				}),
+			).rejects.toThrow("earlier failure");
+		}
+		const previous = app.schedulerRegistry.getStatus(job);
+		expect(previous?.consecutiveFailures).toBe(2);
+		admit.mockRejectedValueOnce(busy);
+		vi.mocked(delay).mockImplementationOnce(async () => {
+			app.queueCleanerScheduler.stop();
+			app.queueCleanerScheduler.start(app);
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(delay).toHaveBeenCalledOnce();
+		expect(instances).not.toHaveBeenCalled();
+		expect(app.schedulerRegistry.getStatus(job)).toEqual(previous);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(instances).toHaveBeenCalled();
+		expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+			totalRuns: 3,
+			totalFailures: 2,
+			consecutiveFailures: 0,
+		});
+	});
+
+	it("cancels the wait before closing the producer, without entering work", async () => {
+		admit.mockRejectedValueOnce(busy);
+		vi.mocked(delay).mockImplementationOnce(
+			(_ms, _, options) =>
+				new Promise<void>((_, reject) => {
+					options?.signal?.addEventListener("abort", () => reject(busy), { once: true });
+				}),
+		);
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(delay).toHaveBeenCalledOnce();
+		await app.close();
+		expect(settings).not.toHaveBeenCalled();
+		expect(admit).toHaveBeenCalledOnce();
+		expect(producer).toHaveBeenCalledOnce();
+	});
+
+	it("honors a lost owner on the second proof without entering work", async () => {
+		producer.mockRejectedValueOnce(busy);
+		admit.mockRejectedValueOnce(new runtime.RestoreRuntimeAdmissionError());
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(settings).not.toHaveBeenCalled();
+		expect(delay).toHaveBeenCalledOnce();
+		expect(producer).toHaveBeenCalledTimes(2);
+		expect(admit).toHaveBeenCalledOnce();
+		expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+			totalRuns: 1,
+			totalFailures: 1,
+		});
+	});
+
+	it("does not replay an accepted check when the producer release is uncertain", async () => {
+		producer.mockImplementationOnce(async (operation) => {
+			await withIndependentCleanupOperationGuard(operation);
+			throw busy;
+		});
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(settings).toHaveBeenCalledOnce();
+		expect(producer).toHaveBeenCalledOnce();
+		expect(delay).not.toHaveBeenCalled();
+	});
+});

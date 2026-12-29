@@ -81,7 +81,7 @@ export class LibrarySyncScheduler {
 	private firstTickTimeoutId: NodeJS.Timeout | null = null;
 	private activeSyncs: Set<string> = new Set();
 	private pendingSyncs: Set<string> = new Set();
-	private trackTick: TickWrapper = passthroughTickWrapper;
+	private trackTick?: TickWrapper;
 	private trackProducer: TickWrapper = passthroughTickWrapper;
 	private scheduleGeneration = 0;
 	private admissionClosed = false;
@@ -97,7 +97,7 @@ export class LibrarySyncScheduler {
 
 	/**
 	 * Wire an optional tick wrapper (used by the plugin to route ticks
-	 * through the SchedulerRegistry). Safe to call multiple times.
+	 * through the SchedulerRegistry with fresh producer admission per attempt).
 	 */
 	setTrackTick(trackTick: TickWrapper): void {
 		this.trackTick = trackTick;
@@ -191,14 +191,15 @@ export class LibrarySyncScheduler {
 		return this.shutdownPromise;
 	}
 
-	private async runAccepted<T>(operation: () => Promise<T>): Promise<T> {
+	private async runAccepted<T>(operation: () => Promise<T>, isCurrent?: () => boolean): Promise<T> {
 		let settle!: () => void;
 		const completion = new Promise<void>((resolve) => {
 			settle = resolve;
 		});
 		this.pendingOperations.add(completion);
 		try {
-			return await this.trackProducer(operation);
+			const admit = isCurrent && this.trackTick ? this.trackTick : this.trackProducer;
+			return await admit(operation, isCurrent);
 		} finally {
 			this.pendingOperations.delete(completion);
 			settle();
@@ -206,9 +207,12 @@ export class LibrarySyncScheduler {
 	}
 
 	private async runScheduledTick(generation: number, errorMessage: string): Promise<void> {
-		if (this.admissionClosed || !this.running || generation !== this.scheduleGeneration) return;
+		const current = () =>
+			!this.admissionClosed && this.running && generation === this.scheduleGeneration;
+		if (!current()) return;
 		try {
-			await this.runAccepted(() => this.trackTick(() => this.tick()));
+			// The scheduled wrapper admits its own producer. Manual sync keeps the direct wrapper.
+			await this.runAccepted(() => (current() ? this.tick() : Promise.resolve()), current);
 		} catch (err) {
 			if (err instanceof CleanupMaintenanceConflictError) {
 				log.debug("Library sync tick paused during database maintenance");

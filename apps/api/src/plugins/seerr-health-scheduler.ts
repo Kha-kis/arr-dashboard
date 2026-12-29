@@ -11,12 +11,14 @@ import fp from "fastify-plugin";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { SeerrClient } from "../lib/seerr/seerr-client.js";
 import { getErrorMessage } from "../lib/utils/error-message.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 const INTERVAL_MS = 5 * 60_000; // 5 minutes
 const STARTUP_DELAY_MS = 20_000; // 20 seconds
 
 const seerrHealthSchedulerPlugin = fp(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.seerrHealth);
 		let intervalHandle: ReturnType<typeof setInterval> | null = null;
 		let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 		let isRunning = false;
@@ -48,7 +50,7 @@ const seerrHealthSchedulerPlugin = fp(
 				// Route the tick through the scheduler registry so last run / duration /
 				// failure counts surface on /api/system/jobs. The registry re-throws,
 				// so fatal errors reach the outer .catch() handlers below just as before.
-				await app.schedulerRegistry.track(JOB_ID.seerrHealth, async () => {
+				await trackTick(async () => {
 					// System-level scheduler: queries ALL enabled Seerr instances (no userId filter)
 					// because health checks run as a background system task, not per-user.
 					const instances = await app.prisma.serviceInstance.findMany({

@@ -4,6 +4,7 @@ import { getQueueCleanerScheduler } from "../lib/queue-cleaner/scheduler.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
 import { getErrorMessage } from "../lib/utils/error-message.js";
 import { setManualImportLogger } from "../routes/manual-import-utils.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -17,6 +18,7 @@ declare module "fastify" {
 
 const queueCleanerSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const trackTick = periodicCheck(app, JOB_ID.queueCleaner);
 		// Pre-decorate with disabled state (will be updated on successful init)
 		app.decorate("queueCleanerEnabled", false);
 		let initializedScheduler: ReturnType<typeof getQueueCleanerScheduler> | null = null;
@@ -36,7 +38,7 @@ const queueCleanerSchedulerPlugin = fastifyPlugin(
 				initializedScheduler = scheduler;
 				// Join required local recovery before bootstrap opens ordinary admission.
 				await initialization;
-				scheduler.setTrackTick((fn) => app.schedulerRegistry.track(JOB_ID.queueCleaner, fn));
+				scheduler.setTrackTick(trackTick);
 				// Retain result handoff before lookup, for timer and manual entry points.
 				scheduler.setTrackClean((fn) => app.notificationService.runProducer(fn));
 

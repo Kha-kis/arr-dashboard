@@ -24,10 +24,10 @@
  * Plugins typically wire it as:
  *   trackTick: (fn) => app.schedulerRegistry.track(JOB_ID.x, fn)
  */
-export type TickWrapper = <T>(fn: () => Promise<T>) => Promise<T>;
+export type TickWrapper = <T>(fn: () => Promise<T>, isCurrent?: () => boolean) => Promise<T>;
 
 /** Default passthrough used when a class is constructed without a wrapper. */
-export const passthroughTickWrapper: TickWrapper = (fn) => fn();
+export const passthroughTickWrapper = <T>(fn: () => Promise<T>): Promise<T> => fn();
 
 export type JobConcurrency =
 	/** At most one tick in flight at a time (single-process singleton). */
@@ -105,6 +105,10 @@ export interface TrackOptions {
 	concurrency?: JobConcurrency;
 	/** Opt in to bounded fresh pre-entry proofs on SQLite contention. The job owns cancellation. */
 	retryBusyAdmission?: AbortSignal;
+	/** Acquire the check's independent producer lease outside both admission proofs. */
+	withProducer?: TickWrapper;
+	/** Recheck a stoppable timer after admission, before recording any start. */
+	isCurrent?: () => boolean;
 }
 
 export class SerialJobBusyError extends Error {
@@ -132,7 +136,7 @@ export class SchedulerRegistry {
 		private readonly clock: Clock = systemClock,
 		private readonly operationWrapper: <T>(
 			operation: () => Promise<T>,
-			retryBusyAdmission?: AbortSignal,
+			options: TrackOptions,
 		) => Promise<T> = passthroughTickWrapper,
 		private readonly isSkippedOperationError: (error: unknown) => boolean = () => false,
 	) {}
@@ -217,17 +221,24 @@ export class SchedulerRegistry {
 
 		const startedAt = this.clock.now();
 		record.activeRuns += 1;
+		let retired = false;
 
 		try {
 			const operation = () => {
+				// A stop/start while waiting must not clear a prior failure in Pulse.
+				if (admission === "admit" && options.isCurrent?.() === false) {
+					retired = true;
+					return Promise.resolve(undefined as T);
+				}
 				// A rejected maintenance admission never entered the body. Recording
 				// only admitted starts avoids rolling back a newer overlapping run.
 				record.lastStartedAt = startedAt;
 				return fn();
 			};
 			const result = await (admission === "admit"
-				? this.operationWrapper(operation, options.retryBusyAdmission)
+				? this.operationWrapper(operation, options)
 				: passthroughTickWrapper(operation));
+			if (retired) return result;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastSuccessAt = finishedAt;

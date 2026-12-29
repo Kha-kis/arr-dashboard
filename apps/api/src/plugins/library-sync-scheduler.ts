@@ -10,6 +10,8 @@ import fastifyPlugin from "fastify-plugin";
 import { getLibrarySyncScheduler } from "../lib/library-sync/index.js";
 import { runSchedulerInit } from "../lib/scheduler-registry/init-helpers.js";
 import { JOB_ID } from "../lib/scheduler-registry/job-definitions.js";
+import type { TickWrapper } from "../lib/scheduler-registry/scheduler-registry.js";
+import { periodicCheck } from "./scheduler-registry.js";
 
 declare module "fastify" {
 	interface FastifyInstance {
@@ -19,6 +21,8 @@ declare module "fastify" {
 
 const librarySyncSchedulerPlugin = fastifyPlugin(
 	async (app: FastifyInstance) => {
+		const withProducer: TickWrapper = (fn) => app.notificationService.runProducer(fn);
+		const trackTick = periodicCheck(app, JOB_ID.librarySync, withProducer);
 		// Use onReady hook to ensure Prisma and arrClientFactory are available
 		app.addHook("onReady", async () => {
 			await runSchedulerInit(
@@ -29,8 +33,8 @@ const librarySyncSchedulerPlugin = fastifyPlugin(
 					app.log.info("Initializing library sync scheduler");
 
 					const scheduler = getLibrarySyncScheduler();
-					scheduler.setTrackTick((fn) => app.schedulerRegistry.track(JOB_ID.librarySync, fn));
-					scheduler.setTrackProducer((fn) => app.notificationService.runProducer(fn));
+					scheduler.setTrackTick(trackTick);
+					scheduler.setTrackProducer(withProducer);
 					app.decorate("librarySyncScheduler", scheduler);
 
 					// Start the scheduler

@@ -95,14 +95,19 @@ export class TrashSyncScheduler {
 	}
 
 	private async runCheck(generation: number, errorMessage: string): Promise<void> {
-		if (this.admissionClosed || !this.intervalId || generation !== this.scheduleGeneration) return;
+		const current = () =>
+			!this.admissionClosed && Boolean(this.intervalId) && generation === this.scheduleGeneration;
+		if (!current()) return;
 		let settle!: () => void;
 		const completion = new Promise<void>((resolve) => {
 			settle = resolve;
 		});
 		this.pendingChecks.add(completion);
 		try {
-			await this.trackTick(() => this.checkAndRunSchedules());
+			await this.trackTick(
+				() => (current() ? this.checkAndRunSchedules() : Promise.resolve()),
+				current,
+			);
 		} catch (err) {
 			if (err instanceof CleanupMaintenanceConflictError) {
 				this.logger.debug("TRaSH sync check paused during database maintenance");

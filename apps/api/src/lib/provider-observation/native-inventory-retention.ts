@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { isSqliteReadAdmissionBusy } from "../backup/restore-runtime-client.js";
 import type { Prisma, PrismaClient } from "../prisma.js";
 import { NativeInventoryInputError } from "./native-inventory.js";
 import {
@@ -353,17 +354,37 @@ export async function pruneNativeInventoryRetentionSlice(
 		hasMore: false,
 	};
 	if (options.signal?.aborted) return total;
-	const selected = await candidates(prisma, cutoff, scanLimit, total.nextCursor).catch(
-		(error: unknown) => {
+	// The worker opens a fresh client for each slice. A short DELETE commit
+	// can block either its first control SELECT or a warm read proof. Reselect
+	// once with the original cursor, before any candidate or writer has run.
+	let selected: Candidate[];
+	try {
+		selected = await candidates(prisma, cutoff, scanLimit, total.nextCursor);
+	} catch (error) {
+		if (!isSqliteReadAdmissionBusy(error)) {
 			rememberNativeInventoryRetentionBoundary(error, "candidate-enumeration", false);
 			throw error;
-		},
-	);
-	// One extra admission for the whole slice, not once per scanned candidate.
+		}
+		// Spend at most half the scheduler's two-second admission window waiting.
+		try {
+			await delay(1_000, undefined, { signal: options.signal });
+		} catch (cause) {
+			if (!options.signal?.aborted) throw cause;
+		}
+		if (options.signal?.aborted) return { ...total, hasMore: true };
+		selected = await candidates(prisma, cutoff, scanLimit, total.nextCursor).catch(
+			(refusal: unknown) => {
+				rememberNativeInventoryRetentionBoundary(refusal, "candidate-enumeration", false, true);
+				throw refusal;
+			},
+		);
+	}
+	// One extra writer admission for the whole slice, not once per scanned candidate.
 	const admission = { retryAvailable: true, retryObserved: false };
 	total.hasMore = selected.length === scanLimit;
 	for (const candidate of selected) {
-		if (options.signal?.aborted) break;
+		// A short page isn't exhausted if shutdown cut off the scan.
+		if (options.signal?.aborted) return { ...total, hasMore: true };
 		const previousCursor = total.nextCursor;
 		total.scannedRuns++;
 		total.nextCursor = { id: candidate.id };
