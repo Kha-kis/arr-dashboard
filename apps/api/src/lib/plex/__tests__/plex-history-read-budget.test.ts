@@ -330,3 +330,125 @@ it.each([400, 413, 416, 422, 401, 429, 503])(
 		}
 	},
 );
+
+it.each([1, 2])(
+	"reports an expired history pass %i without later section failures",
+	async (pass) => {
+		vi.useFakeTimers();
+		const capture = { ...log, info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+		const client = dataClient();
+		let reads = 0;
+		try {
+			const running = collectWithinPlexBudget(capture, async (ctx) => {
+				client.getHistory = async () => {
+					if (++reads !== pass) return [];
+					ctx.onRequest("history");
+					return new Promise((_, reject) =>
+						ctx.signal.addEventListener("abort", () => reject(ctx.signal.reason), { once: true }),
+					);
+				};
+				return collectSettledPlexCacheLiveEvidence(client, "plex-timeout", capture, { ...ctx });
+			});
+			const rejected = expect(running).rejects.toThrow();
+			await vi.advanceTimersByTimeAsync(600_000);
+			await rejected;
+			expect(reads).toBe(pass);
+			expect(capture.info).toHaveBeenCalledWith(
+				expect.objectContaining({
+					category: "plex-canonical-collection",
+					lastRead: "history",
+					outcome: "deadline-exceeded",
+					lastPass: pass === 1 ? "preliminary" : "terminal",
+				}),
+				expect.any(String),
+			);
+			expect(client.getOnDeck).toHaveBeenCalledTimes(2 * (pass - 1));
+			expect(capture.warn.mock.calls.flatMap(([event]) => event.category ?? [])).toEqual([]);
+			expect(capture.error).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
+
+it.each(["drift", "rate", "both", "slow"] as const)(
+	"uses the first history failure by offset for publication (%s)",
+	async (mode) => {
+		const total = 10001;
+		const client = dataClient(1, total);
+		let pass = 0;
+		let canceled = 0;
+		if (mode === "slow") vi.useFakeTimers();
+		vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+			const params = new URL(path).searchParams;
+			const offset = Number(params.get("X-Plex-Container-Start"));
+			const take = Number(params.get("X-Plex-Container-Size"));
+			if (!offset) pass++;
+			const verifying = pass % 2 === 0;
+			if (mode === "slow" && pass === 4 && offset === 300) {
+				const signal = init.signal;
+				if (!signal) throw new Error("missing signal");
+				await new Promise<void>((resolve, reject) => {
+					const id = setTimeout(resolve, 10_000);
+					signal.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(id);
+							canceled++;
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				});
+			}
+			if (verifying && (mode === "rate" || mode === "both") && offset === 300)
+				return new Response(null, { status: 429 });
+			const count = Math.min(take, 100, total - offset);
+			return Response.json({
+				MediaContainer: {
+					offset,
+					size: count,
+					totalSize: total + Number(verifying && mode !== "rate" && offset === 200),
+					Metadata: Array.from({ length: count }, (_, j) => ({
+						historyKey: String(offset + j + 1),
+						accountID: 1,
+						librarySectionID: "movies",
+						ratingKey: "movie-1",
+						title: "Movie 1",
+						type: "movie",
+						viewedAt: 1740000000 - offset - j,
+					})),
+				},
+			});
+		});
+		const work = collectWithinPlexBudget(log, (ctx) => {
+			if (mode === "slow") vi.advanceTimersByTime(592_000);
+			const wire = new PlexClient("https://plex.invalid", "test", log, undefined, {}, ctx);
+			client.getHistory = wire.getHistory.bind(wire);
+			client.verifyHistorySnapshot = wire.verifyHistorySnapshot.bind(wire);
+			return collectSettledPlexCacheLiveEvidence(client, "plex-test", log, { ...ctx });
+		});
+		if (mode === "slow") {
+			// Consume the rejection immediately in the red control as well.
+			const settled = work.catch(() => undefined);
+			try {
+				await vi.advanceTimersByTimeAsync(10_000);
+				await settled;
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+		const result = await work;
+		if (mode === "slow") expect(canceled).toBe(1);
+		if (mode === "rate") {
+			expect(result.kind).toBe("unpublished");
+			return;
+		}
+		expect(result.kind).toBe("positive-observation");
+		expect(
+			evaluateProviderCoverageReceipt(result.receipt).domains?.get("watch-attribution")
+				?.valueSemantics,
+		).toBe("unknown");
+		expect(pass).toBe(4);
+	},
+);

@@ -247,6 +247,15 @@ export interface PlexTargetMetadata {
 const DEFAULT_TIMEOUT = 15_000;
 const SAFETY_PAGE_SIZE = 200;
 const CANONICAL_HISTORY_PAGE_SIZE = 500;
+// Only overlap long, server-limited walks within the canonical collection budget.
+const CAPPED_HISTORY_MIN_PAGES = 100;
+const CAPPED_HISTORY_WINDOW = 4;
+type HistoryResponse = z.infer<typeof plexHistoryResponseSchema>;
+type PendingHistoryRead = {
+	start: number;
+	take: number;
+	reply: Promise<PromiseSettledResult<HistoryResponse>>;
+};
 // Metadata identifiers are encoded into the URL path rather than paged through
 // query parameters. Keep this transport budget independent from result paging
 // so large libraries remain verifiable behind bounded URI/proxy limits.
@@ -1144,17 +1153,51 @@ export class PlexClient {
 		},
 		verification = false,
 	): Promise<PlexHistoryItem[]> {
-		const stats = this.readContext?.historyStats?.(verification);
+		const pending: PendingHistoryRead[] = [];
+		const window = new AbortController();
+		try {
+			return await this.readHistoryPages(
+				options?.maxResults ?? 5000,
+				options?.requireComplete ?? false,
+				this.readContext?.historyStats?.(verification),
+				pending,
+				window.signal,
+			);
+		} finally {
+			// A change in the first range may invalidate watch evidence while
+			// leaving the catalog usable. Release only this walk's unused GETs.
+			if (pending.length) {
+				window.abort();
+				await Promise.all(pending.map(({ reply }) => reply));
+			}
+		}
+	}
+
+	private async readHistoryPages(
+		maxResults: number,
+		requireComplete: boolean,
+		stats: PlexHistoryReadStats | undefined,
+		pending: PendingHistoryRead[],
+		windowSignal: AbortSignal,
+	): Promise<PlexHistoryItem[]> {
 		const allItems: PlexHistoryItem[] = [];
 		// Keep the initial probe and ordinary history reads small. For a large
 		// complete walk, batch the remainder without skipping any rechecks.
 		// Advance by the response length even when Plex caps the requested size.
 		let pageSize = SAFETY_PAGE_SIZE;
-		const maxResults = options?.maxResults ?? 5000;
-		const requireComplete = options?.requireComplete ?? false;
 		const seenHistoryRows = new Set<string>();
 		let expectedTotal: number | undefined;
 		let offset = 0;
+
+		const readPage = (start: number, take: number, signal?: AbortSignal) => {
+			if (stats) stats.pages++;
+			return this.request(
+				`/status/sessions/history/all?sort=${HISTORY_SORT}&X-Plex-Container-Start=${start}&X-Plex-Container-Size=${take}`,
+				{ schema: plexHistoryResponseSchema, signal },
+			);
+		};
+		let previousLimit: number | undefined;
+		let windowWidth: number | undefined;
 
 		while (
 			allItems.length < maxResults &&
@@ -1164,15 +1207,36 @@ export class PlexClient {
 				expectedTotal === undefined
 					? maxResults - allItems.length
 					: Math.min(maxResults, expectedTotal) - allItems.length;
-			const take = Math.min(pageSize, remaining);
 
-			if (stats) stats.pages++;
-			let data: z.infer<typeof plexHistoryResponseSchema>;
+			// Use disjoint ranges and join the whole window, including on failure.
+			// Consume strictly by offset. If a response shortens again, fill only
+			// the hole before the next buffered range, never replay a sibling GET.
+			if (windowWidth && pending.length === 0) {
+				const width = windowWidth;
+				const count = Math.min(CAPPED_HISTORY_WINDOW, Math.ceil(remaining / width));
+				for (let i = 0; i < count; i++) {
+					const delta = i * width;
+					// Only the last range has room to test whether the server's
+					// limit has lifted without overlapping a sibling request.
+					const start = offset + delta;
+					const take = Math.min(i === count - 1 ? pageSize : width, remaining - delta);
+					// Observe failures immediately but interpret them in offset order.
+					const reply = readPage(start, take, windowSignal).then(
+						(value) => ({ status: "fulfilled" as const, value }),
+						(reason: unknown) => ({ status: "rejected" as const, reason }),
+					);
+					pending.push({ start, take, reply });
+				}
+			}
+			const next = pending[0];
+			const buffered = next?.start === offset ? pending.shift() : undefined;
+			const take =
+				buffered?.take ?? Math.min(pageSize, remaining, next ? next.start - offset : remaining);
+			let data: HistoryResponse;
 			try {
-				data = await this.request(
-					`/status/sessions/history/all?sort=${HISTORY_SORT}&X-Plex-Container-Start=${offset}&X-Plex-Container-Size=${take}`,
-					{ schema: plexHistoryResponseSchema },
-				);
+				const reply = await buffered?.reply;
+				if (reply?.status === "rejected") throw reply.reason;
+				data = reply ? reply.value : await readPage(offset, take);
 			} catch (error) {
 				// Some proxies reject an enlarged range instead of returning a short
 				// page. Negotiate back to the original size at this exact offset once.
@@ -1189,7 +1253,11 @@ export class PlexClient {
 			}
 			const container = data.MediaContainer;
 			const items = container.Metadata ?? [];
-			if (container.offset !== offset || container.size !== items.length) {
+			if (
+				container.offset !== offset ||
+				container.size !== items.length ||
+				(windowWidth !== undefined && items.length > take)
+			) {
 				throw new Error("Plex history pagination metadata did not match the returned page");
 			}
 			if (expectedTotal === undefined) {
@@ -1217,8 +1285,30 @@ export class PlexClient {
 			if (items.length === 0 && offset < Math.min(expectedTotal, maxResults)) {
 				throw new Error("Plex history pagination stopped before the declared total");
 			}
-			if (stats && items.length < take && offset + items.length < expectedTotal)
-				stats.cappedPages++;
+			const capped = items.length < take && offset + items.length < expectedTotal;
+			if (stats && capped) stats.cappedPages++;
+			// A transient short read must not shrink the entire walk. Require
+			// two matching short pages (or a rejected large range and a full
+			// small one). Each window must carry at least one probe's worth.
+			if (windowWidth && pending.length === 0 && items.length !== windowWidth) {
+				windowWidth = undefined;
+				previousLimit = undefined;
+			}
+			if (!windowWidth && requireComplete && this.readContext?.collectionId) {
+				const rows = items.length;
+				const limited =
+					(capped && rows === previousLimit) ||
+					(this.largeHistoryPagesRejected && rows === SAFETY_PAGE_SIZE);
+				if (
+					limited &&
+					rows <= SAFETY_PAGE_SIZE &&
+					rows * CAPPED_HISTORY_WINDOW >= SAFETY_PAGE_SIZE &&
+					expectedTotal >= CAPPED_HISTORY_MIN_PAGES * rows
+				) {
+					windowWidth = rows;
+				}
+				previousLimit = capped ? rows : undefined;
+			}
 			for (const item of items) {
 				if (stats) stats.rows++;
 				if (requireComplete && !item.historyKey) {
@@ -1565,6 +1655,7 @@ export class PlexClient {
 			method?: string;
 			body?: Record<string, unknown>;
 			schema?: z.ZodType<T>;
+			signal?: AbortSignal;
 			timeoutMs?: number;
 			onReadPhase?: (phase: PlexNativeReadPhase) => void;
 		},
@@ -1590,9 +1681,14 @@ export class PlexClient {
 		const fetchOptions: RequestInit = {
 			method: options?.method ?? "GET",
 			headers,
-			signal: this.readContext
-				? AbortSignal.any([this.readContext.signal, AbortSignal.timeout(timeoutMs)])
-				: AbortSignal.timeout(timeoutMs),
+			signal:
+				this.readContext || options?.signal
+					? AbortSignal.any([
+							...(this.readContext ? [this.readContext.signal] : []),
+							...(options?.signal ? [options.signal] : []),
+							AbortSignal.timeout(timeoutMs),
+						])
+					: AbortSignal.timeout(timeoutMs),
 		};
 
 		if (options?.body) {
@@ -1620,6 +1716,15 @@ export class PlexClient {
 				throw new PlexReadInterruptedError("Plex read interrupted");
 			}
 			throw error;
+		}
+
+		// Concurrent history reads must release ignored response bodies too.
+		if (
+			this.readContext?.collectionId &&
+			path.startsWith("/status/sessions/history/all?") &&
+			(!response.ok || !(response.headers.get("content-type") ?? "").includes("application/json"))
+		) {
+			await response.body?.cancel().catch(() => undefined);
 		}
 
 		if (!response.ok) {
