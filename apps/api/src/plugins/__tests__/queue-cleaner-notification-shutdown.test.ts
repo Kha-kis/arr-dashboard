@@ -1028,29 +1028,39 @@ describe("Queue Cleaner accepted notification handoff", () => {
 			"log",
 			"channel",
 		] as const) {
-			it(`drains ${origin} ${phase} before database teardown`, async () => {
-				const gate = deferred();
-				const f = await boot({ origin, outcome: "both", hold: { phase, gate: gate.promise } });
-				await f.start();
-				expect(await f.waitUntilHeld()).toBe(true);
-				expect(f.counts[phase]).toBe(1);
-				const closing = await f.closePending();
-				expect(closing.settled()).toBe(false);
-				expect(f.state.disconnected).toBe(false);
-				gate.resolve();
-				await closing.promise;
-				const started = ["send", "log", "channel"].includes(phase);
-				expect(f.sent.map((item) => item.eventType)).toEqual(
-					started ? ["QUEUE_ITEMS_REMOVED"] : [],
-				);
-				expect(f.logs).toEqual(started ? ["sent"] : []);
-				await assertPersisted(
-					f,
-					["QUEUE_ITEMS_REMOVED", "QUEUE_STRIKES_ISSUED"],
-					started ? ["sent", "ready"] : ["ready", "ready"],
-				);
-				expect(f.counts.bookkeeping).toBe(1);
-				expect(f.state.afterTeardown).toBe(0);
+			describe(`drains ${origin} ${phase}`, () => {
+				let gate: ReturnType<typeof deferred>;
+				let f: Awaited<ReturnType<typeof boot>>;
+
+				// Schema setup and startup can take seconds on a busy SQLite worker.
+				// Bound them separately so the full test deadline covers the drain.
+				beforeEach(async () => {
+					gate = deferred();
+					f = await boot({ origin, outcome: "both", hold: { phase, gate: gate.promise } });
+				}, 5_000);
+
+				it("before database teardown", async () => {
+					await f.start();
+					expect(await f.waitUntilHeld()).toBe(true);
+					expect(f.counts[phase]).toBe(1);
+					const closing = await f.closePending();
+					expect(closing.settled()).toBe(false);
+					expect(f.state.disconnected).toBe(false);
+					gate.resolve();
+					await closing.promise;
+					const started = ["send", "log", "channel"].includes(phase);
+					expect(f.sent.map((item) => item.eventType)).toEqual(
+						started ? ["QUEUE_ITEMS_REMOVED"] : [],
+					);
+					expect(f.logs).toEqual(started ? ["sent"] : []);
+					await assertPersisted(
+						f,
+						["QUEUE_ITEMS_REMOVED", "QUEUE_STRIKES_ISSUED"],
+						started ? ["sent", "ready"] : ["ready", "ready"],
+					);
+					expect(f.counts.bookkeeping).toBe(1);
+					expect(f.state.afterTeardown).toBe(0);
+				});
 			});
 		}
 	}
