@@ -111,6 +111,10 @@ export interface TrackOptions {
 	isCurrent?: () => boolean;
 }
 
+// A scheduled read was waiting for a fresh proof when its timer was retired.
+// Health must describe the last completed check, not the interrupted wait.
+export class RetiredConfigReadError extends Error {}
+
 export class SerialJobBusyError extends Error {
 	readonly statusCode = 409;
 
@@ -258,7 +262,7 @@ export class SchedulerRegistry {
 			}
 			// A proof may reject after stop/start without ever calling operation.
 			// Keep the error for the caller, but leave the previous Pulse status intact.
-			if (!entered && retired()) throw error;
+			if ((!entered || error instanceof RetiredConfigReadError) && retired()) throw error;
 			const finishedAt = this.clock.now();
 			record.lastFinishedAt = finishedAt;
 			record.lastFailureAt = finishedAt;
