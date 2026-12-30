@@ -456,6 +456,48 @@ function stageFailureDiagnostics(error: unknown) {
 	return { errorCategory: "prisma-known", databaseCode, sqliteCode } as const;
 }
 
+const INLINE_PRISMA_CODES = new Set([
+	"P1001",
+	"P1002",
+	"P1008",
+	"P1017",
+	"P2002",
+	"P2010",
+	"P2024",
+	"P2028",
+	"P2034",
+	"P2039",
+]);
+const INLINE_SQL_STATES = new Set(["23505", "40001", "40P01", "55P03", "57014"]);
+
+function inlinePublicationDiagnostics(error: unknown) {
+	// Never invoke adapter getters or serialize an exception, SQL text or parameters.
+	function field(value: unknown, key: string): unknown {
+		if (typeof value !== "object" || value === null) return undefined;
+		try {
+			return Object.getOwnPropertyDescriptor(value, key)?.value;
+		} catch {
+			return undefined;
+		}
+	}
+	if (error instanceof RestoreRuntimeAdmissionError) return { errorCategory: "runtime-admission" };
+	if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return { errorCategory: "other" };
+
+	const code = field(error, "code");
+	if (typeof code !== "string" || !INLINE_PRISMA_CODES.has(code))
+		return { errorCategory: "prisma-known" };
+	// Both model operations and raw SQL can carry an adapter SQLSTATE.
+	const meta = field(error, "meta");
+	const cause = field(field(meta, "driverAdapterError"), "cause");
+	const sqlState =
+		field(cause, "originalCode") ?? (code === "P2010" ? field(meta, "code") : undefined);
+	return {
+		errorCategory: "prisma-known",
+		databaseCode: code,
+		...(typeof sqlState === "string" && INLINE_SQL_STATES.has(sqlState) && { sqlState }),
+	};
+}
+
 function isJellyfinEpisodeSqliteBusyTimeout(error: unknown): boolean {
 	try {
 		const { databaseCode, sqliteCode } = stageFailureDiagnostics(error);
@@ -1651,6 +1693,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 				return deferredForReplay ? { ...progress, progressed: true } : emptyEpisodeProgress();
 			};
 			let inlineProposal: InlineEpisodeProposal | undefined;
+			let inlinePublicationConfirmed = false;
 			const reconcileFinalization = async (
 				inlineV3?: true,
 			): Promise<JellyfinEpisodeWorkProgress | null> => {
@@ -1666,12 +1709,15 @@ export function createJellyfinEpisodeWorkItemRunner(
 									attempt,
 									...(inlineV3 && { inlineV3, proposal: inlineProposal }),
 								});
-					if (publishedItemCount !== null)
+					if (publishedItemCount !== null) {
+						// The separate progress read can fail after proof. Keep this only for diagnostics.
+						if (inlineV3) inlinePublicationConfirmed = true;
 						return {
 							...(await runProgress(context.prisma, run.id)),
 							publishedItemCount,
 							progressed: false,
 						};
+					}
 					if (replayInput && (await hasActiveJellyfinEpisodeReplay(replayInput)))
 						return { ...progress, progressed: true };
 				} catch {
@@ -1849,6 +1895,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 				}
 				return { ...progress, retryableDependencyFailure: true, progressed: false };
 			};
+			let postgresStartedAt: number | undefined;
 			try {
 				const timingRef: { current?: JellyfinEpisodeFinalizationTiming; rawTotalMs?: number } = {};
 				let finalizationCallDurationMs: number;
@@ -1863,7 +1910,8 @@ export function createJellyfinEpisodeWorkItemRunner(
 					replayFallback?: true;
 					replayPending?: true;
 				};
-				if (context.databaseUrl && !/^postgres(ql)?:\/\//i.test(context.databaseUrl)) {
+				const postgres = /^postgres(ql)?:\/\//i.test(context.databaseUrl ?? "");
+				if (context.databaseUrl && !postgres) {
 					if (snapshot.service !== "JELLYFIN" && snapshot.service !== "EMBY") {
 						return await failFinalization(true);
 					}
@@ -1973,6 +2021,7 @@ export function createJellyfinEpisodeWorkItemRunner(
 					cleanupFailed = workerResult.cleanupFailed;
 				} else {
 					const finalizationStartedAt = performance.now();
+					if (postgres) postgresStartedAt = finalizationStartedAt;
 					finalized = await withGuardedProviderPublication(
 						context.prisma,
 						snapshot,
@@ -2005,6 +2054,8 @@ export function createJellyfinEpisodeWorkItemRunner(
 							}),
 						{ ...guardOptions, now: () => finalNow },
 					);
+					// A later cleanup or progress-read error is not a publication exception.
+					postgresStartedAt = undefined;
 					finalizationCallDurationMs = performance.now() - finalizationStartedAt;
 					if (finalized.replayReserved || finalized.replayFallback || finalized.replayPending)
 						return { ...progress, progressed: true };
@@ -2063,8 +2114,33 @@ export function createJellyfinEpisodeWorkItemRunner(
 				if (isIdentityUnavailable(error)) {
 					return { ...progress, retryableDependencyFailure: true, progressed: false };
 				}
+				// Measure only the guarded call. A rejected reply doesn't establish rollback.
+				const durationMs =
+					postgresStartedAt === undefined
+						? undefined
+						: Math.max(0, Math.round(performance.now() - postgresStartedAt));
+				const reconciled = replayInput ? await reconcileFinalization(true) : null;
+				if (durationMs !== undefined) {
+					try {
+						context.log.warn(
+							{
+								category: "jellyfin-episode-inline-publication-exception",
+								configuredProvider: "postgresql",
+								durationMs,
+								outcome: inlinePublicationConfirmed
+									? "published"
+									: reconciled?.progressed
+										? "replay-active"
+										: "unconfirmed",
+								...inlinePublicationDiagnostics(error),
+							},
+							"Jellyfin episode inline publication raised an exception",
+						);
+					} catch {
+						// Diagnostics must never change reconciliation or settle a second attempt.
+					}
+				}
 				if (replayInput) {
-					const reconciled = await reconcileFinalization(true);
 					return reconciled ?? { ...progress, retryableDependencyFailure: true, progressed: false };
 				}
 				return await failFinalization(true);

@@ -2032,19 +2032,179 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 		},
 	);
 
-	it.each(["matching", "competing", "uncertain"] as const)(
+	async function stagedPostgresRun(v3 = true) {
+		const state = ownedFixture("JELLYFIN", { v3 });
+		configureDurableRun(state, 2);
+		const lines: string[] = [];
+		const logger = pino(
+			{ base: null, timestamp: false },
+			{ write: (line: string) => lines.push(line) },
+		);
+		const context = {
+			prisma: state.prisma,
+			encryptor: { decrypt: vi.fn() },
+			instance: state.instance,
+			log: logger,
+			databaseUrl: "postgresql://localhost/PRIVATE_DATABASE",
+		};
+		await refreshOwnedJellyfinEpisodeCache(context);
+		await refreshOwnedJellyfinEpisodeCache(context);
+		lines.length = 0;
+		const diagnostics = () =>
+			lines
+				.map((line) => JSON.parse(line) as Record<string, unknown>)
+				.filter((line) => line.category === "jellyfin-episode-inline-publication-exception");
+		return { context, lines, diagnostics };
+	}
+
+	it.each([
+		["deadline", "P2028", null, { errorCategory: "prisma-known", databaseCode: "P2028" }],
+		[
+			"raw",
+			"P2010",
+			"23505",
+			{ errorCategory: "prisma-known", databaseCode: "P2010", sqlState: "23505" },
+		],
+		[
+			"model",
+			"P2039",
+			"57014",
+			{ errorCategory: "prisma-known", databaseCode: "P2039", sqlState: "57014" },
+		],
+		[
+			"unknown state",
+			"P2010",
+			"PRIVATE_STATE",
+			{ errorCategory: "prisma-known", databaseCode: "P2010" },
+		],
+		["admission", "P2028", null, { errorCategory: "runtime-admission" }],
+		["unknown code", "PRIVATE_CODE", "23505", { errorCategory: "prisma-known" }],
+		["lookalike", "P2028", null, { errorCategory: "other" }],
+		["accessor", "P2010", null, { errorCategory: "prisma-known", databaseCode: "P2010" }],
+		["nested getter", "P2010", null, { errorCategory: "prisma-known", databaseCode: "P2010" }],
+	] as const)(
+		"reports only safe inline PostgreSQL diagnostics for %s",
+		async (kind, code, originalCode, expected) => {
+			const { context, lines, diagnostics } = await stagedPostgresRun();
+			const readMeta = vi.fn(() => {
+				throw new Error("PRIVATE_METADATA");
+			});
+			const adapter = { cause: { originalCode } };
+			if (kind === "nested getter") Object.defineProperty(adapter, "cause", { get: readMeta });
+			const failure =
+				kind === "admission"
+					? Object.assign(new RestoreRuntimeAdmissionError(), { code })
+					: kind === "lookalike"
+						? Object.assign(new Error("PRIVATE_DATABASE"), { code })
+						: new Prisma.PrismaClientKnownRequestError("PRIVATE_QUERY", {
+								code,
+								clientVersion: "test",
+								meta: { query: "PRIVATE_SQL", driverAdapterError: adapter },
+							});
+			if (kind === "accessor") Object.defineProperty(failure, "meta", { get: readMeta });
+			Object.defineProperty(failure, "toJSON", { value: readMeta });
+			durable.finalize.mockRejectedValueOnce(failure);
+			const result = await refreshOwnedJellyfinEpisodeCache(context);
+
+			expect(result).toMatchObject({
+				errors: 1,
+				upserted: 0,
+				failureCategory: "episode-work-failed",
+				retryableDependencyFailure: true,
+			});
+			expect(durable.finalize).toHaveBeenCalledOnce();
+			expect(durable.readCompleted).not.toHaveBeenCalled();
+			expect(durable.invalidateAttempt).not.toHaveBeenCalled();
+			expect(durable.finishFailure).not.toHaveBeenCalled();
+			expect(readMeta).not.toHaveBeenCalled();
+			expect(diagnostics()).toEqual([
+				{
+					level: 40,
+					category: "jellyfin-episode-inline-publication-exception",
+					msg: "Jellyfin episode inline publication raised an exception",
+					configuredProvider: "postgresql",
+					outcome: "unconfirmed",
+					durationMs: expect.any(Number),
+					...expected,
+				},
+			]);
+			expect(diagnostics()[0]?.durationMs).toBeGreaterThanOrEqual(0);
+			expect(lines.join("")).not.toContain("PRIVATE_");
+		},
+	);
+
+	it("keeps the existing settlement for an inline run without replay support", async () => {
+		const { context, diagnostics } = await stagedPostgresRun(false);
+		durable.finalize.mockRejectedValueOnce(new RestoreRuntimeAdmissionError());
+		expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+			errors: 1,
+			upserted: 0,
+		});
+		expect(diagnostics().map((line) => line.outcome)).toEqual(["unconfirmed"]);
+		expect(durable.finalize).toHaveBeenCalledOnce();
+		expect(durable.readCompleted).not.toHaveBeenCalled();
+		expect(durable.invalidate).toHaveBeenCalledOnce();
+		expect(durable.finishFailure).toHaveBeenCalledOnce();
+	});
+
+	it("reports a concurrent replay without calling it a successful publication", async () => {
+		const { context, diagnostics } = await stagedPostgresRun();
+		replay.active.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		durable.finalize.mockRejectedValueOnce(new Error("uncertain reply"));
+		expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+			errors: 0,
+			upserted: 0,
+			progressed: true,
+		});
+		expect(diagnostics().map((line) => line.outcome)).toEqual(["replay-active"]);
+		expect(durable.finalize).toHaveBeenCalledOnce();
+		expect(durable.invalidateAttempt).not.toHaveBeenCalled();
+	});
+
+	it("does not report an inline publication exception for a later progress read", async () => {
+		const { context, diagnostics } = await stagedPostgresRun();
+		durable.finalize.mockImplementationOnce(async () => {
+			vi.mocked(context.prisma.providerObservationRun.findUnique).mockRejectedValueOnce(
+				new Error("progress unavailable"),
+			);
+			return { published: true, itemCount: 1 };
+		});
+		await refreshOwnedJellyfinEpisodeCache(context);
+		expect(durable.finalize).toHaveBeenCalledOnce();
+		expect(diagnostics()).toEqual([]);
+	});
+
+	it("keeps a successful inline PostgreSQL publication free of exception warnings", async () => {
+		const { context, diagnostics } = await stagedPostgresRun();
+		expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+			upserted: 1,
+			errors: 0,
+		});
+		expect(durable.finalize).toHaveBeenCalledOnce();
+		expect(diagnostics()).toEqual([]);
+	});
+
+	it("preserves the uncertain inline result when the warning sink throws", async () => {
+		const { context } = await stagedPostgresRun();
+		durable.finalize.mockRejectedValueOnce(new RestoreRuntimeAdmissionError());
+		const warn = vi.spyOn(context.log, "warn").mockImplementation(() => {
+			throw new Error("unavailable sink");
+		});
+		expect(await refreshOwnedJellyfinEpisodeCache(context)).toMatchObject({
+			errors: 1,
+			upserted: 0,
+			retryableDependencyFailure: true,
+		});
+		expect(warn).toHaveBeenCalledOnce();
+		expect(durable.finalize).toHaveBeenCalledOnce();
+		expect(durable.invalidateAttempt).not.toHaveBeenCalled();
+		expect(durable.finishFailure).not.toHaveBeenCalled();
+	});
+
+	it.each(["matching", "competing", "uncertain", "progress-unavailable"] as const)(
 		"attributes an inline lost reply only to its captured proposal (%s)",
 		async (outcome) => {
-			const state = ownedFixture("JELLYFIN", { v3: true });
-			configureDurableRun(state, 2);
-			const context = {
-				prisma: state.prisma,
-				encryptor: { decrypt: vi.fn() },
-				instance: state.instance,
-				log,
-			};
-			await refreshOwnedJellyfinEpisodeCache(context);
-			await refreshOwnedJellyfinEpisodeCache(context);
+			const { context, diagnostics } = await stagedPostgresRun();
 			const proposal = {
 				generationId: "proposed",
 				metadata: "receipt",
@@ -2064,13 +2224,24 @@ describe("refreshOwnedJellyfinEpisodeCache durable page runner", () => {
 			});
 			if (outcome === "uncertain")
 				durable.readCompleted.mockRejectedValueOnce(new Error("unavailable"));
-			else durable.readCompleted.mockResolvedValueOnce(outcome === "matching" ? 4 : null);
+			else if (outcome === "progress-unavailable") {
+				durable.readCompleted.mockImplementationOnce(async () => {
+					vi.mocked(context.prisma.providerObservationRun.findUnique).mockRejectedValueOnce(
+						new Error("progress unavailable"),
+					);
+					return 4;
+				});
+			} else durable.readCompleted.mockResolvedValueOnce(outcome === "matching" ? 4 : null);
 			const result = await refreshOwnedJellyfinEpisodeCache(context);
 			expect(durable.readCompleted).toHaveBeenCalledWith(
-				state.prisma,
+				context.prisma,
 				expect.objectContaining({ inlineV3: true, proposal }),
 			);
 			expect(result.upserted).toBe(outcome === "matching" ? 4 : 0);
+			if (outcome === "progress-unavailable") expect(result.retryableDependencyFailure).toBe(true);
+			expect(diagnostics().map((line) => line.outcome)).toEqual([
+				outcome === "matching" || outcome === "progress-unavailable" ? "published" : "unconfirmed",
+			]);
 			expect(durable.finalize).toHaveBeenCalledOnce();
 			expect(durable.invalidate).not.toHaveBeenCalled();
 			expect(durable.finishFailure).not.toHaveBeenCalled();
