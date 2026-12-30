@@ -9,48 +9,49 @@
  * - Glassmorphic content cards
  */
 
-import { useState, useEffect, useMemo } from "react";
+import type { CustomQualityConfig, DeploymentPreview, TemplateInstanceOverride } from "@arr/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-	LegacyDialog,
-	LegacyDialogHeader,
-	LegacyDialogTitle,
-	LegacyDialogDescription,
-	LegacyDialogContent,
-	LegacyDialogFooter,
-	LegacyDialogClose,
-} from "../../../components/ui";
-import { Button } from "../../../components/ui";
-import {
 	AlertCircle,
-	CheckCircle2,
-	Server,
-	Layers,
 	AlertTriangle,
-	Rocket,
-	RefreshCw,
 	Bell,
-	Hand,
+	CheckCircle2,
 	ChevronDown,
+	Hand,
+	Layers,
 	Loader2,
+	RefreshCw,
+	Rocket,
+	Server,
 	Sliders,
 } from "lucide-react";
-import {
-	useBulkDeploymentPreviews,
-	useExecuteBulkDeployment,
-} from "../../../hooks/api/useDeploymentPreview";
-import { cn } from "../../../lib/utils";
+import { useMemo, useState } from "react";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
 	DropdownMenuItem,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import {
+	Button,
+	LegacyDialog,
+	LegacyDialogClose,
+	LegacyDialogContent,
+	LegacyDialogDescription,
+	LegacyDialogFooter,
+	LegacyDialogHeader,
+	LegacyDialogTitle,
+} from "../../../components/ui";
+import {
+	useBulkDeploymentPreviews,
+	useExecuteBulkDeployment,
+} from "../../../hooks/api/useDeploymentPreview";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
-import { InstanceQualityOverrideModal } from "./instance-quality-override-modal";
-import type { CustomQualityConfig, DeploymentPreview, TemplateInstanceOverride } from "@arr/shared";
+import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { cn } from "../../../lib/utils";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { DeploymentQualityOrder } from "./deployment-quality-order";
+import { InstanceQualityOverrideModal } from "./instance-quality-override-modal";
 
 type SyncStrategy = "auto" | "manual" | "notify";
 
@@ -161,8 +162,12 @@ const SyncStrategySelector = ({
 	);
 };
 
-export const BulkDeploymentModal = ({
-	open,
+// A new template or a new opening gets new choices. While open, privacy
+// changes and refreshed array references must not reselect deselected targets.
+export const BulkDeploymentModal = (props: BulkDeploymentModalProps) =>
+	props.open ? <OpenBulkDeployment key={props.templateId} {...props} /> : null;
+
+const OpenBulkDeployment = ({
 	onClose,
 	templateId,
 	templateName,
@@ -172,13 +177,17 @@ export const BulkDeploymentModal = ({
 	instanceOverrides,
 	onDeploySuccess,
 }: BulkDeploymentModalProps) => {
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 	const queryClient = useQueryClient();
 	// Track selection state and sync strategies per instance
-	const [selectedInstances, setSelectedInstances] = useState<Set<string>>(new Set());
+	const [selectedInstances, setSelectedInstances] = useState(
+		() => new Set(instances.map((i) => i.instanceId)),
+	);
 	const [syncStrategies, setSyncStrategies] = useState<Record<string, SyncStrategy>>({});
 	// Quality override editor state
 	const [editingQualityOverride, setEditingQualityOverride] = useState<{
+		instanceIndex: number;
 		instanceId: string;
 		instanceLabel: string;
 	} | null>(null);
@@ -188,8 +197,8 @@ export const BulkDeploymentModal = ({
 
 	// Use React Query hook for fetching all previews in parallel
 	const { results: previewResults, isLoading: _isLoadingPreviews } = useBulkDeploymentPreviews(
-		open ? templateId : null, // Only fetch when modal is open
-		open ? allInstanceIds : [], // Only fetch when modal is open
+		templateId,
+		allInstanceIds,
 	);
 
 	// Use React Query mutation for bulk deployment
@@ -224,30 +233,6 @@ export const BulkDeploymentModal = ({
 		});
 	}, [instances, previewResults, selectedInstances, syncStrategies]);
 
-	// Initialize selection state when modal opens
-	useEffect(() => {
-		if (open && instances.length > 0) {
-			// Select all instances by default
-			setSelectedInstances(new Set(instances.map((i) => i.instanceId)));
-			// Initialize sync strategies
-			const strategies: Record<string, SyncStrategy> = {};
-			for (const inst of instances) {
-				strategies[inst.instanceId] = "notify";
-			}
-			setSyncStrategies(strategies);
-		}
-	}, [open, instances]);
-
-	// Reset state when modal closes
-	useEffect(() => {
-		if (!open) {
-			setSelectedInstances(new Set());
-			setSyncStrategies({});
-			bulkDeployMutation.reset();
-		}
-		// eslint-disable-next-line react-hooks/exhaustive-deps -- Intentionally exclude bulkDeployMutation to avoid reset loops
-	}, [open]);
-
 	const toggleInstance = (instanceId: string) => {
 		setSelectedInstances((prev) => {
 			const next = new Set(prev);
@@ -268,13 +253,8 @@ export const BulkDeploymentModal = ({
 	};
 
 	const setAllStrategies = (strategy: SyncStrategy) => {
-		setSyncStrategies((prev) => {
-			const next: Record<string, SyncStrategy> = {};
-			for (const id of Object.keys(prev)) {
-				next[id] = strategy;
-			}
-			return next;
-		});
+		// The map contains only explicit choices. Include rows still on the default.
+		setSyncStrategies(Object.fromEntries(allInstanceIds.map((id) => [id, strategy])));
 	};
 
 	const selectAll = () => {
@@ -346,7 +326,7 @@ export const BulkDeploymentModal = ({
 	const canDeploy = deployableCount > 0 && !previewsLoading;
 
 	return (
-		<LegacyDialog open={open} onOpenChange={onClose} size="xl">
+		<LegacyDialog open onOpenChange={onClose} size="xl">
 			<LegacyDialogClose onClick={onClose} />
 			<LegacyDialogHeader
 				icon={<Layers className="h-6 w-6" style={{ color: themeGradient.from }} />}
@@ -355,7 +335,7 @@ export const BulkDeploymentModal = ({
 					<LegacyDialogTitle>Bulk Deployment</LegacyDialogTitle>
 					<LegacyDialogDescription>
 						Deploy template to multiple instances at once
-						{templateName && ` - Template: "${templateName}"`}
+						{templateName && ` - Template: "${displayTemplate(templateName)}"`}
 					</LegacyDialogDescription>
 				</div>
 			</LegacyDialogHeader>
@@ -410,7 +390,7 @@ export const BulkDeploymentModal = ({
 					</div>
 
 					<div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-						{instancePreviews.map((inst) => (
+						{instancePreviews.map((inst, index) => (
 							<div
 								key={inst.instanceId}
 								className="flex flex-wrap items-center gap-3 p-3 rounded-xl border transition-all duration-200"
@@ -432,7 +412,7 @@ export const BulkDeploymentModal = ({
 								{/* Instance info */}
 								<Server className="h-4 w-4 text-muted-foreground shrink-0" />
 								<span className="text-sm font-medium text-foreground flex-1 min-w-0 truncate">
-									{inst.instanceLabel}
+									{displayInstance(inst.instanceLabel, index)}
 								</span>
 
 								{/* Quality config override indicator/button */}
@@ -441,6 +421,7 @@ export const BulkDeploymentModal = ({
 										type="button"
 										onClick={() =>
 											setEditingQualityOverride({
+												instanceIndex: index,
 												instanceId: inst.instanceId,
 												instanceLabel: inst.instanceLabel,
 											})
@@ -588,7 +569,9 @@ export const BulkDeploymentModal = ({
 								Deployment Failed
 							</p>
 							<p className="text-sm mt-1 opacity-80" style={{ color: SEMANTIC_COLORS.error.text }}>
-								{bulkDeployMutation.error?.message ?? "Failed to execute bulk deployment"}
+								{incognito
+									? "Details hidden in incognito mode."
+									: (bulkDeployMutation.error?.message ?? "Failed to execute bulk deployment")}
 							</p>
 						</div>
 					</div>
@@ -722,6 +705,7 @@ export const BulkDeploymentModal = ({
 					templateName={templateName ?? "Template"}
 					instanceId={editingQualityOverride.instanceId}
 					instanceLabel={editingQualityOverride.instanceLabel}
+					instanceIndex={editingQualityOverride.instanceIndex}
 					serviceType={serviceType}
 					templateDefaultConfig={templateDefaultQualityConfig}
 					onSaved={() => {

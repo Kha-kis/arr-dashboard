@@ -15,9 +15,11 @@ import {
 import { useDeploymentHistoryDetail } from "../../../hooks/api/useDeploymentHistory";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 
 interface DeploymentHistoryDetailsModalProps {
 	historyId: string;
+	deploymentNumber?: number;
 	onClose: () => void;
 	onUndeploy?: (historyId: string) => void;
 }
@@ -45,9 +47,11 @@ function getAppliedConfigGroup(config: AppliedConfig): AppliedConfigGroupKey {
 
 export function DeploymentHistoryDetailsModal({
 	historyId,
+	deploymentNumber,
 	onClose,
 	onUndeploy,
 }: DeploymentHistoryDetailsModalProps) {
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 	const { data, isLoading, error } = useDeploymentHistoryDetail(historyId);
 	const appliedConfigGroups = APPLIED_CONFIG_GROUPS.map((group) => ({
@@ -64,7 +68,11 @@ export function DeploymentHistoryDetailsModal({
 			>
 				<div>
 					<LegacyDialogTitle>Deployment Details</LegacyDialogTitle>
-					<LegacyDialogDescription>View details of this deployment</LegacyDialogDescription>
+					<LegacyDialogDescription>
+						{incognito && deploymentNumber !== undefined
+							? `Deployment ${deploymentNumber}`
+							: "View details of this deployment"}
+					</LegacyDialogDescription>
 				</div>
 			</LegacyDialogHeader>
 
@@ -102,7 +110,9 @@ export function DeploymentHistoryDetailsModal({
 								<p className="text-sm font-medium text-foreground">
 									Failed to load deployment details
 								</p>
-								<p className="text-sm text-muted-foreground mt-1">{error.message}</p>
+								<p className="text-sm text-muted-foreground mt-1">
+									{incognito ? "Details hidden in incognito mode." : error.message}
+								</p>
 							</div>
 						</div>
 					</div>
@@ -123,7 +133,10 @@ export function DeploymentHistoryDetailsModal({
 									value={data.data.duration ? `${data.data.duration} seconds` : "N/A"}
 								/>
 								<InfoField label="Status" value={data.data.status} />
-								<InfoField label="Deployed By" value={data.data.deployedBy} />
+								<InfoField
+									label="Deployed By"
+									value={incognito ? "Operator" : data.data.deployedBy}
+								/>
 								{data.data.rolledBack && (
 									<InfoField
 										label="Rolled Back"
@@ -143,15 +156,15 @@ export function DeploymentHistoryDetailsModal({
 							<div className="grid grid-cols-2 gap-4">
 								{data.data.instance && (
 									<>
-										<InfoField label="Instance" value={data.data.instance.label} />
+										<InfoField label="Instance" value={displayInstance(data.data.instance.label)} />
 										<InfoField label="Instance Service" value={data.data.instance.service} />
 									</>
 								)}
 								{data.data.template && (
 									<>
-										<InfoField label="Template" value={data.data.template.name} />
+										<InfoField label="Template" value={displayTemplate(data.data.template.name)} />
 										<InfoField label="Template Type" value={data.data.template.serviceType} />
-										{data.data.template.description && (
+										{!incognito && data.data.template.description && (
 											<div className="col-span-2">
 												<InfoField label="Description" value={data.data.template.description} />
 											</div>
@@ -206,6 +219,7 @@ export function DeploymentHistoryDetailsModal({
 										key={group.key}
 										label={group.label}
 										configs={group.configs}
+										incognito={incognito}
 									/>
 								),
 						)}
@@ -223,7 +237,7 @@ export function DeploymentHistoryDetailsModal({
 										border: `1px solid ${SEMANTIC_COLORS.error.border}`,
 									}}
 								>
-									{data.data.failedConfigs.map((config) => (
+									{data.data.failedConfigs.map((config, index) => (
 										<div
 											key={`${config.name}-${config.error ?? "unknown"}`}
 											className="px-3 py-2 text-sm"
@@ -237,7 +251,7 @@ export function DeploymentHistoryDetailsModal({
 													style={{ color: SEMANTIC_COLORS.error.from }}
 												/>
 												<span className="font-medium" style={{ color: SEMANTIC_COLORS.error.text }}>
-													{config.name}
+													{incognito ? `Configuration ${index + 1}` : config.name}
 												</span>
 											</div>
 											{config.error && (
@@ -245,7 +259,7 @@ export function DeploymentHistoryDetailsModal({
 													className="text-xs mt-1 ml-5.5"
 													style={{ color: SEMANTIC_COLORS.error.from }}
 												>
-													{config.error}
+													{incognito ? "Details hidden in incognito mode." : config.error}
 												</div>
 											)}
 										</div>
@@ -274,7 +288,7 @@ export function DeploymentHistoryDetailsModal({
 											className="text-xs whitespace-pre-wrap font-mono mt-2"
 											style={{ color: SEMANTIC_COLORS.error.from }}
 										>
-											{data.data.errors}
+											{incognito ? "Details hidden in incognito mode." : data.data.errors}
 										</pre>
 									</div>
 								</div>
@@ -301,7 +315,7 @@ export function DeploymentHistoryDetailsModal({
 											className="text-xs whitespace-pre-wrap font-mono mt-2"
 											style={{ color: SEMANTIC_COLORS.warning.from }}
 										>
-											{data.data.warnings}
+											{incognito ? "Details hidden in incognito mode." : data.data.warnings}
 										</pre>
 									</div>
 								</div>
@@ -356,7 +370,15 @@ function InfoField({ label, value }: { label: string; value: string }) {
 	);
 }
 
-function AppliedConfigSection({ label, configs }: { label: string; configs: AppliedConfig[] }) {
+function AppliedConfigSection({
+	label,
+	configs,
+	incognito,
+}: {
+	label: string;
+	configs: AppliedConfig[];
+	incognito: boolean;
+}) {
 	return (
 		<div className="space-y-3">
 			<h3 className="text-sm font-medium text-foreground">
@@ -369,7 +391,7 @@ function AppliedConfigSection({ label, configs }: { label: string; configs: Appl
 					border: `1px solid ${SEMANTIC_COLORS.success.border}`,
 				}}
 			>
-				{configs.map((config) => (
+				{configs.map((config, index) => (
 					<div
 						key={`${config.name}-${config.action}`}
 						className="px-3 py-2 text-sm flex items-center justify-between"
@@ -382,7 +404,9 @@ function AppliedConfigSection({ label, configs }: { label: string; configs: Appl
 								className="h-3.5 w-3.5"
 								style={{ color: SEMANTIC_COLORS.success.from }}
 							/>
-							<span className="text-foreground">{config.name}</span>
+							<span className="text-foreground">
+								{incognito ? `Configuration ${index + 1}` : config.name}
+							</span>
 						</div>
 						<span
 							className="px-2 py-0.5 rounded-full text-xs font-medium capitalize"

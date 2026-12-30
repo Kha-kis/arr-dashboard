@@ -24,6 +24,7 @@ import { useServicesQuery } from "../../../hooks/api/useServicesQuery";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { ApiError } from "../../../lib/api-client/base";
 import { getServiceGradient, SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SyncStrategyControl } from "./sync-strategy-control";
 
 // ============================================================================
@@ -65,6 +66,7 @@ function ErrorBanner({ message }: { message: string }) {
 // ============================================================================
 
 export function QualitySizeManager() {
+	const { displayInstance } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 	const { data: services, isLoading: servicesLoading, error: servicesError } = useServicesQuery();
 
@@ -105,6 +107,9 @@ export function QualitySizeManager() {
 	// Filtered instances: only Radarr and Sonarr
 	const arrInstances =
 		services?.filter((s) => (s.service === "radarr" || s.service === "sonarr") && s.enabled) ?? [];
+	const selectedLabel = selectedInstance
+		? displayInstance(selectedInstance.label, arrInstances.indexOf(selectedInstance))
+		: undefined;
 
 	// Current mapping for the selected instance (independent of preset selection)
 	const existingMapping = mappingData?.mapping ?? null;
@@ -226,7 +231,9 @@ export function QualitySizeManager() {
 										/>
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-2">
-												<span className="text-sm font-medium truncate">{instance.label}</span>
+												<span className="text-sm font-medium truncate">
+													{displayInstance(instance.label, index)}
+												</span>
 												<ServiceBadge service={instance.service} />
 											</div>
 										</div>
@@ -348,8 +355,8 @@ export function QualitySizeManager() {
 								<p className="text-sm font-medium">Reset to Factory Defaults</p>
 								<p className="text-sm text-muted-foreground mt-1">
 									This will restore all quality size definitions on{" "}
-									<span className="font-medium text-foreground">{selectedInstance?.label}</span> to
-									the original values set by{" "}
+									<span className="font-medium text-foreground">{selectedLabel}</span> to the
+									original values set by{" "}
 									{selectedInstance?.service === "sonarr" ? "Sonarr" : "Radarr"}. Any previously
 									applied TRaSH preset will be removed.
 								</p>
@@ -371,7 +378,7 @@ export function QualitySizeManager() {
 								Resetting...
 							</span>
 						) : (
-							`Reset ${selectedInstance?.label ?? "Instance"} to Defaults`
+							`Reset ${selectedLabel ?? "Instance"} to Defaults`
 						)}
 					</button>
 					{applyMutation.isError && (
@@ -573,7 +580,7 @@ export function QualitySizeManager() {
 											Applying...
 										</span>
 									) : (
-										`Apply to ${selectedInstance?.label ?? "Instance"}`
+										`Apply to ${selectedLabel ?? "Instance"}`
 									)}
 								</button>
 								{previewData.summary.changed === 0 && previewData.summary.matched > 0 && (

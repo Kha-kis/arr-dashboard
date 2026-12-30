@@ -20,6 +20,7 @@ import {
 } from "../../../hooks/api/useInstanceOverrides";
 import { getErrorMessage } from "../../../lib/error-utils";
 import { cn } from "../../../lib/utils";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 
 interface CustomFormatOverrideRow {
 	trashId: string;
@@ -36,6 +37,7 @@ interface InstanceOverrideEditorProps {
 	templateName?: string;
 	instanceId: string | null;
 	instanceLabel?: string;
+	instanceIndex?: number;
 	customFormats: Array<{
 		trashId: string;
 		name: string;
@@ -51,8 +53,10 @@ export const InstanceOverrideEditor = ({
 	templateName,
 	instanceId,
 	instanceLabel,
+	instanceIndex,
 	customFormats,
 }: InstanceOverrideEditorProps) => {
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
 	const { data, isLoading, error, refetch } = useInstanceOverrides(templateId, instanceId);
 	const updateMutation = useUpdateInstanceOverrides();
 	const deleteMutation = useDeleteInstanceOverrides();
@@ -229,8 +233,8 @@ export const InstanceOverrideEditor = ({
 				</LegacyDialogTitle>
 				<LegacyDialogDescription>
 					Customize Custom Format scores and enable/disable CFs for this instance
-					{templateName && ` - Template: "${templateName}"`}
-					{instanceLabel && ` → Instance: "${instanceLabel}"`}
+					{templateName && ` - Template: "${displayTemplate(templateName)}"`}
+					{instanceLabel && ` → Instance: "${displayInstance(instanceLabel, instanceIndex)}"`}
 				</LegacyDialogDescription>
 			</LegacyDialogHeader>
 
@@ -255,7 +259,9 @@ export const InstanceOverrideEditor = ({
 									Failed to load instance overrides
 								</p>
 								<p className="text-sm text-muted-foreground mt-1">
-									{getErrorMessage(error, "Please try again")}
+									{incognito
+										? "Details hidden in incognito mode."
+										: getErrorMessage(error, "Please try again")}
 								</p>
 							</div>
 						</div>

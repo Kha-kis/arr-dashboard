@@ -24,11 +24,7 @@ import {
 } from "../../../components/layout/premium-components";
 import { usePulseQuery } from "../../../hooks/api/usePulse";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
-import {
-	anonymizeHealthMessage,
-	anonymizePulseText,
-	useIncognitoMode,
-} from "../../../lib/incognito";
+import { anonymizePulseItemContent, useIncognitoMode } from "../../../lib/incognito";
 import { POLLING_STATS } from "../../../lib/polling-intervals";
 import { getServiceGradient, SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { cn } from "../../../lib/utils";
@@ -100,10 +96,7 @@ function PulseItemRow({
 }) {
 	const serviceGradient = getServiceGradient(item.source);
 	const CategoryIcon = CATEGORY_ICONS[item.category] ?? Activity;
-	// Pass `item.source` so system-sourced titles (scheduler jobs, cache health)
-	// aren't mis-anonymized as ARR instance labels by the " is "-split branch.
-	const title = incognito ? anonymizePulseText(item.title, item.source) : item.title;
-	const detail = incognito && item.detail ? anonymizeHealthMessage(item.detail) : item.detail;
+	const { title, detail } = incognito ? anonymizePulseItemContent(item) : item;
 	const formattedTimestamp = formatPulseTimestamp(item.timestamp);
 
 	return (
@@ -142,7 +135,9 @@ function PulseItemRow({
 				</p>
 			</div>
 
-			{item.action && <PulseActionButton signalId={item.id} action={item.action} />}
+			{item.action && (
+				<PulseActionButton signalId={item.id} action={item.action} incognito={incognito} />
+			)}
 
 			{/*
 			 * Suppress tautological self-links. Some collectors (e.g.
@@ -257,7 +252,7 @@ function PulseSummary({
 	if (total === 0) return null;
 
 	return (
-		<div className="flex items-center gap-2">
+		<div className="flex flex-wrap items-center gap-2">
 			{critical > 0 && (
 				<span
 					className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
@@ -379,10 +374,10 @@ export const PulseClient: React.FC = () => {
 	return (
 		<div className="space-y-6">
 			{/* Page header */}
-			<div className="flex items-center justify-between">
+			<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 				<div className="flex items-center gap-3">
 					<div
-						className="flex h-10 w-10 items-center justify-center rounded-xl"
+						className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
 						style={{
 							background: `linear-gradient(135deg, ${themeGradient.from}, ${themeGradient.to})`,
 						}}

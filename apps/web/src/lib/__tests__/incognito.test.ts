@@ -15,7 +15,12 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { anonymizeCleanupError, anonymizeHealthMessage, anonymizePulseText } from "../incognito";
+import {
+	anonymizeCleanupError,
+	anonymizeHealthMessage,
+	anonymizePulseItemContent,
+	anonymizePulseText,
+} from "../incognito";
 
 describe("anonymizePulseText — source-aware masking", () => {
 	it("leaves system-sourced titles un-split (no instance-label substitution)", () => {
@@ -118,5 +123,47 @@ describe("anonymizeCleanupError — persisted retry failures", () => {
 		expect(out).not.toContain("secret.internal");
 		expect(out).not.toContain("192.168.1.42");
 		expect(out).not.toContain("fd00::42");
+	});
+});
+
+describe("anonymizePulseItemContent", () => {
+	it.each([
+		["queue-failed-a-9", "Vault: Copper Harbor… (failed)", "failed"],
+		["queue-stuck-b-7", "Vault: D (warning)", "warning"],
+		["queue-stuck-a-3", "Vault unexpected format", "warning"],
+	])("never copies provider text from %s", (id, title, state) => {
+		const masked = anonymizePulseItemContent({
+			id,
+			source: "radarr",
+			title,
+			detail: "Copper Harbor remake, D release\nhttps://internal.test/Vault",
+		});
+		expect(masked.title.endsWith(`(${state})`)).toBe(true);
+		expect(JSON.stringify(masked)).not.toMatch(/Copper|Vault|internal\.test|D release|unexpected/);
+	});
+	it("protects retry rows even if the collector changes its ID format", () => {
+		const masked = anonymizePulseItemContent({
+			id: "new-format",
+			source: "sonarr",
+			title: "Hidden film",
+			detail: "Hidden path",
+			action: { kind: "queue.retry" },
+		});
+		expect(JSON.stringify(masked)).not.toMatch(/Hidden/);
+	});
+	it("keeps the overflow count without retaining the label", () => {
+		const masked = anonymizePulseItemContent({
+			id: "queue-overflow-1",
+			source: "radarr",
+			title: "Vault: North: +12 more failed items",
+		});
+		expect(masked.title).toBe("Radarr 4K: +12 more failed items");
+	});
+	it("preserves non-queue health masking", () => {
+		const title = "Library Sync is unavailable";
+		const detail = "Try https://private.test";
+		expect(anonymizePulseItemContent({ id: "scheduler", source: "system", title, detail })).toEqual(
+			{ title: anonymizePulseText(title, "system"), detail: anonymizeHealthMessage(detail) },
+		);
 	});
 });

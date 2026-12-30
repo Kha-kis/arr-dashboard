@@ -265,6 +265,140 @@ describe("LibraryCleanupClient", () => {
 		setupDefaultMocks();
 	});
 
+	describe("cleanup rule evidence privacy", () => {
+		const name = "Private viewer's retention rule";
+		const reason = "Watched by Jellyfin user(s): private-viewer";
+		function togglePrivacy(enabled: boolean) {
+			localStorage.setItem("arr-dashboard-incognito-mode", String(enabled));
+			fireEvent(window, new Event("incognito-mode-changed"));
+		}
+
+		it("hides matched and skipped names and reasons as an open explanation changes mode", async () => {
+			mockUseCleanupPreview.mockReturnValue(
+				defaultMutation({
+					data: {
+						totalEvaluated: 1,
+						totalFlagged: 1,
+						items: [
+							{
+								instanceId: "radarr-1",
+								instanceLabel: "Media",
+								arrItemId: 101,
+								itemType: "movie",
+								title: "Movie",
+								matchedRuleName: name,
+								reason,
+								action: "delete",
+								sizeOnDisk: "1000",
+								year: 2024,
+								rating: 8,
+								quiStatus: "no_signal",
+							},
+						],
+					},
+				}),
+			);
+			mockUseCleanupExplain.mockReturnValue(
+				defaultMutation({
+					data: {
+						item: { targetScope: "series" },
+						results: [
+							{ ruleId: "a", ruleName: name, matched: true, reason },
+							{
+								ruleId: "b",
+								ruleName: "Hidden skipped rule",
+								matched: false,
+								filteredBy: "evidence_unavailable",
+								retentionMode: true,
+							},
+						],
+					},
+				}),
+			);
+			render(<LibraryCleanupClient />, { wrapper: createWrapper() });
+			fireEvent.click(screen.getByTitle("Explain why this item was flagged"));
+			const dialog = within(await screen.findByRole("dialog"));
+			expect(dialog.getByText("Hidden skipped rule")).toBeInTheDocument();
+			expect(dialog.getByText(reason)).toBeInTheDocument();
+			togglePrivacy(true);
+			expect(screen.getByRole("dialog")).not.toHaveTextContent(
+				/Private viewer|private-viewer|Hidden skipped/,
+			);
+			expect(dialog.getByText("Protected: evidence unavailable")).toBeInTheDocument();
+			expect(dialog.getByText("Matched")).toBeInTheDocument();
+			expect(dialog.getByText("Cleanup rule 1")).toBeInTheDocument();
+			expect(dialog.getByText("Cleanup rule 2")).toBeInTheDocument();
+			togglePrivacy(false);
+			expect(dialog.getByText(reason)).toBeInTheDocument();
+		});
+
+		it("hides the viewer and rule name in expanded cleanup run details", async () => {
+			localStorage.setItem("arr-dashboard-incognito-mode", "true");
+			mockUseCleanupLogs.mockReturnValue({
+				data: {
+					total: 1,
+					pageSize: 20,
+					items: [
+						{
+							id: "run-1",
+							status: "success",
+							isDryRun: true,
+							startedAt: "2026-08-03T12:00:00.000Z",
+							durationMs: 1999,
+							itemsEvaluated: 1,
+							itemsFlagged: 1,
+							itemsRemoved: 0,
+							itemsUnmonitored: 0,
+							itemsFilesDeleted: 0,
+							details: [{ title: "Private movie", rule: name, reason, action: "unmonitor" }],
+						},
+					],
+				},
+				isLoading: false,
+				isError: false,
+				refetch: vi.fn(),
+			});
+			render(<LibraryCleanupClient />, { wrapper: createWrapper() });
+			fireEvent.click(screen.getByText("Activity Log"));
+			fireEvent.click(await screen.findByRole("button", { name: /dry run/i }));
+			expect(await screen.findByText("unmonitor")).toBeInTheDocument();
+			expect(document.body).not.toHaveTextContent(/Private movie|Private viewer|private-viewer/);
+			expect(screen.getByText("Details hidden in Incognito")).toBeInTheDocument();
+			togglePrivacy(false);
+			expect(screen.getByText(reason)).toBeInTheDocument();
+			expect(screen.getByText(name)).toBeInTheDocument();
+		});
+
+		it("hides historical rule names without dropping the match count in Statistics", async () => {
+			localStorage.setItem("arr-dashboard-incognito-mode", "true");
+			mockUseCleanupStatistics.mockReturnValue({
+				data: {
+					totalRuns: 1,
+					successfulRuns: 1,
+					partialRuns: 0,
+					failedRuns: 0,
+					totalItemsEvaluated: 5,
+					totalItemsFlagged: 3,
+					totalItemsRemoved: 0,
+					totalItemsUnmonitored: 0,
+					totalFilesDeleted: 0,
+					ruleEffectiveness: [{ ruleId: "a", ruleName: name, matchCount: 3 }],
+					approvalFunnel: { pending: 0, approved: 0, rejected: 0, expired: 0 },
+				},
+				isLoading: false,
+				isError: false,
+				refetch: vi.fn(),
+			});
+			render(<LibraryCleanupClient />, { wrapper: createWrapper() });
+			fireEvent.click(screen.getByText("Statistics"));
+			expect(await screen.findByText("3 matches")).toBeInTheDocument();
+			expect(screen.getByText("Cleanup rule 1")).toBeInTheDocument();
+			expect(screen.queryByText(name)).not.toBeInTheDocument();
+			togglePrivacy(false);
+			expect(screen.getByText(name)).toBeInTheDocument();
+		});
+	});
+
 	it("shows which destructive rules request a media-server scan", () => {
 		const config = makeConfig();
 		config.rules[0]!.scanMediaServerAfterDelete = true;

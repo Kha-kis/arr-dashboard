@@ -4312,9 +4312,9 @@ function ParamsFields(props: ParamsFieldsProps) {
 							<option value="excludes_all">Not watched by any of</option>
 						</select>
 					</label>
-					<MultiSelectField
-						label="Jellyfin Users"
-						options={fieldOptions?.jellyfinUsers ?? []}
+					<WatchedByUsersField
+						provider="Jellyfin"
+						fieldOptions={fieldOptions}
 						selected={selectedJellyfinUsers}
 						onChange={setSelectedJellyfinUsers}
 						loading={fieldOptionsLoading}

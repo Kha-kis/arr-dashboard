@@ -4,7 +4,6 @@ import type { CustomQualityConfig } from "@arr/shared";
 import { AlertCircle, Check, Info, Loader2, RotateCcw, Save, Server, Sliders } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../../components/ui";
-import { useUpdateInstanceOverrides } from "../../../hooks/api/useInstanceOverrides";
 import {
 	Dialog,
 	DialogContent,
@@ -13,12 +12,14 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "../../../components/ui/dialog";
+import { useUpdateInstanceOverrides } from "../../../hooks/api/useInstanceOverrides";
 import {
 	type GetInstanceOverridesResponse,
 	getInstanceOverrides,
 } from "../../../lib/api-client/trash-guides";
 import { getErrorMessage } from "../../../lib/error-utils";
 import { cn } from "../../../lib/utils";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { QualityGroupEditor } from "./quality-group-editor";
 
 interface InstanceQualityOverrideModalProps {
@@ -28,6 +29,7 @@ interface InstanceQualityOverrideModalProps {
 	templateName: string;
 	instanceId: string;
 	instanceLabel: string;
+	instanceIndex?: number;
 	serviceType: "RADARR" | "SONARR";
 	/** The template's default quality config (used as starting point) */
 	templateDefaultConfig?: CustomQualityConfig;
@@ -54,10 +56,12 @@ const ScopedQualityOverrideModal = ({
 	templateName,
 	instanceId,
 	instanceLabel,
+	instanceIndex,
 	serviceType,
 	templateDefaultConfig,
 	onSaved,
 }: InstanceQualityOverrideModalProps) => {
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
 	const [config, setConfig] = useState<CustomQualityConfig>({
 		useCustomQualities: false,
 		items: [],
@@ -254,12 +258,15 @@ const ScopedQualityOverrideModal = ({
 				<DialogHeader>
 					<DialogTitle className="flex items-center gap-2">
 						<Server className="h-5 w-5 text-purple-500" />
-						Quality Settings for {instanceLabel}
+						Quality Settings for {displayInstance(instanceLabel, instanceIndex)}
 					</DialogTitle>
 					<DialogDescription>
 						Customize quality settings for{" "}
-						<strong className="text-foreground">{instanceLabel}</strong> only. Other instances using
-						&ldquo;{templateName}&rdquo; will not be affected.
+						<strong className="text-foreground">
+							{displayInstance(instanceLabel, instanceIndex)}
+						</strong>{" "}
+						only. Other instances using &ldquo;{displayTemplate(templateName)}&rdquo; will not be
+						affected.
 					</DialogDescription>
 				</DialogHeader>
 
@@ -279,7 +286,15 @@ const ScopedQualityOverrideModal = ({
 					{error && (
 						<div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/5 p-4 text-red-600 dark:text-red-400">
 							<AlertCircle className="h-5 w-5 shrink-0" />
-							<span className="text-sm">{error}</span>
+							<span className="text-sm">
+								{!incognito
+									? error
+									: awaitingReadback
+										? confirmError
+										: initialReadConfirmed
+											? "Update unconfirmed. Check the current settings before saving again."
+											: "Current quality settings are unknown. Retry loading before editing."}
+							</span>
 						</div>
 					)}
 
@@ -392,7 +407,7 @@ const ScopedQualityOverrideModal = ({
 												</span>
 											</div>
 											<p className="text-xs text-muted-foreground pl-7">
-												Different settings just for {instanceLabel}.
+												Different settings just for {displayInstance(instanceLabel, instanceIndex)}.
 											</p>
 										</button>
 									</div>

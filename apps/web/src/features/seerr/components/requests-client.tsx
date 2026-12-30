@@ -251,7 +251,7 @@ export const RequestsClient = () => {
 				gradientTitle
 				description="Manage media requests, user quotas, and notifications from your Seerr instance"
 				actions={
-					<div className="flex items-center gap-3">
+					<div className="flex min-w-0 max-w-full flex-wrap items-center gap-3 sm:justify-end">
 						{seerrStatus && (
 							<div className="hidden sm:flex items-center gap-2 rounded-lg border border-border/30 bg-muted/10 px-3 py-1.5 text-xs text-muted-foreground">
 								<span>v{seerrStatus.version}</span>

@@ -35,7 +35,7 @@ import {
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import type { ConflictResolution, DeploymentAction } from "../../../lib/api-client/trash-guides";
 import { getErrorMessage } from "../../../lib/error-utils";
-import { getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { DeploymentQualityOrder } from "./deployment-quality-order";
 import { InstanceOverrideEditor } from "./instance-override-editor";
@@ -47,6 +47,7 @@ interface DeploymentPreviewModalProps {
 	templateName?: string;
 	instanceId: string | null;
 	instanceLabel?: string;
+	instanceIndex?: number;
 	onDeploySuccess?: () => void;
 }
 
@@ -57,10 +58,11 @@ export const DeploymentPreviewModal = ({
 	templateName,
 	instanceId,
 	instanceLabel,
+	instanceIndex,
 	onDeploySuccess,
 }: DeploymentPreviewModalProps) => {
 	const { gradient: themeGradient } = useThemeGradient();
-	const [incognitoMode] = useIncognitoMode();
+	const { incognito: incognitoMode, displayInstance } = useDeploymentLabels();
 	const displayTemplateName = incognitoMode ? "TRaSH template" : templateName;
 	const { data, isLoading, isFetching, error } = useDeploymentPreview(templateId, instanceId);
 	const [expandedConflicts, setExpandedConflicts] = useState<Set<string>>(new Set());
@@ -320,7 +322,7 @@ export const DeploymentPreviewModal = ({
 									<h3 className="text-sm font-medium text-foreground">Target Instance</h3>
 									<p className="text-xs text-muted-foreground">
 										{incognitoMode
-											? getLinuxInstanceName(data.data.instanceLabel)
+											? displayInstance(instanceLabel ?? data.data.instanceLabel, instanceIndex)
 											: data.data.instanceLabel}{" "}
 										({data.data.instanceServiceType})
 									</p>
@@ -912,6 +914,7 @@ export const DeploymentPreviewModal = ({
 					templateName={templateName}
 					instanceId={instanceId}
 					instanceLabel={instanceLabel}
+					instanceIndex={instanceIndex}
 					customFormats={data.data.customFormats.map((cf) => ({
 						trashId: cf.trashId,
 						name: cf.name,

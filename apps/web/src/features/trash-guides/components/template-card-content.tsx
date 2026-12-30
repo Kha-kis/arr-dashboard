@@ -19,8 +19,8 @@ interface TemplateCardContentProps {
 	themeGradient: { from: string; to: string; glow: string };
 	templateUpdate: TemplateUpdateInfo | undefined;
 	onEdit: () => void;
-	onDeploy: (instanceId: string, instanceLabel: string) => void;
-	onUnlinkInstance: (instanceId: string, instanceName: string) => void;
+	onDeploy: (instanceId: string, instanceLabel: string, instanceIndex: number) => void;
+	onUnlinkInstance: (instanceId: string, instanceName: string, instanceIndex: number) => void;
 	onOpenInstanceSelector: () => void;
 	onOpenDuplicate: () => void;
 	onOpenExport: () => void;

@@ -13,10 +13,10 @@
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { IncognitoProvider } from "../../../contexts/IncognitoContext";
+import { IncognitoProvider, useIncognitoMode } from "../../../contexts/IncognitoContext";
 import { jellyfinKeys, plexKeys, tautulliKeys } from "../../../lib/query-keys";
 
 const INCOGNITO_STORAGE_KEY = "arr-dashboard-incognito-mode";
@@ -29,11 +29,11 @@ vi.mock(import("../../../lib/api-client/pulse"), async (importOriginal) => ({
 }));
 
 // Capture toast calls so we can assert exact text without a real DOM toast.
-const toastErrorCalls: string[] = [];
+const toastErrorCalls: ReactNode[] = [];
 const toastSuccessCalls: string[] = [];
 vi.mock("sonner", () => ({
 	toast: {
-		error: (msg: string) => {
+		error: (msg: ReactNode) => {
 			toastErrorCalls.push(msg);
 		},
 		success: (msg: string) => {
@@ -51,6 +51,18 @@ function wrapper({ children }: { children: ReactNode }) {
 		<QueryClientProvider client={queryClient}>
 			<IncognitoProvider>{children}</IncognitoProvider>
 		</QueryClientProvider>
+	);
+}
+
+function Notice() {
+	const [masked, setMasked] = useIncognitoMode();
+	return (
+		<>
+			<button type="button" onClick={() => setMasked(!masked)}>
+				Privacy
+			</button>
+			{toastErrorCalls[0]}
+		</>
 	);
 }
 
@@ -89,6 +101,31 @@ async function fireMutationWithError(message: string): Promise<void> {
 }
 
 describe("usePulseActionMutation — incognito-mode error toast sanitization", () => {
+	it("hides a late queue error and unmasks its original message without submitting again", async () => {
+		const raw = "Distant Harbor S01E03 could not be retried on Home TV";
+		const action = {
+			kind: "queue.retry" as const,
+			target: { instanceId: "a", queueItemId: "3", service: "sonarr" as const },
+			label: "Retry",
+			destructive: false,
+		};
+		mockDispatchPulseAction.mockRejectedValue(new Error(raw));
+		const { result } = renderHook(() => usePulseActionMutation(), { wrapper });
+		await act(async () => {
+			result.current.mutate({ signalId: "sig", action });
+		});
+		await waitFor(() => expect(toastErrorCalls).toHaveLength(1));
+		localStorage.setItem(INCOGNITO_STORAGE_KEY, "true");
+		const { container } = render(<Notice />, { wrapper });
+		expect(container.innerHTML).not.toMatch(/Distant Harbor|Home TV/);
+		expect(container.textContent).toContain("Check the queue");
+		fireEvent.click(screen.getByRole("button", { name: "Privacy" }));
+		expect(container.textContent).toContain(raw);
+		fireEvent.click(screen.getByRole("button", { name: "Privacy" }));
+		expect(container.innerHTML).not.toContain(raw);
+		expect(mockDispatchPulseAction).toHaveBeenCalledExactlyOnceWith("sig", action);
+	});
+
 	it("strips IPv4 + port from a backend ECONNREFUSED message in incognito mode", async () => {
 		localStorage.setItem(INCOGNITO_STORAGE_KEY, "true");
 		await fireMutationWithError("ECONNREFUSED 192.168.1.50:32400");

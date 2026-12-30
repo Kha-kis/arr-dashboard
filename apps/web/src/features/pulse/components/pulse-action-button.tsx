@@ -4,10 +4,9 @@
  * PulseActionButton
  *
  * Thin button rendered inside a Pulse row when `item.action` is present.
- * Single-tap, non-destructive only — PR 2 of Actionability V1 ships only
- * `scheduler.enable`, which is idempotent and low-risk (worst case: 409
- * "already running"). Destructive variants + two-tap confirm are out of
- * scope until a destructive action lands.
+ * A queue retry can remove a download. Masked names can collide, so require
+ * a visible target for that action. Keep the mutation mounted while toggling
+ * privacy to preserve the in-flight guard.
  *
  * The button shows a spinner while the mutation is in flight and is
  * disabled during that window so a double-click can't queue two requests
@@ -21,19 +20,26 @@ import { usePulseActionMutation } from "../../../hooks/api/usePulse";
 export interface PulseActionButtonProps {
 	signalId: string;
 	action: PulseAction;
+	incognito: boolean;
 	/** Optional extra class for the caller to position the button in its row. */
 	className?: string;
 }
 
-export function PulseActionButton({ signalId, action, className }: PulseActionButtonProps) {
+export function PulseActionButton({
+	signalId,
+	action,
+	className,
+	incognito,
+}: PulseActionButtonProps) {
 	const mutation = usePulseActionMutation();
 	const { isPending, refreshRequested } = mutation;
+	const hiddenTarget = incognito && action.kind === "queue.retry";
 
 	return (
 		<button
 			type="button"
 			onClick={() => mutation.mutate({ signalId, action })}
-			disabled={isPending || refreshRequested}
+			disabled={isPending || refreshRequested || hiddenTarget}
 			aria-busy={isPending}
 			className={[
 				"inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium",
@@ -44,7 +50,11 @@ export function PulseActionButton({ signalId, action, className }: PulseActionBu
 			].join(" ")}
 		>
 			{isPending ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : null}
-			{refreshRequested ? "Refresh requested" : action.label}
+			{refreshRequested
+				? "Refresh requested"
+				: hiddenTarget
+					? "Show real data to retry"
+					: action.label}
 		</button>
 	);
 }

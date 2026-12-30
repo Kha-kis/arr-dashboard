@@ -1,5 +1,6 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { privateNotice } from "../../components/ui/private-notice";
 import {
 	type BulkUpdateSyncStrategyPayload,
 	type BulkUpdateSyncStrategyResponse,
@@ -162,7 +163,7 @@ export function useUpdateSyncStrategy() {
 		},
 		onError: (error) => {
 			toast.error("Failed to update sync strategy", {
-				description: error.message,
+				description: privateNotice(error.message),
 			});
 		},
 	});
@@ -188,7 +189,7 @@ export function useBulkUpdateSyncStrategy() {
 		},
 		onError: (error) => {
 			toast.error("Failed to update sync strategy", {
-				description: error.message,
+				description: privateNotice(error.message),
 			});
 		},
 	});
@@ -205,7 +206,7 @@ export function useUnlinkTemplateFromInstance() {
 		onSuccess: (data) => {
 			// Show success toast
 			toast.success("Template unlinked", {
-				description: data.message,
+				description: privateNotice(data.message),
 			});
 
 			// Invalidate templates list
@@ -223,7 +224,7 @@ export function useUnlinkTemplateFromInstance() {
 		},
 		onError: (error) => {
 			toast.error("Failed to unlink template from instance", {
-				description: error.message,
+				description: privateNotice(error.message),
 			});
 		},
 	});

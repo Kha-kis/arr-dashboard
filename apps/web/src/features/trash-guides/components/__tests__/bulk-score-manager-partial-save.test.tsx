@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { IncognitoProvider } from "../../../../contexts/IncognitoContext";
 
 const hookMocks = vi.hoisted(() => ({
 	bulkScoresLoaded: vi.fn(),
@@ -122,7 +123,11 @@ function renderWithQueryClient(children: ReactNode) {
 	const queryClient = new QueryClient({
 		defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
 	});
-	return render(<QueryClientProvider client={queryClient}>{children}</QueryClientProvider>);
+	return render(
+		<QueryClientProvider client={queryClient}>
+			<IncognitoProvider>{children}</IncognitoProvider>
+		</QueryClientProvider>,
+	);
 }
 
 function createDeferred<T>() {

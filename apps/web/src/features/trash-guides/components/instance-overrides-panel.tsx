@@ -16,6 +16,7 @@ import {
 import { useMemo, useState } from "react";
 import { Button } from "../../../components/ui";
 import { cn } from "../../../lib/utils";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { getEffectiveQualityConfig } from "../lib/quality-config-utils";
 import { InstanceQualityOverrideModal } from "./instance-quality-override-modal";
 
@@ -68,8 +69,11 @@ const ScopedInstanceOverridesPanel = ({
 	instances,
 	onOverrideChanged,
 }: InstanceOverridesPanelProps) => {
+	const { displayInstance } = useDeploymentLabels();
 	const [isExpanded, setIsExpanded] = useState(false);
-	const [editingInstance, setEditingInstance] = useState<ServiceInstance | null>(null);
+	const [editingInstance, setEditingInstance] = useState<
+		(ServiceInstance & { instanceIndex: number }) | null
+	>(null);
 	const [confirmedOverrides, setConfirmedOverrides] = useState<
 		Record<string, TemplateInstanceOverride>
 	>({});
@@ -201,7 +205,7 @@ const ScopedInstanceOverridesPanel = ({
 
 						{/* Instance list */}
 						<div className="space-y-2">
-							{overrideStatuses.map((status) => (
+							{overrideStatuses.map((status, index) => (
 								<div
 									key={status.instanceId}
 									className={cn(
@@ -215,7 +219,7 @@ const ScopedInstanceOverridesPanel = ({
 										<Server className="h-4 w-4 text-muted-foreground shrink-0" />
 										<div className="min-w-0">
 											<div className="text-sm font-medium text-foreground truncate">
-												{status.instanceLabel}
+												{displayInstance(status.instanceLabel, index)}
 											</div>
 											{status.hasQualityOverride && status.qualityOverride ? (
 												<div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -251,7 +255,7 @@ const ScopedInstanceOverridesPanel = ({
 											size="sm"
 											onClick={() => {
 												const inst = instances.find((i) => i.id === status.instanceId);
-												if (inst) setEditingInstance(inst);
+												if (inst) setEditingInstance({ ...inst, instanceIndex: index });
 											}}
 											className="gap-1"
 										>
@@ -285,6 +289,7 @@ const ScopedInstanceOverridesPanel = ({
 					templateName={template.name}
 					instanceId={editingInstance.id}
 					instanceLabel={editingInstance.label}
+					instanceIndex={editingInstance.instanceIndex}
 					serviceType={template.serviceType as "RADARR" | "SONARR"}
 					templateDefaultConfig={templateDefaultConfig}
 					onSaved={(readback) => {

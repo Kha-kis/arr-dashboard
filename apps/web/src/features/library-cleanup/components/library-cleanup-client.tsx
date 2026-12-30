@@ -1966,9 +1966,11 @@ function LogsTab() {
 																			{incognitoMode ? getLinuxIsoName(d.title) : d.title}
 																		</span>
 																		<span className="text-muted-foreground">—</span>
-																		<span className="text-muted-foreground">{d.rule}</span>
+																		<span className="text-muted-foreground">
+																			{incognitoMode ? getIncognitoCleanupRuleName() : d.rule}
+																		</span>
 																		<span className="text-muted-foreground/70 truncate">
-																			{d.reason}
+																			{incognitoMode ? "Details hidden in Incognito" : d.reason}
 																		</span>
 																		{d.action && d.action !== "delete" && (
 																			<StatusBadge
@@ -2047,6 +2049,7 @@ const PERIOD_OPTIONS = [
 ] as const;
 
 function StatisticsTab() {
+	const [incognitoMode] = useIncognitoMode();
 	const { gradient } = useThemeGradient();
 	const [days, setDays] = useState(30);
 	const { data: stats, isLoading, isError, refetch } = useCleanupStatistics(days);
@@ -2147,7 +2150,11 @@ function StatisticsTab() {
 									style={{ animationDelay: `${index * 50}ms`, animationFillMode: "backwards" }}
 								>
 									<div className="flex items-center justify-between mb-1">
-										<span className="text-sm font-medium text-foreground">{rule.ruleName}</span>
+										<span className="text-sm font-medium text-foreground">
+											{incognitoMode
+												? `${getIncognitoCleanupRuleName()} ${index + 1}`
+												: rule.ruleName}
+										</span>
 										<span className="text-xs text-muted-foreground">{rule.matchCount} matches</span>
 									</div>
 									<div className="h-2 rounded-full bg-card/50 overflow-hidden">
@@ -2345,7 +2352,7 @@ function ExplainDialog({
 					</div>
 				) : data ? (
 					<div className="space-y-2 max-h-80 overflow-y-auto">
-						{data.results.map((r) => (
+						{data.results.map((r, index) => (
 							<div
 								key={r.ruleId}
 								className="flex items-center gap-2 rounded-md bg-card/20 px-3 py-2 text-sm"
@@ -2353,7 +2360,7 @@ function ExplainDialog({
 								{r.filteredBy ? (
 									<>
 										<span className="text-muted-foreground/50 font-medium truncate">
-											{r.ruleName}
+											{incognitoMode ? `${getIncognitoCleanupRuleName()} ${index + 1}` : r.ruleName}
 										</span>
 										<span className="ml-auto shrink-0 inline-flex items-center rounded-full bg-muted/30 px-2 py-0.5 text-[10px] text-muted-foreground border border-border/30">
 											{r.retentionMode && r.filteredBy === "evidence_unavailable"
@@ -2363,7 +2370,9 @@ function ExplainDialog({
 									</>
 								) : (
 									<>
-										<span className="font-medium truncate">{r.ruleName}</span>
+										<span className="font-medium truncate">
+											{incognitoMode ? `${getIncognitoCleanupRuleName()} ${index + 1}` : r.ruleName}
+										</span>
 										{r.retentionMode && (
 											<Shield className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
 										)}
@@ -2382,7 +2391,7 @@ function ExplainDialog({
 								)}
 							</div>
 						))}
-						{data.results.length > 0 && data.results.some((r) => r.matched && r.reason) && (
+						{!incognitoMode && data.results.some((r) => r.matched && r.reason) && (
 							<div className="mt-2 space-y-1">
 								{data.results
 									.filter((r) => r.matched && r.reason)

@@ -1,6 +1,7 @@
 "use client";
 
 import type { ServiceInstanceSummary } from "@arr/shared";
+import { useIncognitoMode } from "../../../lib/incognito";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { FilterSelect } from "../../../components/layout";
 import { useSeerrHealth } from "../../../hooks/api/useSeerr";
@@ -14,6 +15,7 @@ interface InstanceSelectorProps {
 /** Colored dot indicating Seerr instance health */
 function HealthDot({ instanceId }: { instanceId: string }) {
 	const { data: health } = useSeerrHealth(instanceId);
+	const [incognito] = useIncognitoMode();
 
 	const color =
 		!health || health.status === "unknown"
@@ -27,7 +29,9 @@ function HealthDot({ instanceId }: { instanceId: string }) {
 			? "Health unknown"
 			: health.status === "healthy"
 				? "Healthy"
-				: `Error: ${health.error ?? "Unknown"}`;
+				: incognito
+					? "Service unavailable"
+					: `Error: ${health.error ?? "Unknown"}`;
 
 	return (
 		<span
@@ -38,14 +42,20 @@ function HealthDot({ instanceId }: { instanceId: string }) {
 	);
 }
 
-export const InstanceSelector = ({ instances, selectedId, onSelect }: InstanceSelectorProps) => (
-	<div className="flex items-center gap-2">
-		{instances.length > 0 && <HealthDot instanceId={selectedId} />}
-		<FilterSelect
-			value={selectedId}
-			onChange={onSelect}
-			options={instances.map((inst) => ({ value: inst.id, label: inst.label }))}
-			className="min-w-[160px]"
-		/>
-	</div>
-);
+export const InstanceSelector = ({ instances, selectedId, onSelect }: InstanceSelectorProps) => {
+	const [incognito] = useIncognitoMode();
+	return (
+		<div className="flex min-w-0 max-w-full items-center gap-2">
+			{instances.length > 0 && <HealthDot instanceId={selectedId} />}
+			<FilterSelect
+				value={selectedId}
+				onChange={onSelect}
+				options={instances.map((inst, index) => ({
+					value: inst.id,
+					label: incognito ? `Instance ${index + 1}` : inst.label,
+				}))}
+				className="min-w-0 w-52 max-w-full [&>select]:w-full [&>select]:truncate"
+			/>
+		</div>
+	);
+};
