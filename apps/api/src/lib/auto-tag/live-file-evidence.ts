@@ -26,7 +26,16 @@ export function evaluateAutoTagConditionState(
 	const field = FILE_FIELDS[args[1]];
 	if (typeof field === "string" && uncertainFileFields.get(args[0])?.has(field))
 		return { state: "unknown", reason: null };
-	return evaluateSingleConditionState(...args);
+	const [item, ruleType, parameters, ctx, filter, failedSources] = args;
+	return evaluateSingleConditionState(
+		item,
+		ruleType,
+		parameters,
+		ctx,
+		filter,
+		failedSources,
+		"auto-tag",
+	);
 }
 
 function fileFields(rules: readonly AutoTagFileRule[]): string[] {

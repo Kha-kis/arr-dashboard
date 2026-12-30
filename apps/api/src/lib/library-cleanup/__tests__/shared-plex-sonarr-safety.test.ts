@@ -810,6 +810,7 @@ function makeSonarrDeps(options: SonarrTestOptions = {}) {
 	};
 	const deps: CleanupExecutorDeps = {
 		prisma: {
+			$transaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) => work(deps.prisma)),
 			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			cacheRefreshStatus: {
 				findMany: vi.fn(async ({ where }: { where: { cacheType: string } }) => [
@@ -852,6 +853,7 @@ function makeSonarrDeps(options: SonarrTestOptions = {}) {
 				findFirst: vi.fn().mockResolvedValue(targetInstance),
 			},
 			libraryCleanupApproval: {
+				findFirst: vi.fn().mockResolvedValue(null),
 				updateMany: approvalUpdate,
 				findMany: vi.fn().mockResolvedValue([]),
 				create: vi.fn().mockResolvedValue({}),
@@ -1671,7 +1673,7 @@ describe("shared Plex deletion safety for Sonarr", () => {
 		expect(fixture.deps.quiClientFactory).not.toHaveBeenCalled();
 	});
 
-	it("selects the reporter episode from Plex A while Plex B remains degraded", async () => {
+	function degradedPlexPreviewFixture() {
 		const fixture = makeSonarrDeps();
 		const secondPlexInstance = {
 			...fixture.plexInstance,
@@ -1760,6 +1762,51 @@ describe("shared Plex deletion safety for Sonarr", () => {
 			] as never)
 			.mockResolvedValueOnce([]);
 
+		return fixture;
+	}
+
+	it("defers an unresolved same-file unmonitor in direct preview without creating an intent", async () => {
+		const fixture = degradedPlexPreviewFixture();
+		try {
+			vi.mocked(fixture.deps.prisma.libraryCleanupApproval.findMany).mockImplementation((async ({
+				where,
+			}: {
+				where: { status: string };
+			}) =>
+				where.status === "expired"
+					? [
+							{
+								id: "lost-ack",
+								instanceId: "sonarr-4k",
+								configId: "config-1",
+								arrItemId: 201,
+								arrEpisodeId: 9001,
+								episodeFileId: 3001,
+								status: "expired",
+								targetScope: "episode",
+								lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+							},
+						]
+					: []) as never);
+			const result = await executeCleanupPreview(fixture.deps, "user-1");
+			expect(result.details).toEqual([
+				expect.objectContaining({
+					targetScope: "episode",
+					arrEpisodeId: 9001,
+					previewDisposition: "deferred",
+					reason: expect.stringContaining("cannot safely retry this file"),
+				}),
+			]);
+			expect(fixture.deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		} finally {
+			positiveEpisodeEvidence.clear();
+		}
+	});
+
+	it("selects the reporter episode from Plex A while Plex B remains degraded", async () => {
+		const fixture = degradedPlexPreviewFixture();
 		const result = await executeCleanupPreview(fixture.deps, "user-1");
 
 		expect(result).toMatchObject({ itemsFlagged: 1, itemsRemoved: 0 });
@@ -4026,6 +4073,9 @@ describe("verified Sonarr mutation handoff", () => {
 		}: {
 			where: { status?: string };
 		}) => {
+			if (where.status === "expired") {
+				return retries.filter((retry) => retry.status === "expired");
+			}
 			if (where.status === "retry_pending") {
 				return retries.filter((retry) => retry.status === "retry_pending");
 			}
@@ -4721,6 +4771,141 @@ describe("verified Sonarr mutation handoff", () => {
 	);
 
 	it.each(["delete", "delete_files"] as const)(
+		"reserves an episode file with an unknown unmonitor before direct %s selection",
+		async (action) => {
+			const fixture = makeSonarrDeps();
+			const intents = configureRetryStore(fixture.deps);
+			intents.push({
+				id: "unresolved",
+				configId: "config-1",
+				instanceId: "sonarr-4k",
+				arrItemId: 201,
+				arrEpisodeId: 9_001,
+				episodeFileId: 3_001,
+				targetScope: "episode",
+				status: "expired",
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+			});
+			const result = await executeDirectRemoval(
+				fixture.deps,
+				{
+					id: "config-1",
+					maxRemovalsPerRun: 1,
+					respectQuiSeeding: true,
+					rules: [episodeCleanupRule()],
+				} as never,
+				"user-1",
+				[directEpisodeFlaggedItem(fixture, action)],
+				1,
+				1,
+				Date.now(),
+			);
+			expect(fixture.deps.prisma.libraryCleanupApproval.findMany).toHaveBeenCalledWith(
+				expect.objectContaining({
+					where: {
+						configId: "config-1",
+						config: { userId: "user-1" },
+						targetScope: "episode",
+						status: "expired",
+						lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+					},
+				}),
+			);
+			expect(fixture.deps.prisma.libraryCleanupApproval.findFirst).not.toHaveBeenCalled();
+			expect(result).toMatchObject({
+				itemsRemoved: 0,
+				itemsFilesDeleted: 0,
+				itemsSkipped: 1,
+				details: [
+					expect.objectContaining({
+						reason: expect.stringContaining("cannot safely retry this file"),
+					}),
+				],
+			});
+			expect(intents).toHaveLength(1);
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["appears", "unreadable"] as const)(
+		"withholds the new intent when an unknown unmonitor is %s at the final check",
+		async (outcome) => {
+			const fixture = makeSonarrDeps();
+			const intents = configureRetryStore(fixture.deps);
+			const lookup = vi.mocked(fixture.deps.prisma.libraryCleanupApproval.findFirst);
+			if (outcome === "appears") lookup.mockResolvedValueOnce({ id: "expired-late" } as never);
+			else lookup.mockRejectedValueOnce(new Error("read interrupted"));
+			const result = await executeDirectRemoval(
+				fixture.deps,
+				{
+					id: "config-1",
+					maxRemovalsPerRun: 1,
+					respectQuiSeeding: true,
+					rules: [episodeCleanupRule()],
+				} as never,
+				"user-1",
+				[directEpisodeFlaggedItem(fixture)],
+				1,
+				1,
+				Date.now(),
+			);
+			expect(lookup).toHaveBeenCalledWith({
+				where: {
+					configId: "config-1",
+					config: { userId: "user-1" },
+					status: "expired",
+					targetScope: "episode",
+					lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+					instanceId: "sonarr-4k",
+					arrItemId: 201,
+					arrEpisodeId: 9_001,
+					episodeFileId: 3_001,
+				},
+				select: { id: true },
+			});
+			expect(result).toMatchObject({ itemsRemoved: 0, itemsFilesDeleted: 0, itemsSkipped: 1 });
+			expect(intents).toHaveLength(0);
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		},
+	);
+
+	it("allows a replacement episode file after an unknown unmonitor on the old file", async () => {
+		const fixture = makeSonarrDeps();
+		const intents = configureRetryStore(fixture.deps);
+		intents.push({
+			id: "expired-unknown-old-file",
+			configId: "config-1",
+			instanceId: "sonarr-4k",
+			arrItemId: 201,
+			arrEpisodeId: 9_001,
+			episodeFileId: 2_999,
+			targetScope: "episode",
+			status: "expired",
+			lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+		});
+		const result = await executeDirectRemoval(
+			fixture.deps,
+			{
+				id: "config-1",
+				maxRemovalsPerRun: 1,
+				respectQuiSeeding: true,
+				rules: [episodeCleanupRule()],
+			} as never,
+			"user-1",
+			[directEpisodeFlaggedItem(fixture)],
+			1,
+			1,
+			Date.now(),
+		);
+		expect(result).toMatchObject({ itemsRemoved: 1, itemsFilesDeleted: 0, itemsSkipped: 0 });
+		expect(intents).toHaveLength(2);
+		expect(fixture.setEpisodeMonitored).toHaveBeenCalledWith([9_001], false);
+		expect(fixture.bulkDelete).toHaveBeenCalledWith([3_001]);
+	});
+
+	it.each(["delete", "delete_files"] as const)(
 		"blocks direct exact-episode %s when qUI becomes active after preflight",
 		async (action) => {
 			const fixture = makeSonarrDeps({ action });
@@ -5119,6 +5304,100 @@ describe("verified Sonarr mutation handoff", () => {
 		expect(fixture.bulkDelete).not.toHaveBeenCalled();
 	});
 
+	it.each(["scheduled", "explicit", "unreadable", "replacement"] as const)(
+		"checks an older expired sibling before retrying an episode (%s)",
+		async (mode) => {
+			const fixture = makeSonarrDeps();
+			const target = exactEpisodeTarget();
+			const context = createSharedPlexSafetyContext();
+			await findSharedPlexDeleteBlocks(fixture.deps, "user-1", [target], context);
+			const plan = context.plans.get(cleanupDeleteTargetKey(target));
+			if (plan?.kind !== "verified_sonarr_episode")
+				throw new Error("Expected verified Sonarr episode plan");
+			const pending = {
+				...approval(),
+				sizeOnDisk: 2001n,
+				status: "retry_pending",
+				configId: "config-1",
+				targetScope: "episode",
+				arrEpisodeId: 9_001,
+				seasonNumber: 1,
+				episodeNumber: 1,
+				episodeTitle: "Episode 1",
+				lastExecutionError: null,
+				reviewedAt: null,
+				createdAt: new Date(),
+				safetySnapshot: serializeExecutableSafetyPlan(plan),
+			};
+			const sibling = {
+				...pending,
+				id: "earlier-unknown",
+				status: "expired",
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+				episodeFileId: mode === "replacement" ? 3_000 : 3_001,
+			};
+			configureApprovalStore(fixture.deps, pending);
+			const store = fixture.deps.prisma.libraryCleanupApproval;
+			const lookup = vi.mocked(store.findFirst);
+			if (mode === "unreadable") lookup.mockRejectedValue(new Error("synthetic query failure"));
+			else lookup.mockResolvedValue(mode === "replacement" ? null : (sibling as never));
+			if (mode === "scheduled") {
+				vi.mocked(store.findMany).mockImplementation((async ({
+					where,
+				}: {
+					where: { status: string };
+				}) =>
+					where.status === "expired"
+						? [sibling]
+						: where.status === pending.status
+							? [pending]
+							: []) as never);
+				const result = await executeDirectRemoval(
+					fixture.deps,
+					{
+						id: "config-1",
+						maxRemovalsPerRun: 1,
+						respectQuiSeeding: true,
+						rules: [episodeCleanupRule()],
+					} as never,
+					"user-1",
+					[],
+					0,
+					0,
+					Date.now(),
+				);
+				expect(result).toMatchObject({ itemsRemoved: 0, itemsFilesDeleted: 0, itemsSkipped: 1 });
+				expect(result.details[0]?.reason).toContain("cannot safely retry this file");
+				expect(store.updateMany).not.toHaveBeenCalled();
+			} else {
+				const result = await executeRetryItems(fixture.deps, "user-1", ["approval-1"]);
+				if (mode !== "replacement") expect(result).toMatchObject({ removed: 0, failed: 1 });
+				expect(lookup).toHaveBeenCalledWith({
+					where: {
+						configId: "config-1",
+						config: { userId: "user-1" },
+						status: "expired",
+						targetScope: "episode",
+						lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+						instanceId: "sonarr-4k",
+						arrItemId: 201,
+						arrEpisodeId: 9_001,
+						episodeFileId: 3_001,
+					},
+					select: { id: true },
+				});
+				if (mode === "replacement") {
+					expect(result).toMatchObject({ removed: 1, failed: 0 });
+					expect(fixture.bulkDelete).toHaveBeenCalledWith([3_001]);
+					return;
+				}
+				expect(result).toMatchObject({ removed: 0, failed: 1 });
+			}
+			expect(pending.status).toBe("retry_pending");
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		},
+	);
 	it("expires an interrupted started phase without repeating an upstream mutation", async () => {
 		const fixture = makeSonarrDeps();
 		const episodeTarget = exactEpisodeTarget();

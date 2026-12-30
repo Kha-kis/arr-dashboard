@@ -840,8 +840,8 @@ async function triggerClaimedRescan(
 				authorityTarget,
 				assertLeases,
 			);
-			await client.refreshSection(section.key);
 			onUpstreamDispatch();
+			await client.refreshSection(section.key);
 			completed.add(section.key);
 			const progress = await deps.prisma.libraryCleanupMediaServerScan.updateMany({
 				where: { id: scan.id, status: "triggering", executionToken },
@@ -856,8 +856,8 @@ async function triggerClaimedRescan(
 		deps.jellyfinCacheClientFactory?.(instance) ??
 		(deps.encryptor ? createJellyfinClient(deps.encryptor, instance, deps.log) : null);
 	if (!client) throw new Error("Jellyfin-compatible scan client is unavailable");
-	await client.refreshLibrary();
 	onUpstreamDispatch();
+	await client.refreshLibrary();
 	return "triggered";
 }
 
@@ -912,6 +912,7 @@ export async function triggerMediaServerRescansForApproval(
 			continue;
 		}
 		let preserveLeaseForAmbiguousDispatch = false;
+		// From the first client call onward, a missing reply cannot prove non-delivery.
 		let upstreamDispatchStarted = false;
 		let physicalOutcome: "triggered" | "skipped" | null = null;
 		try {

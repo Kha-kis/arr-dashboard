@@ -58,6 +58,7 @@ interface ApprovalSelectionInput<TFresh, TRetry> {
 
 interface DirectSelectionInput<TFresh, TRetry> {
 	mode: "direct";
+	approvalExclusions?: ReadonlyMap<string, string>;
 	limit: number;
 	fresh: Array<CleanupSelectionCandidate<TFresh>>;
 	pendingRetries: Array<CleanupSelectionRetry<TRetry>>;
@@ -249,7 +250,10 @@ export function planCleanupSelection<TFresh, TRetry = never>(
 	const freshCandidates: Array<CleanupSelectionCandidate<TFresh>> = [];
 	const freshKeys = new Set<string>();
 	for (const candidate of input.fresh) {
-		if (
+		const held = input.approvalExclusions?.get(candidate.key);
+		if (held) {
+			decisions.push({ candidate, disposition: "deferred_approval", reason: held });
+		} else if (
 			pendingKeys.has(candidate.key) ||
 			inFlightKeys.has(candidate.key) ||
 			freshKeys.has(candidate.key)
@@ -270,7 +274,10 @@ export function planCleanupSelection<TFresh, TRetry = never>(
 	const inFlightTargetDeferred: Array<CleanupSelectionRetry<TRetry>> = [];
 	const eligibleRetries: Array<CleanupSelectionRetry<TRetry>> = [];
 	for (const retry of uniquePendingRetries) {
-		if (inFlightKeys.has(retry.key)) {
+		const held = input.approvalExclusions?.get(retry.key);
+		if (held) {
+			decisions.push({ candidate: retry, disposition: "deferred_approval", reason: held });
+		} else if (inFlightKeys.has(retry.key)) {
 			inFlightTargetDeferred.push(retry);
 		} else if (
 			hasDistinctFreshCandidate &&

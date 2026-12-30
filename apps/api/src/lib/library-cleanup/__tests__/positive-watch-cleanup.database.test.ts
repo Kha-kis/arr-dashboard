@@ -475,6 +475,46 @@ describe.each(["jellyfin", "tautulli"] as const)(
 	},
 );
 
+it("prevents a stale approval owner from queuing again after another run wins", async () => {
+	const fixture = await createFixture("jellyfin", true);
+	configureProvider("jellyfin", async () => true);
+	const { prisma } = fixture;
+	let winner: string | undefined;
+	// Stop A after it read the empty approval set. Let B acquire the expired
+	// lease and commit its own approval, then resume A with its stale selection.
+	const first = prisma.$extends({
+		query: {
+			libraryCleanupApproval: {
+				async findMany({ args, query }) {
+					const selected = await query(args);
+					if (args.where?.OR && !winner) {
+						expect(selected).toHaveLength(0);
+						const aged = await prisma.libraryCleanupConfig.updateMany({
+							where: { userId: USER_ID, runClaimToken: { not: null } },
+							data: { runClaimedAt: new Date(0) },
+						});
+						expect(aged.count).toBe(1);
+						const next = await executeCleanupRun(fixture.deps, USER_ID);
+						expect(next.itemsFlagged).toBe(1);
+						const approval = await prisma.libraryCleanupApproval.findFirstOrThrow();
+						expect(approval.status).toBe("pending");
+						winner = approval.id;
+					}
+					return selected;
+				},
+			},
+		},
+	});
+	await expect(
+		executeCleanupRun({ ...fixture.deps, prisma: first as unknown as PrismaClient }, USER_ID),
+	).rejects.toBeInstanceOf(CleanupRunLeaseLostError);
+	expect(winner).toBeTruthy();
+	expect(
+		await prisma.libraryCleanupApproval.findMany({ select: { id: true, status: true } }),
+	).toEqual([{ id: winner, status: "pending" }]);
+	expect(fixture.state.puts).toHaveLength(0);
+}, 15000);
+
 it.each([
 	["direct", "run"],
 	["approved", "run"],

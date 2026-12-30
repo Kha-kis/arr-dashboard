@@ -21,7 +21,7 @@ export class CleanupRunLeaseLostError extends Error {
 }
 
 async function updateCleanupRunClaim(
-	prisma: CleanupExecutorDeps["prisma"],
+	prisma: Pick<CleanupExecutorDeps["prisma"], "libraryCleanupConfig">,
 	where: Prisma.LibraryCleanupConfigWhereUniqueInput,
 	data: Prisma.LibraryCleanupConfigUpdateInput,
 ): Promise<boolean> {
@@ -131,7 +131,7 @@ interface CleanupExecutionClaim {
 }
 
 export async function renewCleanupRunLease(
-	prisma: CleanupExecutorDeps["prisma"],
+	prisma: Pick<CleanupExecutorDeps["prisma"], "libraryCleanupConfig">,
 	userId: string,
 	configId: string,
 	runClaimToken: string,

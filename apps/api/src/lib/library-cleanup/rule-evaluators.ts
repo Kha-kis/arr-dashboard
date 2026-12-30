@@ -688,7 +688,7 @@ function evaluateResolutionRule(
 
 /**
  * HDR type rule: flag items by dynamic range (e.g., HDR, HDR10, Dolby Vision).
- * "none" operator flags items with no HDR (empty or missing videoDynamicRange).
+ * "none" requires explicitly reported empty or null dynamic range.
  */
 function evaluateHdrTypeRule(item: CacheItemForEval, params: HdrTypeRuleParams): string | null {
 	const meta = extractFileMetadata(item);
@@ -2826,6 +2826,7 @@ function nativePresenceMatches(
 }
 
 function conditionEvidenceAvailable(
+	scope: "cleanup" | "auto-tag",
 	ruleType: string,
 	parameters: Record<string, unknown>,
 	item: CacheItemForEval,
@@ -2908,9 +2909,15 @@ function conditionEvidenceAvailable(
 		case "resolution":
 			return metadata?.resolution !== null && metadata?.resolution !== undefined;
 		case "hdr_type":
-			return (
-				metadata !== null && (parameters.operator === "none" || metadata.videoDynamicRange !== null)
-			);
+			if (!metadata) return false;
+			// Auto-Tag uses cache matches only to select candidates for a mandatory live
+			// file check. Its independent field guard rejects missing or conflicting reads.
+			if (scope === "auto-tag")
+				return parameters.operator === "none" || metadata.videoDynamicRange !== null;
+			// Old cache rows cannot distinguish a raw string from a coerced value.
+			// Defer both positive and negative cleanup rules until the next library sync.
+			if (metadata.videoDynamicRange?.trim()) return arrEvidence?.videoDynamicRange === "present";
+			return parameters.operator === "none" && arrEvidence?.videoDynamicRange === "empty";
 		case "custom_format_score":
 			return metadata?.customFormatScore !== null && metadata?.customFormatScore !== undefined;
 		case "runtime": {
@@ -3128,9 +3135,10 @@ export function evaluateSingleConditionState(
 	ctx: EvalContext,
 	plexLibFilter?: string[] | null,
 	failedSources?: Set<DataSourceDependency>,
+	scope: "cleanup" | "auto-tag" = "cleanup",
 ): { state: RuleEvaluationState; reason: string | null } {
 	const filter = plexLibFilter ?? null;
-	if (!conditionEvidenceAvailable(ruleType, parameters, item, ctx, filter, failedSources)) {
+	if (!conditionEvidenceAvailable(scope, ruleType, parameters, item, ctx, filter, failedSources)) {
 		return { state: "unknown", reason: null };
 	}
 	const reason = evaluateSingleCondition(item, ruleType, parameters, ctx, filter);
@@ -3152,6 +3160,7 @@ function evaluateExpressionNode(
 	if (node.type === "condition") {
 		if (
 			!conditionEvidenceAvailable(
+				"cleanup",
 				node.ruleType,
 				node.parameters,
 				item,

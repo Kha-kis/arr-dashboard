@@ -4,6 +4,7 @@ export interface ArrPolicyEvidence {
 	sizeOnDisk: boolean;
 	rating: boolean;
 	imdbRating: boolean;
+	videoDynamicRange: "empty" | "present" | null;
 }
 
 function safeNonnegativeNumber(value: unknown): boolean {
@@ -12,6 +13,18 @@ function safeNonnegativeNumber(value: unknown): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Never infer an empty range when normalization omitted a value. In particular,
+// a known positive range cannot authorize "none" if the projection loses it.
+function dynamicRangeEvidence(file: unknown): ArrPolicyEvidence["videoDynamicRange"] {
+	if (!isRecord(file) || !isRecord(file.mediaInfo)) return null;
+	const info = file.mediaInfo;
+	if (!Object.hasOwn(info, "videoDynamicRange")) return null;
+	const value = info.videoDynamicRange;
+	if (value === null) return "empty";
+	if (typeof value !== "string") return null;
+	return value.trim() ? "present" : "empty";
 }
 
 function completeRatingValue(container: Record<string, unknown>, key: string): boolean {
@@ -50,6 +63,7 @@ export function arrPolicyEvidenceFromRaw(
 			sizeOnDisk: safeNonnegativeNumber(statistics?.sizeOnDisk),
 			rating: ratings !== null && completeFlatRatingValue(ratings),
 			imdbRating: false,
+			videoDynamicRange: dynamicRangeEvidence(raw.episodeFile),
 		};
 	}
 	if (service.toLowerCase() === "radarr") {
@@ -60,6 +74,7 @@ export function arrPolicyEvidenceFromRaw(
 			sizeOnDisk: safeNonnegativeNumber(raw.sizeOnDisk),
 			rating: ratings !== null && completeRatingValue(ratings, "tmdb"),
 			imdbRating: ratings !== null && completeRatingValue(ratings, "imdb"),
+			videoDynamicRange: dynamicRangeEvidence(raw.movieFile),
 		};
 	}
 	return {
@@ -68,5 +83,6 @@ export function arrPolicyEvidenceFromRaw(
 		sizeOnDisk: false,
 		rating: false,
 		imdbRating: false,
+		videoDynamicRange: null,
 	};
 }
