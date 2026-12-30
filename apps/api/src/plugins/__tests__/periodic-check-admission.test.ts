@@ -23,7 +23,8 @@ vi.mock("node:timers/promises", { spy: true });
 describe("periodic checks during SQLite contention", () => {
 	const busy = new Error("typed admission refusal");
 	const settings = vi.fn(async () => null);
-	const instances = vi.fn(async () => []);
+	const instances = vi.fn(async (): Promise<unknown[]> => []);
+	const deleteStrikes = vi.fn(async () => ({ count: 0 }));
 	const enter = async (operation: () => Promise<unknown>) => operation();
 	const admit = vi.fn(enter);
 	const producer = vi.fn(withIndependentCleanupOperationGuard);
@@ -37,6 +38,7 @@ describe("periodic checks during SQLite contention", () => {
 		producer.mockReset();
 		settings.mockReset();
 		instances.mockReset();
+		deleteStrikes.mockClear();
 		app = Fastify();
 		app.decorate("restoreRuntime", { runIndependentOperation: admit } as never);
 		app.decorate("config", { DATABASE_URL: "file:./unused.db" } as never);
@@ -50,6 +52,7 @@ describe("periodic checks during SQLite contention", () => {
 						serviceInstance: { findMany: instances },
 						queueCleanerLog: { findMany: async () => [] },
 						queueCleanerConfig: { findMany: instances },
+						queueCleanerStrike: { deleteMany: deleteStrikes },
 					} as never);
 				},
 				{ name: "prisma" },
@@ -156,9 +159,13 @@ describe("periodic checks during SQLite contention", () => {
 		});
 	});
 
-	it.each(["wait", "rejected read"])(
+	it.each([
+		["strike decay read", 3, 0],
+		["wait", 4, 1],
+		["rejected read", 5, 1],
+	] as const)(
 		"preserves Pulse and Queue Cleaner failures after retirement during a %s",
-		async (stage) => {
+		async (stage, reads, waits) => {
 			const proof = new Error("busy config proof");
 			vi.spyOn(client, "isSqliteReadAdmissionBusy").mockImplementation((error) => error === proof);
 			await app.register(queueCleaner);
@@ -172,23 +179,31 @@ describe("periodic checks during SQLite contention", () => {
 			expect(previous?.consecutiveFailures).toBe(1);
 			expect(health.consecutiveFailures).toBeGreaterThan(0);
 
-			instances.mockResolvedValueOnce([]).mockRejectedValueOnce(proof);
 			const restart = () => {
 				scheduler.stop();
 				scheduler.start(app);
 			};
-			if (stage === "wait") {
-				vi.mocked(delay).mockImplementationOnce(async () => restart());
-			} else {
-				vi.mocked(delay).mockResolvedValueOnce(undefined);
+			if (stage === "strike decay read") {
 				instances.mockImplementationOnce(async () => {
 					restart();
-					throw proof;
+					return [{ instanceId: "stale", strikeDecayHours: 12 }];
 				});
+			} else {
+				instances.mockResolvedValueOnce([]).mockRejectedValueOnce(proof);
+				if (stage === "wait") {
+					vi.mocked(delay).mockImplementationOnce(async () => restart());
+				} else {
+					vi.mocked(delay).mockResolvedValueOnce(undefined);
+					instances.mockImplementationOnce(async () => {
+						restart();
+						throw proof;
+					});
+				}
 			}
 			await vi.advanceTimersByTimeAsync(60_000);
-			expect(delay).toHaveBeenCalledOnce();
-			expect(instances).toHaveBeenCalledTimes(stage === "wait" ? 4 : 5);
+			expect(delay).toHaveBeenCalledTimes(waits);
+			expect(deleteStrikes).not.toHaveBeenCalled();
+			expect(instances).toHaveBeenCalledTimes(reads);
 			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
 				totalRuns: previous?.totalRuns,
 				totalFailures: previous?.totalFailures,

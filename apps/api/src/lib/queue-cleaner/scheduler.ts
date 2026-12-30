@@ -179,11 +179,14 @@ class QueueCleanerScheduler {
 			if (!current()) return;
 			let tickStarted = false;
 			this.trackWork(
-				this.trackTick(() => {
+				this.trackTick(async () => {
 					// A pending proof can outlive stop(), including a stop/start pair.
-					if (!current()) return Promise.resolve();
+					if (!current()) return;
 					tickStarted = true;
-					return this.tick(current);
+					// The stopped tick completes quietly. Only the registry needs
+					// the retirement signal to avoid recording a success.
+					const retired = await this.tick(current);
+					if (retired) throw retired;
 				}, current)
 					.then(() => {
 						if (!tickStarted) return;
@@ -522,7 +525,7 @@ class QueueCleanerScheduler {
 	 * Main scheduler tick — runs every minute.
 	 * Note: Errors are re-thrown so the outer handler in start() can track failures.
 	 */
-	private async tick(current: () => boolean): Promise<void> {
+	private async tick(current: () => boolean): Promise<RetiredConfigReadError | undefined> {
 		if (!this.app || this.shuttingDown) return;
 
 		// Clean up old entries to prevent memory growth (moved from getHealth to avoid mutation in getter)
@@ -536,8 +539,9 @@ class QueueCleanerScheduler {
 
 			// Then process scheduled cleans
 			await this.processScheduledCleans(current);
+			return undefined;
 		} catch (error) {
-			if (error instanceof RetiredConfigReadError) throw error;
+			if (error instanceof RetiredConfigReadError) return error;
 			log.error({ err: error }, "Queue cleaner tick error");
 			// Re-throw so outer handler tracks failure for health monitoring
 			throw error;
