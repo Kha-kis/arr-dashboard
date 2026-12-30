@@ -1,3 +1,4 @@
+import { radarrV3, sonarrV3 } from "arr-sdk/protocol";
 import { readJellyfinJson } from "../jellyfin/jellyfin-read-deadline.js";
 import { createHttpAuthHeaders, type HttpAuthCredentials } from "./http-auth.js";
 import { getHttpAuthConflict } from "./http-auth-validation.js";
@@ -62,6 +63,13 @@ const AUTH_PROXY_ADVICE =
 	"• Use the service's internal/LAN URL (e.g., http://192.168.1.x:PORT or http://container-name:PORT) instead of the public URL\n" +
 	"• For login-portal or SSO auth, configure the proxy to bypass authentication for the service's API paths";
 
+function statusPath(service: string) {
+	if (service === "seerr") return "/api/v1/status";
+	if (["prowlarr", "lidarr", "readarr"].includes(service)) return "/api/v1/system/status";
+	// The existing Sonarr client uses the v3 compatibility API even on Sonarr 5.
+	return service === "radarr" ? radarrV3.systemStatus : sonarrV3.systemStatus;
+}
+
 /**
  * Tests connection to a service instance using the system/status endpoint.
  * This is the standard approach used by most *arr integration tools.
@@ -105,14 +113,7 @@ export async function testServiceConnection(
 			return await testQuiConnection(normalizedBaseUrl, apiKey, httpAuth);
 		}
 
-		// Seerr uses its own status endpoint; Prowlarr/Lidarr/Readarr use v1; Sonarr/Radarr use v3
-		const apiPath =
-			service === "seerr"
-				? "/api/v1/status"
-				: ["prowlarr", "lidarr", "readarr"].includes(service)
-					? "/api/v1/system/status"
-					: "/api/v3/system/status";
-		const testUrl = `${normalizedBaseUrl}${apiPath}`;
+		const testUrl = `${normalizedBaseUrl}${statusPath(service)}`;
 
 		const response = await fetch(testUrl, {
 			headers: {

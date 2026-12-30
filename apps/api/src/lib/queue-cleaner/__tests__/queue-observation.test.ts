@@ -51,10 +51,13 @@ it.each([
 			const baseUrl = `http://127.0.0.1:${address.port}`;
 			const client = new Client({ baseUrl, apiKey: "synthetic-test-key" });
 
-			await expect(client.queue.getById(target.id)).rejects.toBeInstanceOf(NotFoundError);
+			// Test the provider route directly. The SDK can implement getById with a list read.
+			await expect(client.get(`/api/v3/queue/${target.id}`)).rejects.toBeInstanceOf(NotFoundError);
+			const singleRead = vi.spyOn(client.queue, "getById");
 			await expect(readCurrentQueueItem(client, service, target.id)).resolves.toEqual(
 				currentTarget,
 			);
+			expect(singleRead).not.toHaveBeenCalled();
 			expect(requests).toEqual(["/api/v3/queue/88", "1", "2", "1", "2"]);
 			expect(includeUnknownRequests).toEqual(Array(4).fill(includeUnknown));
 		} finally {

@@ -22,6 +22,7 @@
  */
 
 import { JSONParser, TokenType } from "@streamparser/json";
+import { radarrV3, sonarrV3 } from "arr-sdk/protocol";
 import type { FastifyBaseLogger } from "fastify";
 
 import type { ServiceInstance } from "../../lib/prisma.js";
@@ -34,8 +35,8 @@ import type { ArrClientFactory, ClientInstanceData } from "./client-factory.js";
  * instead of `response.json()`.
  */
 const BULK_LIST_PATH: Record<string, string> = {
-	SONARR: "/api/v3/series",
-	RADARR: "/api/v3/movie",
+	SONARR: sonarrV3.series(),
+	RADARR: radarrV3.movies(),
 	LIDARR: "/api/v1/artist",
 	READARR: "/api/v1/author",
 };

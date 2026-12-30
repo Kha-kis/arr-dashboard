@@ -14,6 +14,7 @@ import {
 	manualImportTrackIdsSchema,
 } from "@arr/shared";
 import type { LidarrClient, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
+import { radarrV3, sonarrV3 } from "arr-sdk/protocol";
 import {
 	classifyImportCommand,
 	importCommandFingerprint,
@@ -122,8 +123,12 @@ export type ManualImportFetchOptions = {
 };
 
 // Lidarr and Readarr use v1 API, Sonarr and Radarr use v3
-const getManualImportApiPath = (service: ManualImportService): string =>
-	service === "lidarr" || service === "readarr" ? "/api/v1/manualimport" : "/api/v3/manualimport";
+const manualImportPaths: Record<ManualImportService, string> = {
+	sonarr: sonarrV3.manualImport(),
+	radarr: radarrV3.manualImport(),
+	lidarr: "/api/v1/manualimport",
+	readarr: "/api/v1/manualimport",
+};
 
 const getCommandApiPath = (service: ManualImportService): string =>
 	service === "lidarr" || service === "readarr" ? "/api/v1/command" : "/api/v3/command";
@@ -676,7 +681,7 @@ const buildCommandFiles = (
 // SDK-based implementations
 // ============================================================================
 
-// Type for SDK clients that have the manualImport resource (Sonarr, Radarr)
+// The preview needs only the read operation on the SDK resource.
 type ManualImportClient = {
 	manualImport: {
 		get: (params: {
@@ -690,7 +695,7 @@ type ManualImportClient = {
 };
 
 // All SDK clients extend BaseClient which has get/post for raw API calls.
-// Lidarr/Readarr lack the typed manualImport resource, so we fall back to these.
+// Keep the raw read fallback for clients without the resource.
 type BaseClientMethods = {
 	get: <T>(path: string, params?: Record<string, unknown>) => Promise<T>;
 	post: <T>(path: string, body?: unknown, params?: Record<string, unknown>) => Promise<T>;
@@ -707,8 +712,7 @@ const hasManualImportResource = (client: unknown): client is ManualImportClient 
 /**
  * Fetches manual import candidates using the arr-sdk client.
  *
- * Sonarr/Radarr SDKs expose a typed `manualImport` resource.
- * Lidarr/Readarr SDKs lack it, so we fall back to BaseClient.get() with the raw API path.
+ * All four SDK clients expose manualImport. Keep the raw path for compatible clients without it.
  */
 export const fetchManualImportCandidatesWithSdk = async (
 	client: SonarrClient | RadarrClient | LidarrClient | ReadarrClient,
@@ -719,7 +723,6 @@ export const fetchManualImportCandidatesWithSdk = async (
 		let rawItems: unknown[];
 
 		if (hasManualImportResource(client)) {
-			// Sonarr/Radarr: use the typed SDK resource
 			rawItems = await client.manualImport.get({
 				downloadId: options.downloadId,
 				folder: options.folder,
@@ -728,9 +731,8 @@ export const fetchManualImportCandidatesWithSdk = async (
 				filterExistingFiles: options.filterExistingFiles ?? true,
 			});
 		} else {
-			// Lidarr/Readarr: fall back to BaseClient.get() with the raw API path
 			const baseClient = client as unknown as BaseClientMethods;
-			const apiPath = getManualImportApiPath(service);
+			const apiPath = manualImportPaths[service];
 			const params: Record<string, unknown> = {
 				filterExistingFiles: options.filterExistingFiles ?? true,
 			};
