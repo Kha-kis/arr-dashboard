@@ -606,25 +606,34 @@ describe("Backup scheduler accepted work and notification drain", () => {
 		expect(fixture.state.afterTeardown).toBe(0);
 	});
 
-	it("allows the next ordinary tick to recover after a failed backup", async () => {
-		const gate = deferred();
-		const fixture = await boot({
-			origin: "interval",
-			hold: { phase: "create", gate: gate.promise, reject: true },
+	describe("failed backup recovery", () => {
+		let gate: ReturnType<typeof deferred>;
+		let fixture: Awaited<ReturnType<typeof boot>>;
+
+		// Bound database setup and startup separately from the two recovery ticks.
+		beforeEach(async () => {
+			gate = deferred();
+			fixture = await boot({
+				origin: "interval",
+				hold: { phase: "create", gate: gate.promise, reject: true },
+			});
+		}, 5_000);
+
+		it("allows the next ordinary tick to recover after a failed backup", async () => {
+			fixture.tick();
+			await waitFor(() => fixture.state.create === 1);
+			gate.resolve();
+			await fixture.idle();
+			expect(fixture.events).toEqual(["BACKUP_FAILED"]);
+			fixture.tick();
+			await fixture.idle();
+			expect(fixture.state.create).toBe(2);
+			expect(fixture.state.update).toBe(1);
+			expect(fixture.deleted).toEqual(["synthetic-old"]);
+			expect(fixture.events).toEqual(["BACKUP_FAILED", "BACKUP_COMPLETED"]);
+			expect((await fixture.history()).map((row) => row.status)).toEqual(["sent", "sent"]);
+			expect((await fixture.deliveries()).map((row) => row.state)).toEqual(["sent", "sent"]);
 		});
-		fixture.tick();
-		await waitFor(() => fixture.state.create === 1);
-		gate.resolve();
-		await fixture.idle();
-		expect(fixture.events).toEqual(["BACKUP_FAILED"]);
-		fixture.tick();
-		await fixture.idle();
-		expect(fixture.state.create).toBe(2);
-		expect(fixture.state.update).toBe(1);
-		expect(fixture.deleted).toEqual(["synthetic-old"]);
-		expect(fixture.events).toEqual(["BACKUP_FAILED", "BACKUP_COMPLETED"]);
-		expect((await fixture.history()).map((row) => row.status)).toEqual(["sent", "sent"]);
-		expect((await fixture.deliveries()).map((row) => row.state)).toEqual(["sent", "sent"]);
 	});
 
 	it("does not admit another backup while exclusive creation is active", async () => {
