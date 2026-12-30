@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import fp from "fastify-plugin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as runtime from "../../lib/backup/restore-runtime-admission.js";
+import * as client from "../../lib/backup/restore-runtime-client.js";
 import {
 	withCleanupMaintenanceGuard,
 	withIndependentCleanupOperationGuard,
@@ -154,6 +155,60 @@ describe("periodic checks during SQLite contention", () => {
 			consecutiveFailures: 0,
 		});
 	});
+
+	it.each(["wait", "rejected read"])(
+		"preserves Pulse and Queue Cleaner failures after retirement during a %s",
+		async (stage) => {
+			const proof = new Error("busy config proof");
+			vi.spyOn(client, "isSqliteReadAdmissionBusy").mockImplementation((error) => error === proof);
+			await app.register(queueCleaner);
+			await app.ready();
+			const job = JOB_ID.queueCleaner;
+			const scheduler = app.queueCleanerScheduler;
+			instances.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("previous failure"));
+			await vi.advanceTimersByTimeAsync(60_000);
+			const previous = app.schedulerRegistry.getStatus(job);
+			const health = scheduler.getHealth();
+			expect(previous?.consecutiveFailures).toBe(1);
+			expect(health.consecutiveFailures).toBeGreaterThan(0);
+
+			instances.mockResolvedValueOnce([]).mockRejectedValueOnce(proof);
+			const restart = () => {
+				scheduler.stop();
+				scheduler.start(app);
+			};
+			if (stage === "wait") {
+				vi.mocked(delay).mockImplementationOnce(async () => restart());
+			} else {
+				vi.mocked(delay).mockResolvedValueOnce(undefined);
+				instances.mockImplementationOnce(async () => {
+					restart();
+					throw proof;
+				});
+			}
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(delay).toHaveBeenCalledOnce();
+			expect(instances).toHaveBeenCalledTimes(stage === "wait" ? 4 : 5);
+			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+				totalRuns: previous?.totalRuns,
+				totalFailures: previous?.totalFailures,
+				lastError: previous?.lastError,
+				lastSuccessAt: previous?.lastSuccessAt,
+				consecutiveFailures: 1,
+			});
+			expect(scheduler.getHealth()).toMatchObject({
+				consecutiveFailures: health.consecutiveFailures,
+				lastSuccessfulTick: health.lastSuccessfulTick,
+				lastError: health.lastError,
+			});
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+				totalRuns: 2,
+				consecutiveFailures: 0,
+			});
+			expect(scheduler.getHealth().consecutiveFailures).toBe(0);
+		},
+	);
 
 	it("abandons a retired check before asking a busy runtime for a new proof", async () => {
 		await app.register(queueCleaner);

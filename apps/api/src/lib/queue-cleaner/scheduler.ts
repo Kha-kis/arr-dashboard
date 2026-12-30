@@ -10,7 +10,13 @@ import {
 import { loggers } from "../logger.js";
 import type { QueueCleanerConfig } from "../prisma.js";
 import {
+	selectEnabledCleanerConfigs,
+	selectedConfig,
+	selectStrikeDecayConfigs,
+} from "../scheduler-registry/scheduled-config-read.js";
+import {
 	passthroughTickWrapper,
+	RetiredConfigReadError,
 	type TickWrapper,
 } from "../scheduler-registry/scheduler-registry.js";
 import { withTimeout } from "../utils/delay.js";
@@ -30,8 +36,10 @@ import { queueCleanerSqliteDiagnosticsFrom } from "./sqlite-contention-diagnosti
 
 const log = loggers.scheduler;
 
+type ScheduledConfig = QueueCleanerConfig & { instance: { userId: string } };
+
 interface ScheduledClean {
-	sameSchedule(config: QueueCleanerConfig & { instance: { userId: string } }): boolean;
+	sameSchedule(config: ScheduledConfig): boolean;
 	onReportingDeadline(): void;
 }
 
@@ -55,7 +63,7 @@ export class SchedulerNotInitializedError extends Error {
 class QueueCleanerScheduler {
 	private app: FastifyInstance | null = null;
 	private running = false;
-	private scheduleGeneration = 0;
+	private scheduledReads = new AbortController();
 	private intervalId: NodeJS.Timeout | null = null;
 	private trackTick: TickWrapper = passthroughTickWrapper;
 	private trackClean: TickWrapper = passthroughTickWrapper;
@@ -163,9 +171,9 @@ class QueueCleanerScheduler {
 		}
 
 		this.running = true;
-		const generation = ++this.scheduleGeneration;
-		const current = () =>
-			this.running && !this.shuttingDown && generation === this.scheduleGeneration;
+		this.scheduledReads = new AbortController();
+		const { signal } = this.scheduledReads;
+		const current = () => this.running && !this.shuttingDown && !signal.aborted;
 
 		this.intervalId = setInterval(() => {
 			if (!current()) return;
@@ -185,7 +193,7 @@ class QueueCleanerScheduler {
 						this.lastSuccessfulTick = new Date();
 					})
 					.catch((error) => {
-						if (!tickStarted && !current()) return;
+						if ((!tickStarted || error instanceof RetiredConfigReadError) && !current()) return;
 						// Track failures for health monitoring
 						this.consecutiveTickFailures++;
 						this.lastTickError = getErrorMessage(error, "Unknown error");
@@ -209,6 +217,7 @@ class QueueCleanerScheduler {
 			this.intervalId = null;
 		}
 
+		this.scheduledReads.abort();
 		this.running = false;
 	}
 
@@ -528,6 +537,7 @@ class QueueCleanerScheduler {
 			// Then process scheduled cleans
 			await this.processScheduledCleans(current);
 		} catch (error) {
+			if (error instanceof RetiredConfigReadError) throw error;
 			log.error({ err: error }, "Queue cleaner tick error");
 			// Re-throw so outer handler tracks failure for health monitoring
 			throw error;
@@ -542,13 +552,16 @@ class QueueCleanerScheduler {
 		if (!this.app) return;
 
 		try {
-			// Get all configs with strike system enabled
-			const configs = await this.app.prisma.queueCleanerConfig.findMany({
-				where: { strikeSystemEnabled: true },
-				select: { instanceId: true, strikeDecayHours: true },
-			});
+			const { signal } = this.scheduledReads;
+			const configs = selectedConfig(
+				await selectStrikeDecayConfigs(this.app.prisma, signal),
+				signal,
+			);
+			if (signal.aborted) throw new RetiredConfigReadError();
 
 			for (const config of configs) {
+				// stop/start can happen while the preceding DELETE settles.
+				if (signal.aborted) throw new RetiredConfigReadError();
 				if (this.shuttingDown) return;
 				const decayCutoff = new Date(Date.now() - config.strikeDecayHours * 60 * 60 * 1000);
 
@@ -571,6 +584,7 @@ class QueueCleanerScheduler {
 			this.consecutiveDecayFailures = 0;
 			this.lastDecayError = null;
 		} catch (error) {
+			if (error instanceof RetiredConfigReadError) throw error;
 			// Track consecutive failures for health monitoring
 			this.consecutiveDecayFailures++;
 			this.lastDecayError = getErrorMessage(error, "Unknown error");
@@ -592,19 +606,19 @@ class QueueCleanerScheduler {
 		if (!app || !current()) return;
 		const now = new Date();
 
-		const configs = await app.prisma.queueCleanerConfig
-			.findMany({
-				where: { enabled: true },
-				include: { instance: true },
-			})
-			.catch((error: unknown) => {
-				log.error(
-					{ err: error, stage: "enabled-config-read" },
-					"Queue Cleaner scheduled configuration read failed",
-				);
-				// Keep the tick's health summary useful without exposing database details.
-				throw new Error("Queue Cleaner scheduled configuration read failed", { cause: error });
-			});
+		const { signal } = this.scheduledReads;
+		let configs: ScheduledConfig[];
+		try {
+			configs = selectedConfig(await selectEnabledCleanerConfigs(app.prisma, signal), signal);
+		} catch (error) {
+			if (error instanceof RetiredConfigReadError) throw error;
+			log.error(
+				{ err: error, stage: "enabled-config-read" },
+				"Queue Cleaner scheduled configuration read failed",
+			);
+			// Keep the tick's health summary useful without exposing database details.
+			throw new Error("Queue Cleaner scheduled configuration read failed", { cause: error });
+		}
 
 		if (!current()) return;
 		const dueConfigs = configs.filter((config) => {

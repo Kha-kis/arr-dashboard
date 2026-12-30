@@ -7,7 +7,12 @@ import {
 } from "../library-cleanup/cleanup-maintenance-gate.js";
 import type { NotificationPayload } from "../notifications/types.js";
 import {
+	selectBackupSettings,
+	selectedConfig,
+} from "../scheduler-registry/scheduled-config-read.js";
+import {
 	passthroughTickWrapper,
+	RetiredConfigReadError,
 	type TickWrapper,
 } from "../scheduler-registry/scheduler-registry.js";
 import { getErrorMessage } from "../utils/error-message.js";
@@ -18,12 +23,13 @@ const CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 
 export class BackupScheduler {
 	private intervalId: NodeJS.Timeout | null = null;
-	private scheduleGeneration = 0;
+	private scheduledReads = new AbortController();
 	private admissionClosed = false;
 	private pendingChecks = new Set<Promise<void>>();
 	private shutdownPromise: Promise<void> | null = null;
 	private backupService: BackupService;
 	private isRunning = false;
+	private backupAttempt = 0;
 	private notifyFn?: (payload: NotificationPayload) => Promise<void>;
 	private trackTick: TickWrapper;
 
@@ -65,15 +71,16 @@ export class BackupScheduler {
 		}
 
 		this.logger.info("Starting backup scheduler");
-		const generation = ++this.scheduleGeneration;
+		this.scheduledReads = new AbortController();
+		const { signal } = this.scheduledReads;
 
 		// Then check every minute
 		this.intervalId = setInterval(() => {
-			void this.runCheck(generation, "Failed to run scheduled backup check");
+			void this.runCheck(signal, "Failed to run scheduled backup check");
 		}, CHECK_INTERVAL_MS);
 
 		// Install admission before the immediate startup check enters its wrapper.
-		void this.runCheck(generation, "Failed to run initial backup check");
+		void this.runCheck(signal, "Failed to run initial backup check");
 	}
 
 	/**
@@ -81,6 +88,7 @@ export class BackupScheduler {
 	 */
 	stop() {
 		if (this.intervalId) {
+			this.scheduledReads.abort();
 			clearInterval(this.intervalId);
 			this.intervalId = null;
 			this.logger.info("Backup scheduler stopped");
@@ -102,9 +110,8 @@ export class BackupScheduler {
 		return this.shutdownPromise;
 	}
 
-	private async runCheck(generation: number, errorMessage: string): Promise<void> {
-		const current = () =>
-			!this.admissionClosed && Boolean(this.intervalId) && generation === this.scheduleGeneration;
+	private async runCheck(signal: AbortSignal, errorMessage: string): Promise<void> {
+		const current = () => !this.admissionClosed && Boolean(this.intervalId) && !signal.aborted;
 		if (!current()) return;
 		let settle!: () => void;
 		const completion = new Promise<void>((resolve) => {
@@ -113,10 +120,11 @@ export class BackupScheduler {
 		this.pendingChecks.add(completion);
 		try {
 			await this.trackTick(
-				() => (current() ? this.checkAndRunBackup() : Promise.resolve()),
+				() => (current() ? this.checkAndRunBackup(signal) : Promise.resolve()),
 				current,
 			);
 		} catch (err) {
+			if (err instanceof RetiredConfigReadError) return;
 			if (err instanceof CleanupMaintenanceConflictError) {
 				this.logger.debug("Backup check paused during database maintenance");
 			} else {
@@ -136,22 +144,23 @@ export class BackupScheduler {
 	 * multi-instance deployments (e.g., multiple Docker containers sharing a database),
 	 * consider implementing a database advisory lock or a distributed lock mechanism.
 	 */
-	private async checkAndRunBackup() {
-		return withCleanupOperationGuard(() => this.checkAndRunBackupGuarded());
+	private async checkAndRunBackup(signal = this.scheduledReads.signal) {
+		return withCleanupOperationGuard(() => this.checkAndRunBackupGuarded(signal));
 	}
 
-	private async checkAndRunBackupGuarded() {
+	private async checkAndRunBackupGuarded(signal: AbortSignal) {
 		// In-flight guard: prevent overlapping backup runs
 		if (this.isRunning) {
 			this.logger.debug("Backup already running, skipping this check");
 			return;
 		}
 
+		// Overlapping settings reads may drain together. Once either check starts
+		// a backup, an older read must not run it again, even if bookkeeping failed.
+		const observedAttempt = this.backupAttempt;
 		try {
-			// Get backup settings
-			const settings = await this.prisma.backupSettings.findUnique({
-				where: { id: 1 },
-			});
+			const settings = selectedConfig(await selectBackupSettings(this.prisma, signal), signal);
+			if (observedAttempt !== this.backupAttempt) return;
 
 			// No settings or disabled
 			if (!settings?.enabled || settings.intervalType === "DISABLED") {
@@ -166,6 +175,7 @@ export class BackupScheduler {
 
 			// Set running flag before executing backup
 			this.isRunning = true;
+			this.backupAttempt++;
 
 			this.logger.info(
 				{
@@ -221,6 +231,7 @@ export class BackupScheduler {
 				this.isRunning = false;
 			}
 		} catch (error) {
+			if (error instanceof RetiredConfigReadError) throw error;
 			this.logger.error({ err: error }, "Error checking/running scheduled backup");
 
 			await this.notifyFn?.({
