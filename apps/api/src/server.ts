@@ -79,22 +79,27 @@ async function validateSession(
 	const disconnected = new AbortController();
 	const cancel = () => disconnected.abort();
 	const signal = AbortSignal.any([closing, disconnected.signal]);
-	const check = (wait = 0) => {
+	const check = () => {
+		const remaining = deadline - performance.now();
 		if (
 			signal.aborted ||
 			reply.raw.destroyed ||
 			reply.sent ||
 			runtime !== app.restoreRuntime ||
-			performance.now() + wait >= deadline
+			remaining <= 0
 		)
 			throw refusal;
+		return remaining;
 	};
 	reply.raw.once("close", cancel);
 	try {
-		// Keep the 100 ms proof unchanged. Space out two fresh probes so a
-		// burst of reads does not continuously contend with the writer.
-		for (const ms of [200, 1_200]) {
-			check(ms);
+		// Keep the full pause when it fits. Otherwise leave time for the
+		// final proof without issuing back-to-back checks against the writer.
+		const minimumPauseMs = 200;
+		for (const preferred of [minimumPauseMs, 1_200]) {
+			const remaining = check();
+			const ms = preferred < remaining ? preferred : Math.floor(remaining) - minimumPauseMs;
+			if (ms < minimumPauseMs) throw refusal;
 			try {
 				await delay(ms, undefined, { signal });
 			} catch (error) {
