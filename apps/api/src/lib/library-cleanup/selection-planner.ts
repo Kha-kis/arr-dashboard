@@ -14,6 +14,8 @@ export interface CleanupSelectionCandidate<T> {
 }
 
 export interface CleanupSelectionRetry<T> extends CleanupSelectionCandidate<T> {
+	/** The claim can only expire its own durable marker, without any provider call. */
+	expiryOnly?: boolean;
 	id: string;
 	reviewedAt: Date | null;
 	createdAt: Date;
@@ -58,6 +60,7 @@ interface ApprovalSelectionInput<TFresh, TRetry> {
 
 interface DirectSelectionInput<TFresh, TRetry> {
 	mode: "direct";
+	approvalExclusions?: ReadonlyMap<string, string>;
 	limit: number;
 	fresh: Array<CleanupSelectionCandidate<TFresh>>;
 	pendingRetries: Array<CleanupSelectionRetry<TRetry>>;
@@ -231,7 +234,11 @@ export function planCleanupSelection<TFresh, TRetry = never>(
 	const uniquePendingRetries: Array<CleanupSelectionRetry<TRetry>> = [];
 	const pendingKeys = new Set<string>();
 	for (const retry of orderedPendingRetries) {
-		if (pendingKeys.has(retry.key)) {
+		// A held sibling must not crowd out the marker's own expiry, regardless of order.
+		const held = input.approvalExclusions?.get(retry.key);
+		if (held && !retry.expiryOnly) {
+			decisions.push({ candidate: retry, disposition: "deferred_approval", reason: held });
+		} else if (pendingKeys.has(retry.key)) {
 			duplicatePendingRetries.push(retry);
 		} else {
 			pendingKeys.add(retry.key);
@@ -249,7 +256,10 @@ export function planCleanupSelection<TFresh, TRetry = never>(
 	const freshCandidates: Array<CleanupSelectionCandidate<TFresh>> = [];
 	const freshKeys = new Set<string>();
 	for (const candidate of input.fresh) {
-		if (
+		const held = input.approvalExclusions?.get(candidate.key);
+		if (held) {
+			decisions.push({ candidate, disposition: "deferred_approval", reason: held });
+		} else if (
 			pendingKeys.has(candidate.key) ||
 			inFlightKeys.has(candidate.key) ||
 			freshKeys.has(candidate.key)

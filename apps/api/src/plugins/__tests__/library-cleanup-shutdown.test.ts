@@ -323,7 +323,12 @@ async function boot(
 		expect(options.mode).toBe("recovery");
 		if (args.data.status === "expired" && args.where?.id === recoveryId) {
 			expect(args).toEqual({
-				where: { id: recoveryId, status: "pending", expiresAt: { lt: new Date() } },
+				where: {
+					id: recoveryId,
+					status: "pending",
+					lastExecutionError: null,
+					expiresAt: { lt: new Date() },
+				},
 				data: {
 					status: "expired",
 					reviewedAt: new Date(),

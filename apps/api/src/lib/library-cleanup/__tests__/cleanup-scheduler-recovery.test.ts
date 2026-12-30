@@ -37,6 +37,10 @@ import {
 } from "../cleanup-maintenance-gate.js";
 import { CleanupScheduler } from "../cleanup-scheduler.js";
 
+async function runInFixture<T>(this: unknown, work: (tx: unknown) => Promise<T>) {
+	return work(this);
+}
+
 describe("library cleanup scheduler recovery", () => {
 	afterEach(() => {
 		vi.useRealTimers();
@@ -123,6 +127,7 @@ describe("library cleanup scheduler recovery", () => {
 
 	it("retries durable media-server scans even when cleanup is disabled or not due", async () => {
 		const prisma = {
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -151,6 +156,7 @@ describe("library cleanup scheduler recovery", () => {
 			new Error("approval query unavailable"),
 		);
 		const prisma = {
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -188,6 +194,7 @@ describe("library cleanup scheduler recovery", () => {
 			durationMs: 1,
 		});
 		const prisma = {
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: vi.fn().mockResolvedValue({ count: 0 }),
@@ -444,6 +451,7 @@ describe("library cleanup scheduler recovery", () => {
 			},
 		);
 		const prisma = {
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany: approvalUpdateMany,
@@ -532,6 +540,7 @@ describe("library cleanup scheduler recovery", () => {
 			},
 		);
 		const prisma = {
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				updateMany,
@@ -643,6 +652,7 @@ describe("library cleanup scheduler recovery", () => {
 		);
 		const prisma = {
 			libraryCleanupAuditEvent: { create: auditCreate },
+			$transaction: runInFixture,
 			libraryCleanupApproval: {
 				findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 				findMany: approvalFindMany,
@@ -704,6 +714,7 @@ describe("library cleanup scheduler recovery", () => {
 		};
 		const scheduler = new CleanupScheduler(
 			{
+				$transaction: runInFixture,
 				libraryCleanupApproval: {
 					findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 					updateMany,
@@ -754,6 +765,7 @@ describe("library cleanup scheduler recovery", () => {
 		const notify = vi.fn(() => notificationBlocked);
 		const scheduler = new CleanupScheduler(
 			{
+				$transaction: runInFixture,
 				libraryCleanupApproval: {
 					findFirst: vi.fn().mockResolvedValue({ id: "existing" }),
 					updateMany,

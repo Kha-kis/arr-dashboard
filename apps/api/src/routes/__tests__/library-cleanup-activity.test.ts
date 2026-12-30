@@ -164,6 +164,7 @@ describe("library cleanup activity route", () => {
 		setupAuthInjection(app);
 		registerTestErrorHandler(app);
 		app.decorate("prisma", {
+			$transaction: (work: (tx: unknown) => Promise<unknown>) => work(app.prisma),
 			$queryRaw: queryRaw,
 			libraryCleanupAuditEvent: {
 				findMany,

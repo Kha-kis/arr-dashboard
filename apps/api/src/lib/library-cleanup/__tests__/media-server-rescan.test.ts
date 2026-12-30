@@ -1410,14 +1410,14 @@ describe("durable media-server rescans", () => {
 		expect(fixture.plexClient.refreshSection).not.toHaveBeenCalled();
 	});
 
-	it("keeps scan failure independent from the executed cleanup approval", async () => {
+	it("keeps pre-dispatch discovery failure independent from the executed approval", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-08-04T12:00:00.000Z"));
 		const fixture = deps({
 			instances: [instance("plex-1", "PLEX")],
 			scans: [scan("scan-plex", "plex-1", "PLEX")],
 		});
-		fixture.plexClient.refreshSection.mockRejectedValue(new Error("offline"));
+		fixture.plexClient.getLibrarySections.mockRejectedValue(new Error("offline"));
 
 		const result = await triggerMediaServerRescansForApproval(fixture.deps, "user-1", "approval-1");
 		expect(result).toMatchObject({ targets: 1, triggered: 0, failed: 1 });
@@ -1551,7 +1551,7 @@ describe("durable media-server rescans", () => {
 			instances: [instance("plex-1", "PLEX")],
 			scans: [pendingScan],
 		});
-		fixture.plexClient.refreshSection.mockRejectedValue(new Error("offline"));
+		fixture.plexClient.getLibrarySections.mockRejectedValue(new Error("offline"));
 		fixture.prisma.libraryCleanupMediaServerScan.findMany
 			.mockResolvedValueOnce([pendingScan])
 			.mockResolvedValueOnce([{ status: "failed", attemptCount: 1 }]);
@@ -1941,7 +1941,21 @@ describe("durable media-server rescans", () => {
 		expect(rows.map((row) => row.status)).toEqual(["triggered", "triggered"]);
 	});
 
-	it("uses a healthy equivalent instance when the first physical-server record is broken", async () => {
+	it("does not repeat a Plex section through another alias after a lost reply", async () => {
+		const rows = [scan("first", "plex-1", "PLEX"), scan("second", "plex-2", "PLEX")];
+		const fixture = deps({ instances: [instance("plex-1", "PLEX"), instance("plex-2", "PLEX")] });
+		installStatefulScanStore(fixture, rows, [approval()]);
+		fixture.plexClient.refreshSection.mockRejectedValueOnce(new Error("reply lost"));
+		const result = await triggerMediaServerRescansForApproval(fixture.deps, "user-1", "approval-1");
+		expect(fixture.plexClient.refreshSection).toHaveBeenCalledExactlyOnceWith("movies");
+		expect(result).toMatchObject({ triggered: 0, failed: 0 });
+		expect(result.warnings).toContainEqual(expect.stringContaining("may have completed"));
+		expect(rows.map((row) => row.status)).toEqual(["triggering", "triggering"]);
+		expect(rows.every((row) => row.completedSectionIds === "[]")).toBe(true);
+	});
+
+	it("holds the shared lease when the first alias loses a refresh reply", async () => {
+		const accepted: string[] = [];
 		const rows = [
 			scan("scan-broken", "jellyfin-1", "JELLYFIN"),
 			scan("scan-healthy", "jellyfin-2", "JELLYFIN", {
@@ -1952,9 +1966,21 @@ describe("durable media-server rescans", () => {
 			instances: [instance("jellyfin-1", "JELLYFIN"), instance("jellyfin-2", "JELLYFIN")],
 		});
 		installStatefulScanStore(fixture, rows, [approval()]);
+		const lease = {
+			create: vi
+				.fn()
+				.mockResolvedValueOnce({})
+				.mockRejectedValue(Object.assign(new Error("held"), { code: "P2002" })),
+			updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+			deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+		};
+		Object.assign(fixture.prisma, { libraryCleanupMediaServerScanLease: lease });
 		const brokenClient = {
 			getPublicInfo: vi.fn().mockRejectedValue(new Error("instance unavailable")),
-			refreshLibrary: vi.fn().mockRejectedValue(new Error("instance unavailable")),
+			refreshLibrary: vi.fn(async () => {
+				accepted.push("first");
+				throw new Error("synthetic reply loss");
+			}),
 		};
 		(
 			fixture.deps as unknown as {
@@ -1964,10 +1990,42 @@ describe("durable media-server rescans", () => {
 			serviceInstance.id === "jellyfin-1" ? brokenClient : fixture.jellyfinClient,
 		);
 
+		fixture.jellyfinClient.refreshLibrary.mockImplementationOnce(async () => {
+			accepted.push("alias");
+		});
+		const result = await triggerMediaServerRescansForApproval(fixture.deps, "user-1", "approval-1");
+
+		expect(accepted).toEqual(["first"]);
+		expect(result.triggered).toBe(0);
+		expect(result.warnings).toContainEqual(expect.stringContaining("may have completed"));
+		expect(rows.map((row) => row.status)).toEqual(["triggering", "triggering"]);
+		expect(lease.deleteMany).not.toHaveBeenCalled();
+		await triggerMediaServerRescansForApproval(fixture.deps, "user-1", "approval-1");
+		expect(accepted).toEqual(["first"]);
+	});
+	it("uses a healthy alias if client creation fails before dispatch", async () => {
+		const rows = [
+			scan("scan-broken", "jellyfin-1", "JELLYFIN"),
+			scan("scan-healthy", "jellyfin-2", "JELLYFIN", {
+				targetKey: "JELLYFIN:jellyfin-2:movie",
+			}),
+		];
+		const fixture = deps({
+			instances: [instance("jellyfin-1", "JELLYFIN"), instance("jellyfin-2", "JELLYFIN")],
+		});
+		installStatefulScanStore(fixture, rows, [approval()]);
+		const buildClient = vi.fn((serviceInstance: ReturnType<typeof instance>) => {
+			if (serviceInstance.id === "jellyfin-1") throw new Error("client unavailable");
+			return fixture.jellyfinClient;
+		});
+		(
+			fixture.deps as unknown as { jellyfinCacheClientFactory: typeof buildClient }
+		).jellyfinCacheClientFactory = buildClient;
+
 		const result = await triggerMediaServerRescansForApproval(fixture.deps, "user-1", "approval-1");
 
 		expect(result).toMatchObject({ targets: 2, triggered: 2, failed: 0 });
-		expect(brokenClient.refreshLibrary).toHaveBeenCalledOnce();
+		expect(buildClient).toHaveBeenCalledTimes(2);
 		expect(fixture.jellyfinClient.refreshLibrary).toHaveBeenCalledOnce();
 		expect(rows.map((row) => row.status)).toEqual(["triggered", "triggered"]);
 	});
@@ -2389,10 +2447,10 @@ describe("durable media-server rescans", () => {
 
 		expect(fixture.plexClient.refreshSection).toHaveBeenCalledOnce();
 		expect(rows.find((row) => row.id === "scan-new-plex")?.status).toBe("triggered");
-		expect(rows.find((row) => row.id === "scan-old-jellyfin")?.status).toBe("failed");
+		expect(rows.find((row) => row.id === "scan-old-jellyfin")?.status).toBe("triggering");
 	});
 
-	it("attempts each failed target only once in a coalesced batch", async () => {
+	it("holds an uncertain request without stopping a distinct operation in the same batch", async () => {
 		const rows = [
 			scan("scan-plex", "plex-1", "PLEX"),
 			scan("scan-jellyfin", "jellyfin-1", "JELLYFIN"),
@@ -2405,7 +2463,9 @@ describe("durable media-server rescans", () => {
 
 		const result = await triggerCoalescedMediaServerRescans(fixture.deps, "user-1", ["approval-1"]);
 
-		expect(result).toMatchObject({ targets: 2, triggered: 1, failed: 1 });
+		expect(result).toMatchObject({ targets: 2, triggered: 1, failed: 0 });
+		expect(result.warnings).toContainEqual(expect.stringContaining("may have completed"));
+		expect(rows[1]).toMatchObject({ status: "triggering" });
 		expect(fixture.plexClient.refreshSection).toHaveBeenCalledOnce();
 		expect(fixture.jellyfinClient.refreshLibrary).toHaveBeenCalledOnce();
 	});

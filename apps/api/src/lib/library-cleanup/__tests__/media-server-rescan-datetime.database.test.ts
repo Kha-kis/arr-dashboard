@@ -61,18 +61,29 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 });
 
-async function createFixture(scanStatus = 204, attemptCount = 0) {
+async function createFixture(
+	scanStatus: number | "disconnect" = 204,
+	attemptCount = 0,
+	identityStatus = 200,
+) {
 	const routes: string[] = [];
 	const server = createServer((request, response) => {
 		routes.push(`${request.method} ${request.url}`);
 		if (!request.headers.authorization?.startsWith('MediaBrowser Token="fixture-only-token",')) {
 			response.statusCode = 401;
 		} else if (request.method === "GET" && request.url === "/System/Info") {
+			response.statusCode = identityStatus;
 			response.setHeader("content-type", "application/json");
 			response.end(JSON.stringify({ Id: "fixture-server", ServerName: "Fixture", Version: "1.0" }));
 			return;
 		} else if (request.method === "POST" && request.url === "/Library/Refresh") {
+			if (scanStatus === "disconnect") {
+				scanStatus = 204;
+				response.destroy();
+				return;
+			}
 			response.statusCode = scanStatus;
+			scanStatus = 204;
 		} else {
 			response.statusCode = 404;
 		}
@@ -226,11 +237,11 @@ describe("real media-server scan SQLite date writers", () => {
 		{ attemptCount: 0, delay: 60_000 },
 		{ attemptCount: 1, delay: 120_000 },
 		{ attemptCount: 20, delay: 21_600_000 },
-	])("persists exact canonical retry delay $delay after a real provider failure", async (input) => {
-		const fixture = await createFixture(400, input.attemptCount);
+	])("persists exact canonical retry delay $delay after a failed identity read", async (input) => {
+		const fixture = await createFixture(204, input.attemptCount, 400);
 		const result = await triggerMediaServerRescansForApproval(fixture.deps, "owner", "approval");
 		expect(result).toMatchObject({ targets: 1, triggered: 0, failed: 1 });
-		expect(fixture.routes).toEqual(["GET /System/Info", "POST /Library/Refresh"]);
+		expect(fixture.routes).toEqual(["GET /System/Info"]);
 		const failed = fixture.scans.find((row) => row.status === "failed");
 		if (!failed) throw new Error("expected durable scan failure");
 		expect(failed.requestStartedAt).toMatch(canonical);
@@ -243,15 +254,59 @@ describe("real media-server scan SQLite date writers", () => {
 			expect(lease.updatedAt).toMatch(canonical);
 			expect(lease.userId).toBe("owner");
 		}
-		expect(fixture.leases.length).toBeGreaterThanOrEqual(3);
+		// The identity failure occurs before the last pre-dispatch renewal.
+		expect(fixture.leases).toHaveLength(2);
 		expect(await fixture.client.libraryCleanupMediaServerScanLease.count()).toBe(0);
 		// Database eligibility prevents an immediate retry and another HTTP scan.
 		expect(
 			await triggerMediaServerRescansForApproval(fixture.deps, "owner", "approval"),
 		).toMatchObject({ targets: 0, triggered: 0, failed: 0 });
-		expect(fixture.routes).toHaveLength(2);
+		expect(fixture.routes).toHaveLength(1);
 	});
 
+	it.each([400, "disconnect"] as const)(
+		"keeps the lease after dispatch (%s) and recovers a stale scan once",
+		async (status) => {
+			const fixture = await createFixture(status);
+			const trigger = () => triggerMediaServerRescansForApproval(fixture.deps, "owner", "approval");
+			const post = ["GET /System/Info", "POST /Library/Refresh"];
+			const result = await trigger();
+			expect(result).toMatchObject({ targets: 1, triggered: 0, failed: 0 });
+			expect(result.warnings.join(" ")).toContain("may have completed");
+			expect(fixture.routes).toEqual(post);
+			const scan = await fixture.client.libraryCleanupMediaServerScan.findUniqueOrThrow({
+				where: { id: "scan" },
+			});
+			const lease = await fixture.client.libraryCleanupMediaServerScanLease.findUniqueOrThrow({
+				where: { operationKey: fixture.operationKey },
+			});
+			expect(scan).toMatchObject({
+				status: "triggering",
+				executionToken: lease.executionToken,
+				attemptCount: 1,
+				nextAttemptAt: null,
+			});
+			expect(scan.requestStartedAt).toBeInstanceOf(Date);
+			expect(fixture.leases.length).toBeGreaterThanOrEqual(3);
+			for (const observed of fixture.leases) {
+				expect(observed.createdAt).toMatch(canonical);
+				expect(observed.updatedAt).toMatch(canonical);
+				expect(observed.executionToken).toBe(lease.executionToken);
+			}
+			await trigger();
+			expect(fixture.routes).toEqual(post);
+			expect(await fixture.client.libraryCleanupMediaServerScanLease.count()).toBe(1);
+			fixture.db
+				.prepare(
+					"UPDATE library_cleanup_media_server_scan_leases SET updatedAt = '2000-01-01T00:00:00.000+00:00' WHERE operationKey = ?",
+				)
+				.run(fixture.operationKey);
+			expect(await trigger()).toMatchObject({ targets: 1, triggered: 1, failed: 0 });
+			expect(await fixture.client.libraryCleanupMediaServerScanLease.count()).toBe(0);
+			await trigger();
+			expect(fixture.routes).toEqual([...post, ...post]);
+		},
+	);
 	it("reclaims only a stale operation lease, renews canonical dates and releases the exact owner", async () => {
 		const fixture = await createFixture();
 		await fixture.client.libraryCleanupMediaServerScanLease.create({

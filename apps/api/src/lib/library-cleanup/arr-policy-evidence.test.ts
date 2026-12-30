@@ -28,6 +28,7 @@ describe("arrPolicyEvidenceFromRaw", () => {
 				sizeOnDisk: true,
 				rating: false,
 				imdbRating: false,
+				videoDynamicRange: null,
 			});
 		},
 	);
@@ -41,9 +42,24 @@ describe("arrPolicyEvidenceFromRaw", () => {
 				sizeOnDisk: false,
 				rating: false,
 				imdbRating: false,
+				videoDynamicRange: null,
 			});
 		},
 	);
+
+	it.each([
+		["radarr", "movieFile"],
+		["sonarr", "episodeFile"],
+	])("requires raw media info for %s dynamic range", (service, key) => {
+		const range = (file: unknown) =>
+			arrPolicyEvidenceFromRaw({ [key]: file }, service).videoDynamicRange;
+		expect(range({ videoDynamicRange: "" })).toBeNull();
+		expect(range({ mediaInfo: {} })).toBeNull();
+		expect(range({ mediaInfo: { videoDynamicRange: false } })).toBeNull();
+		for (const value of [null, "", " "])
+			expect(range({ mediaInfo: { videoDynamicRange: value } })).toBe("empty");
+		expect(range({ mediaInfo: { videoDynamicRange: "HDR10" } })).toBe("present");
+	});
 
 	it("rejects malformed numeric availability fields", () => {
 		expect(
@@ -57,6 +73,7 @@ describe("arrPolicyEvidenceFromRaw", () => {
 			sizeOnDisk: false,
 			rating: false,
 			imdbRating: false,
+			videoDynamicRange: null,
 		});
 	});
 

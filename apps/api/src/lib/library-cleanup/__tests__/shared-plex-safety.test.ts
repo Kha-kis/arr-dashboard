@@ -4,8 +4,11 @@ import {
 	encodeJellyfinLibraryGenerationMetadata,
 	fingerprintJellyfinLibraryRows,
 } from "../../jellyfin/jellyfin-generation-metadata.js";
+import { buildLibraryItem } from "../../library/library-item-builder.js";
 import { createPlexTargetLedgerBinding } from "../../plex/plex-generation-target-ledger.js";
 import { Prisma } from "../../prisma.js";
+import { arrPolicyEvidenceFromRaw } from "../arr-policy-evidence.js";
+import { evaluateItemPolicyState } from "../rule-evaluators.js";
 
 const jellyfinRefresh = vi.hoisted(() => ({
 	library: vi.fn(),
@@ -685,6 +688,7 @@ function makeDeps(options: TestOptions = {}) {
 	};
 	const deps: CleanupExecutorDeps = {
 		prisma: {
+			$transaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) => work(deps.prisma)),
 			labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
 			libraryCleanupConfig: {
 				findUnique: vi.fn(async () => ({
@@ -2611,9 +2615,12 @@ describe("shared Plex deletion safety", () => {
 		const result = await executeCleanupRun(fixture.deps, "user-1");
 
 		expect(result).toMatchObject({ status: "completed", itemsFlagged: 1, itemsSkipped: 0 });
-		expect(authority.transaction).not.toHaveBeenCalled();
-		expect(authority.rootCreate).toHaveBeenCalledOnce();
-		const created = authority.rootCreate.mock.calls[0]?.[0] as {
+		// The run owner is locked for insertion, but there is no provider to lock.
+		expect(authority.transaction).toHaveBeenCalledOnce();
+		expect(authority.rowLock).not.toHaveBeenCalled();
+		expect(authority.rootCreate).not.toHaveBeenCalled();
+		expect(authority.transactionCreate).toHaveBeenCalledOnce();
+		const created = authority.transactionCreate.mock.calls[0]?.[0] as {
 			data: { safetySnapshot: string };
 		};
 		const safetyEnvelope = JSON.parse(created.data.safetySnapshot);
@@ -2788,6 +2795,205 @@ describe("shared Plex deletion safety", () => {
 		expect(fixture.deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		["approved", 101, "another-radarr"],
+		["pending", 102, "radarr-4k"],
+		["approved", 102, "radarr-4k"],
+		["executing", 102, "radarr-4k"],
+		["expired", 101, "radarr-4k"],
+	] as const)(
+		"respects %s approval ownership before spending the run limit (item %i with owner on %s)",
+		async (status, selected, holderInstance) => {
+			const { deps } = makeDeps({ mediaPartCount: 1 });
+			vi.mocked(deps.prisma.libraryCleanupConfig.findUnique).mockResolvedValue({
+				...dryRunConfig(1),
+				dryRunMode: false,
+				requireApproval: true,
+			} as never);
+			vi.mocked(deps.prisma.libraryCache.findMany).mockResolvedValue([
+				matchingDryRunCacheItem({ id: "cache-held", arrItemId: 101 }),
+				matchingDryRunCacheItem({ id: "cache-other", arrItemId: 102 }),
+			] as never);
+			// A conflict outside the first 500 rows must still reserve the target.
+			const held = Array.from({ length: 501 }, (_, i) =>
+				approvalRecord({
+					id: `approval-${i}`,
+					configId: "config-1",
+					arrItemId: i === 500 ? 101 : 1_000 + i,
+					instanceId: holderInstance,
+					status,
+				}),
+			);
+			const read = vi.mocked(deps.prisma.libraryCleanupApproval.findMany);
+			read.mockImplementation((async ({
+				where,
+				take,
+			}: {
+				where: Prisma.LibraryCleanupApprovalWhereInput;
+				take?: number;
+			}) => {
+				if (!where.OR) return [];
+				expect(where.config).toEqual({ userId: "user-1" });
+				expect(where.configId).toBe("config-1");
+				const owns = where.OR.some(({ status: filter }) =>
+					typeof filter === "string"
+						? filter === status
+						: Array.isArray(filter?.in) && filter.in.includes(status),
+				);
+				return owns ? held.slice(0, take) : [];
+			}) as never);
+			const preview = await executeCleanupPreview(deps, "user-1");
+			expect(preview.details).toContainEqual(
+				expect.objectContaining({ arrItemId: selected, previewDisposition: "selected" }),
+			);
+			expect(deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
+			await executeCleanupRun(deps, "user-1");
+			const creates = vi.mocked(deps.prisma.libraryCleanupApproval.create).mock.calls;
+			expect(creates.map(([query]) => query.data.arrItemId)).toEqual([selected]);
+		},
+	);
+
+	it("refuses an approval if another run took the lease after selection", async () => {
+		const { deps } = makeDeps({ mediaPartCount: 1 });
+		vi.mocked(deps.prisma.libraryCleanupConfig.findUnique).mockResolvedValue({
+			...dryRunConfig(1),
+			dryRunMode: false,
+			requireApproval: true,
+		} as never);
+		vi.mocked(deps.prisma.libraryCache.findMany).mockResolvedValue([
+			matchingDryRunCacheItem({ arrItemId: 101 }),
+		] as never);
+		const lost = vi.fn().mockRejectedValue(
+			new Prisma.PrismaClientKnownRequestError("Replaced owner", {
+				code: "P2025",
+				clientVersion: "test",
+			}),
+		);
+		const tx = {
+			...deps.prisma,
+			libraryCleanupConfig: { ...deps.prisma.libraryCleanupConfig, update: lost },
+		};
+		Object.assign(deps.prisma, {
+			$transaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb(tx)),
+		});
+		await expect(executeCleanupRun(deps, "user-1")).rejects.toBeInstanceOf(
+			CleanupRunLeaseLostError,
+		);
+		expect(lost).toHaveBeenCalledWith(
+			expect.objectContaining({
+				where: { id: "config-1", userId: "user-1", runClaimToken: expect.any(String) },
+			}),
+		);
+		expect(deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["absent", {}, false],
+		["bad type", { videoDynamicRange: 42 }, false],
+		["explicit null", { videoDynamicRange: null }, true],
+		["empty", { videoDynamicRange: "" }, true],
+		["HDR10", { videoDynamicRange: "HDR10" }, false],
+	] as const)(
+		"checks raw dynamic range before matching no HDR for %s",
+		(_label, fields, eligible) => {
+			const raw = {
+				id: 101,
+				title: "Synthetic",
+				hasFile: true,
+				movieFile: { id: 5001, size: 1000, relativePath: "Synthetic.mkv", mediaInfo: fields },
+			};
+			const live = buildLibraryItem(
+				{ id: "radarr-4k", label: "Test", service: "RADARR" } as never,
+				"radarr",
+				raw,
+			);
+			expect(live.movieFile).toMatchObject({ id: 5001 });
+			const item = matchingDryRunCacheItem({
+				arrItemId: 101,
+				data: JSON.stringify({
+					...raw,
+					...live,
+					_arrDashboardEvidence: arrPolicyEvidenceFromRaw(raw, "radarr"),
+				}),
+			});
+			const rule = {
+				...dryRunConfig(1).rules[0],
+				ruleType: "hdr_type",
+				parameters: JSON.stringify({ operator: "none", types: [] }),
+			};
+			const result = evaluateItemPolicyState(item as never, [rule] as never, "RADARR", {
+				now: new Date(),
+			});
+			expect(result.kind === "cleanup").toBe(eligible);
+			if (
+				!Object.hasOwn(fields, "videoDynamicRange") ||
+				("videoDynamicRange" in fields && typeof fields.videoDynamicRange === "number")
+			) {
+				const retention = evaluateItemPolicyState(
+					item as never,
+					[{ ...rule, retentionMode: true }] as never,
+					"RADARR",
+					{ now: new Date() },
+				);
+				expect(retention.kind).toBe("retained");
+				const nonHdr = {
+					...rule,
+					parameters: JSON.stringify({ operator: "is_not", types: ["HDR10"] }),
+				};
+				expect(
+					evaluateItemPolicyState(item as never, [nonHdr] as never, "RADARR", { now: new Date() })
+						.kind,
+				).not.toBe("cleanup");
+				const keepHdr = {
+					...rule,
+					retentionMode: true,
+					parameters: JSON.stringify({ operator: "is", types: ["HDR10"] }),
+				};
+				expect(
+					evaluateItemPolicyState(item as never, [keepHdr] as never, "RADARR", { now: new Date() })
+						.kind,
+				).toBe("retained");
+			}
+		},
+	);
+
+	it.each(["is", "is_not"] as const)(
+		"defers legacy HDR %s rules until sync proves the source field",
+		(operator) => {
+			const raw = { movieFile: { mediaInfo: { videoDynamicRange: "HDR10" } } };
+			const policy = {
+				...dryRunConfig(1).rules[0],
+				ruleType: "hdr_type",
+				parameters: JSON.stringify({
+					operator,
+					types: [operator === "is" ? "HDR10" : "Dolby Vision"],
+				}),
+			};
+			const legacy = {
+				monitored: true,
+				hasFile: true,
+				sizeOnDisk: true,
+				rating: false,
+				imdbRating: false,
+			};
+			const evaluate = (evidence: unknown) => {
+				const item = matchingDryRunCacheItem({
+					arrItemId: 101,
+					data: JSON.stringify({
+						service: "radarr",
+						movieFile: { id: 5001, videoDynamicRange: "HDR10" },
+						_arrDashboardEvidence: evidence,
+					}),
+				});
+				return evaluateItemPolicyState(item as never, [policy] as never, "RADARR", {
+					now: new Date(),
+				});
+			};
+			expect(evaluate(legacy).kind).not.toBe("cleanup");
+			expect(evaluate(arrPolicyEvidenceFromRaw(raw, "radarr")).kind).toBe("cleanup");
+		},
+	);
+
 	it("serializes and revalidates Plex authority for a Plex-matched approval", async () => {
 		const fixture = makeDeps({ mediaPartCount: 1 });
 		const authority = configurePlexApprovalAuthority(fixture, {
@@ -2853,9 +3059,12 @@ describe("shared Plex deletion safety", () => {
 		const result = await executeCleanupRun(fixture.deps, "user-1");
 
 		expect(result).toMatchObject({ status: "completed", itemsFlagged: 1, itemsSkipped: 0 });
-		expect(authority.transaction).not.toHaveBeenCalled();
-		expect(authority.rootCreate).toHaveBeenCalledOnce();
-		const created = authority.rootCreate.mock.calls[0]?.[0] as {
+		// The run owner is locked for insertion, but there is no provider to lock.
+		expect(authority.transaction).toHaveBeenCalledOnce();
+		expect(authority.rowLock).not.toHaveBeenCalled();
+		expect(authority.rootCreate).not.toHaveBeenCalled();
+		expect(authority.transactionCreate).toHaveBeenCalledOnce();
+		const created = authority.transactionCreate.mock.calls[0]?.[0] as {
 			data: { safetySnapshot: string };
 		};
 		expect(JSON.parse(created.data.safetySnapshot)).toMatchObject({
