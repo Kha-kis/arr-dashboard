@@ -12,12 +12,11 @@ state, and maintainer-only coordination belong outside the public repository.
 
 - `main` is stable 2.x maintenance. Limit it to security fixes, data-safety
   fixes, regressions, and explicitly approved maintenance.
-- `next` is 3.0 development and stabilization. New 3.0 work targets `next`.
+- The `next` development branch is retired. Target `main` for approved work.
+  When adapting an older fix, reproduce the problem on current `main` and
+  carry over only the changes and tests it needs.
 - Fetch the intended base and create a task branch before editing. Do not add
   work to an unrelated branch merely because it is currently checked out.
-- For a bug affecting both lines, reproduce on both. Fix `main` first when
-  stable users are affected, then forward-port with a separate `next` change;
-  do not merge the branches wholesale.
 - Squash-merge PRs. Keep each PR focused on one coherent concern.
 - Refer to people and teams in prose in PRs and issues. The owner is `Kha-kis`;
   `khak1s` is an unrelated GitHub user. For a selected Codex review, use the
