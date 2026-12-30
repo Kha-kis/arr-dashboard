@@ -55,6 +55,7 @@ import {
 	prepareNamingDeployment,
 } from "./deployment-naming-state.js";
 import { assertNoPendingDeploymentOperation } from "./deployment-operation-gate.js";
+import { restorableQualityProfileSchema } from "./deployment-profile-state.js";
 import {
 	assertReviewedQualityPlan,
 	buildCustomQualityPlan,
@@ -239,6 +240,38 @@ function getSortedOverrideScoreEntries(
 	return [...scores.entries()].sort(([leftId], [rightId]) => leftId - rightId);
 }
 
+type CreatedFormats = ReadonlyMap<number, { name: string; stateToken: string }>;
+
+// Sonarr and Radarr prepend a zero-score row to every profile for each new format.
+// Only remove that exact prefix from the comparison. Keep the live profile for
+// rollback and the final read immediately before PUT.
+function matchesCreatedFormatDefaults(
+	profile: SdkQualityProfile,
+	reviewedToken: string,
+	createdFormats: CreatedFormats,
+): boolean {
+	if (!createdFormats.size || !Array.isArray(profile.formatItems)) return false;
+	if (!restorableQualityProfileSchema.safeParse(profile).success) return false;
+	if (new Set(profile.formatItems.map((item) => item.format)).size !== profile.formatItems.length)
+		return false;
+
+	const defaults = Array.from(createdFormats, ([format, { name }]) => ({
+		format,
+		name,
+		score: 0,
+	})).reverse();
+	const inserted = profile.formatItems.slice(0, defaults.length);
+	if (createUpstreamResourceStateToken(inserted) !== createUpstreamResourceStateToken(defaults)) {
+		return false;
+	}
+	return (
+		createQualityProfileStateToken({
+			...profile,
+			formatItems: profile.formatItems.slice(defaults.length),
+		}) === reviewedToken
+	);
+}
+
 function assertIntendedWritableState(
 	actual: unknown,
 	intended: Record<string, unknown>,
@@ -396,9 +429,11 @@ interface DeployCustomFormatsResult {
 	details: DeploymentDetails;
 	errors: string[];
 	resolvedResourceIds: Map<string, number>;
+	createdFormats: CreatedFormats;
 }
 
 interface SyncQualityProfileResult {
+	reconciledDefaults?: boolean;
 	errors: string[];
 	orphanedCFs: string[];
 	mutation?: QualityProfileMutation;
@@ -745,6 +780,7 @@ export class DeploymentExecutorService {
 			append: boolean,
 		) => Promise<void> = async () => {},
 		service: ServiceType = "RADARR",
+		knownFormatIds: ReadonlySet<number | undefined> = new Set(),
 	): Promise<DeployCustomFormatsResult> {
 		const errors: string[] = [];
 		const details: DeploymentDetails = {
@@ -757,6 +793,7 @@ export class DeploymentExecutorService {
 		let updated = 0;
 		let skipped = 0;
 		const resolvedResourceIds = new Map<string, number>();
+		const createdFormats = new Map<number, { name: string; stateToken: string }>();
 		const throwWithPartialDeployment = (error: ConflictError): never => {
 			Object.assign(error, {
 				partialDeployment: {
@@ -896,8 +933,15 @@ export class DeploymentExecutorService {
 					const createdFormat = await client.customFormat.create(
 						newCF as unknown as Parameters<typeof client.customFormat.create>[0],
 					);
-					if (createdFormat.id === undefined) {
-						throw new Error("ARR created the Custom Format without returning its ID");
+					if (
+						createdFormat.id === undefined ||
+						!Number.isSafeInteger(createdFormat.id) ||
+						createdFormat.id <= 0 ||
+						knownFormatIds.has(createdFormat.id) ||
+						freshFormats.some((format) => format.id === createdFormat.id) ||
+						createdFormats.has(createdFormat.id)
+					) {
+						throw new Error("ARR did not return a new Custom Format ID");
 					}
 					mutationState.resourceId = createdFormat.id;
 					mutationState.intendedPostStateToken = createIntendedCustomFormatPostStateToken(
@@ -908,7 +952,7 @@ export class DeploymentExecutorService {
 					const postWriteFormat = await client.customFormat.getById(createdFormat.id);
 					assertIntendedCustomFormatWritableState(
 						postWriteFormat,
-						newCF as Record<string, unknown>,
+						{ ...newCF, id: createdFormat.id },
 						`Custom Format "${templateCF.name}"`,
 						service,
 					);
@@ -918,6 +962,10 @@ export class DeploymentExecutorService {
 					await persistMutationState(mutationState, false);
 					mutationState.status = "applied";
 					await persistMutationState(mutationState, false);
+					createdFormats.set(createdFormat.id, {
+						name: templateCF.name,
+						stateToken: mutationState.postStateToken,
+					});
 					resolvedResourceIds.set(templateCF.trashId, createdFormat.id);
 				}
 			} catch (error) {
@@ -943,7 +991,7 @@ export class DeploymentExecutorService {
 			}
 		}
 
-		return { created, updated, skipped, details, errors, resolvedResourceIds };
+		return { created, updated, skipped, details, errors, resolvedResourceIds, createdFormats };
 	}
 
 	private async syncQualityProfile(
@@ -973,6 +1021,7 @@ export class DeploymentExecutorService {
 		previousManagedFormats: ManagedCustomFormatIdentity[] = [],
 		resolvedCustomFormatIds: ReadonlyMap<string, number> = new Map(),
 		qualityPlan?: DeploymentQualityPlan,
+		createdFormats: CreatedFormats = new Map(),
 	): Promise<SyncQualityProfileResult> {
 		const errors: string[] = [];
 		const orphanedCFs: string[] = [];
@@ -980,6 +1029,7 @@ export class DeploymentExecutorService {
 		let upstreamMutationStarted = false;
 		let orphanedOverrideCleanup: SyncQualityProfileResult["orphanedOverrideCleanup"];
 		let mappingFinalization: SyncQualityProfileResult["mappingFinalization"];
+		let reconciledDefaults = false;
 		const connectionBinding = connectionBindings.find(
 			(binding) => binding.instanceId === instanceId,
 		) ?? {
@@ -1004,9 +1054,18 @@ export class DeploymentExecutorService {
 					reviewedTargetProfileToken &&
 					createQualityProfileStateToken(freshTargetProfile) !== reviewedTargetProfileToken
 				) {
-					throw new ConflictError(
-						"The target quality profile changed during deployment. Refresh the preview and review the deployment again.",
-					);
+					if (
+						!matchesCreatedFormatDefaults(
+							freshTargetProfile,
+							reviewedTargetProfileToken,
+							createdFormats,
+						)
+					) {
+						throw new ConflictError(
+							"The target quality profile changed during deployment. Refresh the preview and review the deployment again.",
+						);
+					}
+					reconciledDefaults = true;
 				}
 				targetProfile = freshTargetProfile;
 			}
@@ -1076,6 +1135,8 @@ export class DeploymentExecutorService {
 				const existingScoreMap = new Map<number, number>();
 				for (const item of targetProfile.formatItems || []) {
 					if (item.format !== undefined && item.score !== undefined) {
+						// Use only pre-existing scores for keep_existing and manual drift decisions.
+						if (reconciledDefaults && createdFormats.has(item.format)) continue;
 						existingScoreMap.set(item.format, item.score);
 					}
 				}
@@ -1280,6 +1341,16 @@ export class DeploymentExecutorService {
 					);
 				}
 
+				if (reconciledDefaults) {
+					for (const [id, created] of createdFormats) {
+						const live = await client.customFormat.getById(id);
+						if (createUpstreamResourceStateToken(live) !== created.stateToken) {
+							throw new ConflictError(
+								"A newly created Custom Format changed before its score could be applied.",
+							);
+						}
+					}
+				}
 				const latestTargetProfile = (await client.qualityProfile.getById(
 					targetProfile.id,
 				)) as SdkQualityProfile;
@@ -1402,7 +1473,14 @@ export class DeploymentExecutorService {
 			);
 		}
 
-		return { errors, orphanedCFs, mutation, orphanedOverrideCleanup, mappingFinalization };
+		return {
+			errors,
+			orphanedCFs,
+			mutation,
+			orphanedOverrideCleanup,
+			mappingFinalization,
+			reconciledDefaults,
+		};
 	}
 
 	private async loadEquivalentInstanceOverrideScores(
@@ -1795,8 +1873,12 @@ export class DeploymentExecutorService {
 		let instanceLabel = "Unknown";
 		let managedFinalizationUncertain = false;
 		let namingFieldsApplied = 0;
-		let deploymentPhase: "before_cf" | "custom_formats" | "quality_profile" | "post_profile" =
-			"before_cf";
+		let deploymentPhase:
+			| "before_cf"
+			| "custom_formats"
+			| "quality_profile"
+			| "verifying_defaults"
+			| "post_profile" = "before_cf";
 
 		const metrics = getSyncMetrics();
 		const completeMetrics = metrics.startOperation("deployment");
@@ -1891,6 +1973,11 @@ export class DeploymentExecutorService {
 					orderBy: { updatedAt: "desc" },
 				}),
 			]);
+			if (new Set(templateCFs.map((format) => format.trashId)).size !== templateCFs.length) {
+				throw new ConflictError(
+					"The template contains duplicate Custom Format identities. Review the template before deploying.",
+				);
+			}
 			const customFormatIndex = buildCustomFormatIdentityIndex(existingCFs);
 			if (customFormatIndex.collisions.length > 0) {
 				throw new ConflictError(
@@ -2208,6 +2295,12 @@ export class DeploymentExecutorService {
 					}
 				},
 				instance.service,
+				new Set([
+					...existingCFs.map((format) => format.id),
+					...currentProfileScores.keys(),
+					...instanceOverrideScores.keys(),
+					...previousManagedFormats.map((format) => format.resourceId),
+				]),
 			);
 			partialCFResult = cfResult;
 			deploymentPhase = "quality_profile";
@@ -2242,6 +2335,7 @@ export class DeploymentExecutorService {
 				previousManagedFormats,
 				cfResult.resolvedResourceIds ?? new Map(),
 				qualityPlan,
+				cfResult.createdFormats,
 			);
 			appliedProfileMutation = profileResult.mutation;
 			let deferredManagedMappingUpdate:
@@ -2251,6 +2345,7 @@ export class DeploymentExecutorService {
 				  }
 				| undefined;
 			if (profileResult.errors.length === 0) {
+				if (profileResult.reconciledDefaults) deploymentPhase = "verifying_defaults";
 				const managedProfileId = appliedProfileMutation?.profileId ?? preDeploymentQP?.id;
 				if (managedProfileId === undefined) {
 					throw new ConflictError(
@@ -2266,6 +2361,19 @@ export class DeploymentExecutorService {
 					managedProfile,
 					cfResult.resolvedResourceIds,
 				);
+				if (
+					profileResult.reconciledDefaults &&
+					(createQualityProfileStateToken(managedProfile) !==
+						appliedProfileMutation?.postStateToken ||
+						managedCustomFormats.some(({ resourceId, stateToken }) => {
+							const created = cfResult.createdFormats.get(resourceId);
+							return created && created.stateToken !== stateToken;
+						}))
+				) {
+					throw new ConflictError(
+						"The deployed profile or a new Custom Format changed during identity capture.",
+					);
+				}
 				backup.data.managedCustomFormats = managedCustomFormats;
 				backup.data.managedCustomFormatsCaptured = true;
 				if (backup.data.qualityProfileDeployment.status === "pending") {
@@ -2520,7 +2628,18 @@ export class DeploymentExecutorService {
 				namingFieldsApplied,
 				details: cfResult.details,
 			};
-		} catch (error) {
+		} catch (cause) {
+			// The profile PUT already succeeded. Do not turn an incomplete verification
+			// into an ordinary failure that could invite a second deployment.
+			const error =
+				deploymentPhase === "verifying_defaults"
+					? Object.assign(
+							new ConflictError(
+								"The deployed profile and new Custom Formats could not be verified and recorded. Review the interrupted deployment before retrying.",
+							),
+							{ deploymentResultUncertain: true },
+						)
+					: cause;
 			const errorMessage = getErrorMessage(error, "Unknown error");
 			const metricsResult = completeMetrics();
 			metricsResult.recordFailure(errorMessage);
