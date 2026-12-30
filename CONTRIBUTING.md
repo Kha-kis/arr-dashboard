@@ -22,8 +22,8 @@ The detailed development reference is
 
 ## Submitting Changes
 
-1. **Fork** the repo and choose the correct base: `next` for 3.0 work, or
-   `main` only for stable 2.x maintenance
+1. **Fork** the repo and base your change on `main`. Check the
+   [maintenance scope](AGENTS.md#branch-and-issue-discipline) before starting.
 2. **Follow existing patterns** — check `docs/DEVELOPMENT.md` for conventions
 3. **Test your changes**:
    ```bash
@@ -34,7 +34,7 @@ The detailed development reference is
    pnpm run lint
    pnpm run build                   # release-sensitive/substantial changes
    ```
-4. **Open a PR** against the branch you based the work on
+4. **Open a PR** against `main`
 
 ## What Makes a Good PR
 
