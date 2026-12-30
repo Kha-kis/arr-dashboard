@@ -40,12 +40,12 @@ beforeEach(() => {
 
 describe("<PulseActionButton />", () => {
 	it("renders the action label as the button text", () => {
-		render(<PulseActionButton signalId="sig-1" action={ACTION} />);
+		render(<PulseActionButton signalId="sig-1" action={ACTION} incognito={false} />);
 		expect(screen.getByRole("button", { name: "Enable" })).toBeInTheDocument();
 	});
 
 	it("invokes the mutation with { signalId, action } on click", () => {
-		render(<PulseActionButton signalId="sig-42" action={ACTION} />);
+		render(<PulseActionButton signalId="sig-42" action={ACTION} incognito={false} />);
 
 		fireEvent.click(screen.getByRole("button", { name: "Enable" }));
 
@@ -53,9 +53,15 @@ describe("<PulseActionButton />", () => {
 		expect(mutate).toHaveBeenCalledWith({ signalId: "sig-42", action: ACTION });
 	});
 
+	it("keeps scheduler actions available when queue identities are hidden", () => {
+		render(<PulseActionButton signalId="scheduler" action={ACTION} incognito />);
+		fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+		expect(mutate).toHaveBeenCalledExactlyOnceWith({ signalId: "scheduler", action: ACTION });
+	});
+
 	it("is disabled and exposes aria-busy while pending", () => {
 		mockUseMutation.mockReturnValue({ mutate, isPending: true });
-		render(<PulseActionButton signalId="sig-1" action={ACTION} />);
+		render(<PulseActionButton signalId="sig-1" action={ACTION} incognito={false} />);
 
 		const button = screen.getByRole("button", { name: /Enable/ });
 		expect(button).toBeDisabled();

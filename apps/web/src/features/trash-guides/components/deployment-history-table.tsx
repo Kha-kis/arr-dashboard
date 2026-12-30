@@ -31,6 +31,8 @@ import {
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
+
 interface DeploymentHistoryTableProps {
 	templateId?: string;
 	instanceId?: string;
@@ -121,7 +123,8 @@ export function DeploymentHistoryTable({
 	const { gradient: themeGradient } = useThemeGradient();
 
 	const [offset, setOffset] = useState(0);
-	const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
+	const [selected, setSelected] = useState<{ id: string; number: number } | null>(null);
 	const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 	const [undeployConfirmId, setUndeployConfirmId] = useState<string | null>(null);
 	const undeployMutation = useUndeployDeployment();
@@ -159,7 +162,9 @@ export function DeploymentHistoryTable({
 					<XCircle className="h-5 w-5" style={{ color: SEMANTIC_COLORS.error.from }} />
 					<div>
 						<p className="font-medium text-foreground">Failed to load deployment history</p>
-						<p className="text-sm text-muted-foreground mt-1">{error.message}</p>
+						<p className="text-sm text-muted-foreground mt-1">
+							{incognito ? "Details hidden in incognito mode." : error.message}
+						</p>
 					</div>
 				</div>
 			</div>
@@ -237,6 +242,9 @@ export function DeploymentHistoryTable({
 									<td className="px-6 py-4 text-sm">
 										<div className="flex flex-col">
 											<span className="font-medium text-foreground">
+												{incognito && (
+													<span className="block">Deployment {offset + index + 1}</span>
+												)}
 												{format(new Date(entry.deployedAt), "MMM d, yyyy")}
 											</span>
 											<span className="text-xs text-muted-foreground">
@@ -248,7 +256,7 @@ export function DeploymentHistoryTable({
 										<td className="px-6 py-4 text-sm">
 											<div className="flex flex-col">
 												<span className="font-medium text-foreground">
-													{entry.template?.name || "Unknown"}
+													{entry.template?.name ? displayTemplate(entry.template.name) : "Unknown"}
 												</span>
 												<span className="text-xs text-muted-foreground">
 													{entry.template?.serviceType}
@@ -260,7 +268,9 @@ export function DeploymentHistoryTable({
 										{templateId || !instanceId ? (
 											<div className="flex flex-col">
 												<span className="font-medium text-foreground">
-													{entry.instance?.label || "Unknown"}
+													{entry.instance?.label
+														? displayInstance(entry.instance.label)
+														: "Unknown"}
 												</span>
 												<span className="text-xs text-muted-foreground">
 													{entry.instance?.service}
@@ -269,7 +279,7 @@ export function DeploymentHistoryTable({
 										) : (
 											<div className="flex flex-col">
 												<span className="font-medium text-foreground">
-													{entry.template?.name || "Unknown"}
+													{entry.template?.name ? displayTemplate(entry.template.name) : "Unknown"}
 												</span>
 												<span className="text-xs text-muted-foreground">
 													{entry.template?.serviceType}
@@ -308,7 +318,7 @@ export function DeploymentHistoryTable({
 											{/* View Details Button */}
 											<button
 												type="button"
-												onClick={() => setSelectedHistoryId(entry.id)}
+												onClick={() => setSelected({ id: entry.id, number: offset + index + 1 })}
 												className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors hover:bg-card/80"
 												style={{ color: themeGradient.from }}
 											>
@@ -451,15 +461,16 @@ export function DeploymentHistoryTable({
 			</div>
 
 			{/* Details Modal (lazy-loaded) */}
-			{selectedHistoryId && (
+			{selected && (
 				<Suspense>
 					<DeploymentHistoryDetailsModal
-						historyId={selectedHistoryId}
-						onClose={() => setSelectedHistoryId(null)}
+						historyId={selected.id}
+						deploymentNumber={selected.number}
+						onClose={() => setSelected(null)}
 						onUndeploy={(historyId) => {
 							undeployMutation.mutate(historyId, {
 								onSuccess: () => {
-									setSelectedHistoryId(null);
+									setSelected(null);
 								},
 							});
 						}}

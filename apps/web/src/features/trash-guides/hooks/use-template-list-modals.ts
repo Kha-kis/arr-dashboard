@@ -24,6 +24,7 @@ export interface TemplateListModalState {
 		instanceName: string;
 	} | null;
 	deploymentModal: {
+		instanceIndex: number;
 		templateId: string;
 		templateName: string;
 		instanceId: string;
@@ -35,6 +36,7 @@ export interface TemplateListModalState {
 	} | null;
 	importModal: boolean;
 	unlinkConfirm: {
+		instanceIndex: number;
 		templateId: string;
 		templateName: string;
 		instanceId: string;

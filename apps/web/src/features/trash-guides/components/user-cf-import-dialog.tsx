@@ -14,14 +14,15 @@ import {
 import { useServicesQuery } from "../../../hooks/api/useServicesQuery";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { apiRequest } from "../../../lib/api-client/base";
+import type { ImportUserCFFromJsonRequest } from "../../../lib/api-client/trash-guides";
 import { getErrorMessage } from "../../../lib/error-utils";
 import {
 	useCreateUserCustomFormat,
 	useImportUserCFFromInstance,
 	useImportUserCFFromJson,
 } from "../hooks/use-custom-formats";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SpecificationBuilder, type SpecificationData } from "./specification-builder";
-import type { ImportUserCFFromJsonRequest } from "../../../lib/api-client/trash-guides";
 
 /** Shape of a parsed CF from JSON import */
 interface ParsedCF {
@@ -457,6 +458,7 @@ function InstanceImportTab({
 	onSuccess: () => void;
 	gradient: { from: string; fromLight: string };
 }) {
+	const { displayInstance } = useDeploymentLabels();
 	const [selectedInstanceId, setSelectedInstanceId] = useState("");
 	const [instanceCFs, setInstanceCFs] = useState<
 		Array<{ id: number; name: string; checked: boolean }>
@@ -549,9 +551,9 @@ function InstanceImportTab({
 						className="flex-1 rounded-lg border border-border/50 bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
 					>
 						<option value="">Choose an instance...</option>
-						{arrInstances.map((instance) => (
+						{arrInstances.map((instance, index) => (
 							<option key={instance.id} value={instance.id}>
-								{instance.label} ({instance.service})
+								{displayInstance(instance.label, index)} ({instance.service})
 							</option>
 						))}
 					</select>

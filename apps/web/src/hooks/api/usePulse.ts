@@ -2,6 +2,7 @@ import type { PulseAction, PulseCacheType, PulseResponse } from "@arr/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { privateNotice } from "../../components/ui/private-notice";
 import {
 	dispatchPulseAction,
 	fetchPulse,
@@ -99,7 +100,16 @@ export const usePulseActionMutation = () => {
 					break;
 			}
 		},
-		onError: (error) => {
+		onError: (error, { action }) => {
+			if (action.kind === "queue.retry") {
+				toast.error(
+					privateNotice(
+						getErrorMessage(error, "Check the queue before retrying."),
+						"Retry outcome unconfirmed. Check the queue before retrying.",
+					),
+				);
+				return;
+			}
 			// In incognito mode, run the toast text through the same sanitizer
 			// that Pulse rows use (anonymizeHealthMessage strips URLs + IPs;
 			// see lib/incognito.ts). Backend error messages routinely embed

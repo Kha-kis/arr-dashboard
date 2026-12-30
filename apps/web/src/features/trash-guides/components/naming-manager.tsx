@@ -1,7 +1,10 @@
 "use client";
 
-import type { ServiceInstanceSummary } from "@arr/shared";
-import type { NamingFieldComparison, NamingPresetsResponse } from "@arr/shared";
+import type {
+	NamingFieldComparison,
+	NamingPresetsResponse,
+	ServiceInstanceSummary,
+} from "@arr/shared";
 import {
 	AlertCircle,
 	AlertTriangle,
@@ -14,6 +17,7 @@ import {
 	Trash2,
 } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { ToggleRow } from "../../../components/layout/config-primitives";
 import { ServiceBadge } from "../../../components/layout/premium-components";
 import {
 	useApplyNaming,
@@ -26,7 +30,7 @@ import {
 import { useServicesQuery } from "../../../hooks/api/useServicesQuery";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getServiceGradient, SEMANTIC_COLORS } from "../../../lib/theme-gradients";
-import { ToggleRow } from "../../../components/layout/config-primitives";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SyncStrategyControl } from "./sync-strategy-control";
 
 const NamingHistoryTable = lazy(() =>
@@ -255,6 +259,7 @@ function PreviewTable({
 // ============================================================================
 
 export function NamingManager() {
+	const { displayInstance } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 	const { data: services, isLoading: servicesLoading, error: servicesError } = useServicesQuery();
 
@@ -303,6 +308,9 @@ export function NamingManager() {
 
 	const arrInstances =
 		services?.filter((s) => (s.service === "radarr" || s.service === "sonarr") && s.enabled) ?? [];
+	const selectedLabel = selectedInstance
+		? displayInstance(selectedInstance.label, arrInstances.indexOf(selectedInstance))
+		: undefined;
 
 	// ========================================================================
 	// Handlers
@@ -546,7 +554,9 @@ export function NamingManager() {
 										/>
 										<div className="min-w-0 flex-1">
 											<div className="flex items-center gap-2">
-												<span className="text-sm font-medium truncate">{instance.label}</span>
+												<span className="text-sm font-medium truncate">
+													{displayInstance(instance.label, index)}
+												</span>
 												<ServiceBadge service={instance.service} />
 											</div>
 											{hasSavedConfig && (
@@ -709,7 +719,7 @@ export function NamingManager() {
 												background: `linear-gradient(135deg, ${themeGradient.from}, ${themeGradient.to})`,
 											}}
 										>
-											{`Apply to ${selectedInstance?.label ?? "Instance"}`}
+											{`Apply to ${selectedLabel ?? "Instance"}`}
 										</button>
 									) : (
 										<div
@@ -725,8 +735,8 @@ export function NamingManager() {
 											/>
 											<span className="text-sm">
 												Apply {previewMutation.data.preview.changedCount} naming change(s) to{" "}
-												<strong>{selectedInstance?.label}</strong>? This will overwrite the current
-												naming config.
+												<strong>{selectedLabel}</strong>? This will overwrite the current naming
+												config.
 											</span>
 											<button
 												type="button"

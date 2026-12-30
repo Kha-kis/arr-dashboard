@@ -2,11 +2,45 @@
 
 import type { QuiAction } from "@arr/shared";
 import { ExternalLink } from "lucide-react";
+import { useRef } from "react";
 import { Button } from "../../../../components/ui/button";
 import { toast } from "../../../../components/ui/toast";
 import { useQuiTorrentAction } from "../../../../hooks/api/useQui";
 import { useServicesQuery } from "../../../../hooks/api/useServicesQuery";
 import type { SeriesTorrentCopy } from "../../../../lib/api-client/qui";
+import { getLinuxIsoName, useIncognitoMode } from "../../../../lib/incognito";
+
+// A toast may outlive the drawer or a change in the privacy setting.
+function TorrentActionMessage({
+	verb,
+	name,
+	failure,
+}: { verb: string } & ({ name: string; failure?: never } | { failure: string; name?: never })) {
+	const [incognito] = useIncognitoMode();
+	if (failure !== undefined)
+		return incognito ? "Action outcome unconfirmed. Check My Actions before retrying." : failure;
+	return `${verb}: ${incognito ? getLinuxIsoName(name) : name}`;
+}
+
+// Masked names can collide. Only offer Undo when the user can see which torrent it affects.
+function UndoPause({ onUndo }: { onUndo: () => void }) {
+	const [incognito] = useIncognitoMode();
+	const used = useRef(false);
+	if (incognito) return null;
+	return (
+		<button
+			type="button"
+			data-button=""
+			onClick={() => {
+				if (used.current) return;
+				used.current = true;
+				onUndo();
+			}}
+		>
+			Undo
+		</button>
+	);
+}
 
 // ── Actions (always open) ─────────────────────────────────────────────
 
@@ -37,16 +71,32 @@ export const ActionsSection: React.FC<{ copy: SeriesTorrentCopy; canAct: boolean
 				payload: {},
 			},
 			{
-				onSuccess: () =>
-					toast.success(`${verb}: ${copy.name ?? copy.infoHash.slice(0, 12)}`, {
-						action:
-							action === "pause"
-								? { label: "Undo", onClick: () => run("resume", "Resumed") }
-								: undefined,
-					}),
+				onSuccess: () => {
+					const id = toast.success(
+						<TorrentActionMessage verb={verb} name={copy.name ?? copy.infoHash.slice(0, 12)} />,
+						{
+							action:
+								action === "pause" ? (
+									<UndoPause
+										onUndo={() => {
+											toast.dismiss(id);
+											run("resume", "Resumed");
+										}}
+									/>
+								) : undefined,
+						},
+					);
+				},
 				onError: (err) =>
 					toast.error(
-						`${verb} failed: ${err instanceof Error ? err.message : "qui rejected the action"}`,
+						<TorrentActionMessage
+							verb={verb}
+							failure={
+								err instanceof Error && err.message
+									? err.message
+									: "Action outcome unconfirmed. Check My Actions before retrying."
+							}
+						/>,
 					),
 			},
 		);

@@ -44,7 +44,7 @@ import {
 	useSyncScheduleByLink,
 	useUpdateSyncSchedule,
 } from "../../../hooks/api/useSyncSchedules";
-import { getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import {
 	Badge,
 	Button,
@@ -62,7 +62,6 @@ import {
 	useUpdateSyncStrategy,
 } from "../../../hooks/api/useDeploymentPreview";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
-import { getErrorMessage } from "../../../lib/error-utils";
 import { cn } from "../../../lib/utils";
 import { getEffectiveQualityConfig } from "../lib/quality-config-utils";
 
@@ -88,11 +87,16 @@ const getSyncStrategyInfo = (strategy: "auto" | "manual" | "notify") => {
 	}
 };
 
+interface SelectedInstance {
+	instanceId: string;
+	instanceName: string;
+	instanceIndex: number;
+}
 interface TemplateStatsProps {
 	templateId: string;
 	templateName: string;
-	onDeploy?: (instanceId: string, instanceName: string) => void;
-	onUnlinkInstance?: (instanceId: string, instanceName: string) => void;
+	onDeploy?: (instanceId: string, instanceName: string, instanceIndex: number) => void;
+	onUnlinkInstance?: (instanceId: string, instanceName: string, instanceIndex: number) => void;
 }
 
 export const TemplateStats = ({
@@ -102,22 +106,13 @@ export const TemplateStats = ({
 	onUnlinkInstance,
 }: TemplateStatsProps) => {
 	const { gradient: themeGradient } = useThemeGradient();
-	const [incognitoMode] = useIncognitoMode();
+	const { displayInstance, displayTemplate } = useDeploymentLabels();
 	const [expanded, setExpanded] = useState(false);
 	const [showBulkDeployment, setShowBulkDeployment] = useState(false);
 	const [showHistory, setShowHistory] = useState(false);
-	const [overrideModal, setOverrideModal] = useState<{
-		instanceId: string;
-		instanceName: string;
-	} | null>(null);
-	const [qualityOverrideModal, setQualityOverrideModal] = useState<{
-		instanceId: string;
-		instanceName: string;
-	} | null>(null);
-	const [scheduleModal, setScheduleModal] = useState<{
-		instanceId: string;
-		instanceName: string;
-	} | null>(null);
+	const [overrideModal, setOverrideModal] = useState<SelectedInstance | null>(null);
+	const [qualityOverrideModal, setQualityOverrideModal] = useState<SelectedInstance | null>(null);
+	const [scheduleModal, setScheduleModal] = useState<SelectedInstance | null>(null);
 	const [updatingStrategyInstanceId, setUpdatingStrategyInstanceId] = useState<string | null>(null);
 
 	const updateSyncStrategyMutation = useUpdateSyncStrategy();
@@ -141,9 +136,6 @@ export const TemplateStats = ({
 				onSuccess: () => {
 					toast.success(`All instances set to ${strategyLabel}`);
 				},
-				onError: (error) => {
-					toast.error(`Failed to update sync strategy: ${getErrorMessage(error, "Unknown error")}`);
-				},
 			},
 		);
 	};
@@ -159,9 +151,6 @@ export const TemplateStats = ({
 			{
 				onSuccess: () => {
 					toast.success(`Sync strategy updated to ${strategyLabel}`);
-				},
-				onError: (error) => {
-					toast.error(`Failed to update sync strategy: ${getErrorMessage(error, "Unknown error")}`);
 				},
 				onSettled: () => setUpdatingStrategyInstanceId(null),
 			},
@@ -325,7 +314,7 @@ export const TemplateStats = ({
 								)}
 							</div>
 							<div className="space-y-2">
-								{stats.instances.map((instance) => {
+								{stats.instances.map((instance, index) => {
 									const strategyInfo = getSyncStrategyInfo(instance.syncStrategy);
 									const StrategyIcon = strategyInfo.icon;
 									const isUpdating = updatingStrategyInstanceId === instance.instanceId;
@@ -338,9 +327,7 @@ export const TemplateStats = ({
 											{/* Top: Instance name + strategy badge */}
 											<div className="flex items-center justify-center gap-2">
 												<span className="text-sm font-medium text-foreground">
-													{incognitoMode
-														? getLinuxInstanceName(instance.instanceName)
-														: instance.instanceName}
+													{displayInstance(instance.instanceName, index)}
 												</span>
 												<Badge
 													variant={strategyInfo.variant}
@@ -360,7 +347,7 @@ export const TemplateStats = ({
 														type="button"
 														onClick={(e) => {
 															e.stopPropagation();
-															onDeploy(instance.instanceId, instance.instanceName);
+															onDeploy(instance.instanceId, instance.instanceName, index);
 														}}
 														className="flex items-center justify-center rounded bg-green-500/20 p-1.5 text-green-400 transition hover:bg-green-500/30"
 														title="Deploy template to this instance"
@@ -430,6 +417,7 @@ export const TemplateStats = ({
 														setScheduleModal({
 															instanceId: instance.instanceId,
 															instanceName: instance.instanceName,
+															instanceIndex: index,
 														});
 													}}
 													className="flex items-center justify-center rounded border border-border bg-card p-1.5 text-muted-foreground transition hover:bg-card/80"
@@ -444,6 +432,7 @@ export const TemplateStats = ({
 														setOverrideModal({
 															instanceId: instance.instanceId,
 															instanceName: instance.instanceName,
+															instanceIndex: index,
 														});
 													}}
 													className="flex items-center justify-center rounded border border-border bg-card p-1.5 text-muted-foreground transition hover:bg-card/80"
@@ -459,6 +448,7 @@ export const TemplateStats = ({
 														setQualityOverrideModal({
 															instanceId: instance.instanceId,
 															instanceName: instance.instanceName,
+															instanceIndex: index,
 														});
 													}}
 													className="flex items-center justify-center rounded border border-purple-500/30 bg-purple-500/10 p-1.5 text-purple-500 transition hover:bg-purple-500/20"
@@ -471,7 +461,7 @@ export const TemplateStats = ({
 														type="button"
 														onClick={(e) => {
 															e.stopPropagation();
-															onUnlinkInstance(instance.instanceId, instance.instanceName);
+															onUnlinkInstance(instance.instanceId, instance.instanceName, index);
 														}}
 														className="flex items-center justify-center rounded bg-red-500/20 p-1.5 text-red-400 transition hover:bg-red-500/30"
 														title="Remove template from this instance"
@@ -529,7 +519,7 @@ export const TemplateStats = ({
 							Deployment History
 						</div>
 					</LegacyDialogTitle>
-					<LegacyDialogDescription>{templateName}</LegacyDialogDescription>
+					<LegacyDialogDescription>{displayTemplate(templateName)}</LegacyDialogDescription>
 				</LegacyDialogHeader>
 
 				<LegacyDialogContent>
@@ -565,6 +555,7 @@ export const TemplateStats = ({
 					templateName={templateName}
 					instanceId={overrideModal.instanceId}
 					instanceLabel={overrideModal.instanceName}
+					instanceIndex={overrideModal.instanceIndex}
 					customFormats={
 						templateData.template?.config?.customFormats?.map((cf) => {
 							// Resolve score using the same logic as deployment executor
@@ -617,6 +608,7 @@ export const TemplateStats = ({
 						templateName={templateName}
 						instanceId={qualityOverrideModal.instanceId}
 						instanceLabel={qualityOverrideModal.instanceName}
+						instanceIndex={qualityOverrideModal.instanceIndex}
 						serviceType={
 							(templateData?.template?.serviceType ??
 								stats?.instances.find((i) => i.instanceId === qualityOverrideModal.instanceId)
@@ -639,6 +631,7 @@ export const TemplateStats = ({
 						onClose={() => setScheduleModal(null)}
 						templateName={templateName}
 						instanceName={scheduleModal.instanceName}
+						instanceIndex={scheduleModal.instanceIndex}
 						existingSchedule={
 							scheduleData?.data
 								? {

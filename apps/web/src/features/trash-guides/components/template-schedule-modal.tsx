@@ -16,7 +16,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../components/ui";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { getErrorMessage } from "../../../lib/error-utils";
-import { getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 
 interface TemplateScheduleModalProps {
@@ -24,6 +24,7 @@ interface TemplateScheduleModalProps {
 	onClose: () => void;
 	templateName: string;
 	instanceName: string;
+	instanceIndex?: number;
 	existingSchedule?: {
 		id: string;
 		frequency: "DAILY" | "WEEKLY" | "MONTHLY";
@@ -62,12 +63,13 @@ export const TemplateScheduleModal = ({
 	onClose,
 	templateName,
 	instanceName,
+	instanceIndex,
 	existingSchedule,
 	onSave,
 	onDelete,
 }: TemplateScheduleModalProps) => {
-	const [incognitoMode] = useIncognitoMode();
-	const displayInstanceName = incognitoMode ? getLinuxInstanceName(instanceName) : instanceName;
+	const { incognito, displayInstance, displayTemplate } = useDeploymentLabels();
+	const displayInstanceName = displayInstance(instanceName, instanceIndex);
 	const [frequency, setFrequency] = useState<"DAILY" | "WEEKLY" | "MONTHLY">(
 		existingSchedule?.frequency || "WEEKLY",
 	);
@@ -254,7 +256,8 @@ export const TemplateScheduleModal = ({
 								{existingSchedule ? "Edit Sync Schedule" : "Create Sync Schedule"}
 							</h2>
 							<p className="text-sm text-muted-foreground">
-								Automatically sync &quot;{templateName}&quot; to {displayInstanceName}
+								Automatically sync &quot;{displayTemplate(templateName)}&quot; to{" "}
+								{displayInstanceName}
 							</p>
 						</div>
 					</div>
@@ -295,7 +298,9 @@ export const TemplateScheduleModal = ({
 							/>
 							<div style={{ color: SEMANTIC_COLORS.error.text }}>
 								<p className="font-medium">Error</p>
-								<p className="text-sm opacity-90">{error}</p>
+								<p className="text-sm opacity-90">
+									{incognito ? "Details hidden in incognito mode." : error}
+								</p>
 							</div>
 						</div>
 					)}

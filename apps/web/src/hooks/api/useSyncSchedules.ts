@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { privateNotice } from "../../components/ui/private-notice";
 import { apiRequest } from "../../lib/api-client/base";
 import { getErrorMessage } from "../../lib/error-utils";
 import { trashGuidesKeys } from "../../lib/query-keys";
@@ -106,7 +107,12 @@ export function useCreateSyncSchedule() {
 			toast.success("Sync schedule created");
 		},
 		onError: (error) => {
-			toast.error(getErrorMessage(error, "Failed to create schedule"));
+			toast.error(
+				privateNotice(
+					getErrorMessage(error, "Failed to create schedule"),
+					"Failed to create schedule",
+				),
+			);
 		},
 	});
 }
@@ -122,7 +128,12 @@ export function useUpdateSyncSchedule() {
 			toast.success("Sync schedule updated");
 		},
 		onError: (error) => {
-			toast.error(getErrorMessage(error, "Failed to update schedule"));
+			toast.error(
+				privateNotice(
+					getErrorMessage(error, "Failed to update schedule"),
+					"Failed to update schedule",
+				),
+			);
 		},
 	});
 }
@@ -137,7 +148,12 @@ export function useDeleteSyncSchedule() {
 			toast.success("Sync schedule removed");
 		},
 		onError: (error) => {
-			toast.error(getErrorMessage(error, "Failed to delete schedule"));
+			toast.error(
+				privateNotice(
+					getErrorMessage(error, "Failed to delete schedule"),
+					"Failed to delete schedule",
+				),
+			);
 		},
 	});
 }

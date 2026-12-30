@@ -19,8 +19,7 @@
  *   - Rows render no severity/logic of their own: the severity visual comes
  *     straight from the Pulse item, actionUrl decides whether the row gets
  *     an action button, and we never try to classify items ourselves.
- *   - Titles/details are passed through `anonymizePulseText` /
- *     `anonymizeHealthMessage` (same as /pulse) when incognito mode is on.
+ *   - The same incognito helper protects titles and details here and on /pulse.
  */
 
 import type { PulseItem, PulseSeverity } from "@arr/shared";
@@ -29,7 +28,7 @@ import Link from "next/link";
 import { usePulseQuery } from "../../../hooks/api/usePulse";
 import {
 	anonymizeHealthMessage,
-	anonymizePulseText,
+	anonymizePulseItemContent,
 	useIncognitoMode,
 } from "../../../lib/incognito";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
@@ -152,10 +151,7 @@ function AttentionRow({ item, incognito }: { item: PulseItem; incognito: boolean
 	if (!visual) return null;
 
 	const Icon = visual.icon;
-	// Pass `item.source` so system-sourced titles (scheduler jobs, cache health)
-	// aren't mis-anonymized as ARR instance labels by the " is "-split branch.
-	const title = incognito ? anonymizePulseText(item.title, item.source) : item.title;
-	const detail = incognito && item.detail ? anonymizeHealthMessage(item.detail) : item.detail;
+	const { title, detail } = incognito ? anonymizePulseItemContent(item) : item;
 
 	return (
 		<li className="flex flex-wrap items-start gap-3 border-b border-border/30 px-6 py-3 last:border-b-0 sm:flex-nowrap">
@@ -175,7 +171,9 @@ function AttentionRow({ item, incognito }: { item: PulseItem; incognito: boolean
 				<p className="sm:truncate text-sm font-medium text-foreground">{title}</p>
 				{detail && <p className="mt-0.5 sm:line-clamp-1 text-xs text-muted-foreground">{detail}</p>}
 			</div>
-			{item.action && <PulseActionButton signalId={item.id} action={item.action} />}
+			{item.action && (
+				<PulseActionButton signalId={item.id} action={item.action} incognito={incognito} />
+			)}
 			{item.actionUrl && (
 				<Link
 					href={item.actionUrl}

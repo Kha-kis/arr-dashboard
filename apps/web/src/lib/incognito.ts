@@ -315,6 +315,39 @@ export function anonymizePulseText(text: string, source?: string): string {
 	return anonymizeHealthMessage(text);
 }
 
+// Queue titles can be shortened independently of the provider diagnostic. A
+// diagnostic can also include other releases, paths or arbitrary tracker text.
+// Keep the state, but never try to find private substrings in either field.
+export function anonymizePulseItemContent(item: {
+	id: string;
+	source?: string;
+	title: string;
+	detail?: string;
+	action?: { kind: string };
+}) {
+	const isFailed = item.id.startsWith("queue-failed-");
+	const isStuck = item.id.startsWith("queue-stuck-");
+	const service = getLinuxInstanceName(item.source ?? "");
+	if (isFailed || isStuck || item.action?.kind === "queue.retry") {
+		const state = isFailed ? "failed" : "warning";
+		return {
+			title: `${service}: ${getLinuxIsoName(item.title)} (${state})`,
+			detail: item.detail ? "Queue details hidden in incognito mode." : undefined,
+		};
+	}
+	if (item.id.startsWith("queue-overflow-")) {
+		const count = item.title.match(/: \+(\d+) more failed items$/)?.[1];
+		return {
+			title: count ? `${service}: +${count} more failed items` : `${service}: More failed items`,
+			detail: item.detail ? "Open the queue to retry or clean them up" : undefined,
+		};
+	}
+	return {
+		title: anonymizePulseText(item.title, item.source),
+		detail: item.detail ? anonymizeHealthMessage(item.detail) : item.detail,
+	};
+}
+
 // Anonymize queue status/error messages
 export function anonymizeStatusMessage(message: string): string {
 	let anonymized = message;

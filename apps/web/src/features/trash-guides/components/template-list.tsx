@@ -26,7 +26,7 @@ import {
 } from "../../../hooks/api/useTemplates";
 import { useTemplateUpdates } from "../../../hooks/api/useTemplateUpdates";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
-import { getLinuxInstanceName, useIncognitoMode } from "../../../lib/incognito";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { useTemplateListModals } from "../hooks/use-template-list-modals";
 import { TemplateCardContent } from "./template-card-content";
@@ -84,7 +84,7 @@ export const TemplateList = ({
 	onBrowseQualityProfiles,
 }: TemplateListProps) => {
 	const { gradient: themeGradient } = useThemeGradient();
-	const [incognitoMode] = useIncognitoMode();
+	const { displayInstance, displayTemplate } = useDeploymentLabels();
 
 	// Search, filter, and sort state
 	const [searchInput, setSearchInput] = useState("");
@@ -464,7 +464,7 @@ export const TemplateList = ({
 										(u) => u.templateId === template.id,
 									)}
 									onEdit={() => onEdit(template)}
-									onDeploy={(instanceId, instanceLabel) => {
+									onDeploy={(instanceId, instanceLabel, instanceIndex) => {
 										dispatch({
 											type: "OPEN_DEPLOYMENT",
 											data: {
@@ -472,10 +472,11 @@ export const TemplateList = ({
 												templateName: template.name,
 												instanceId,
 												instanceLabel,
+												instanceIndex,
 											},
 										});
 									}}
-									onUnlinkInstance={(instanceId, instanceName) => {
+									onUnlinkInstance={(instanceId, instanceName, instanceIndex) => {
 										dispatch({
 											type: "OPEN_UNLINK",
 											data: {
@@ -483,6 +484,7 @@ export const TemplateList = ({
 												templateName: template.name,
 												instanceId,
 												instanceName,
+												instanceIndex,
 											},
 										});
 									}}
@@ -552,6 +554,7 @@ export const TemplateList = ({
 						templateName={modals.deploymentModal.templateName}
 						instanceId={modals.deploymentModal.instanceId}
 						instanceLabel={modals.deploymentModal.instanceLabel}
+						instanceIndex={modals.deploymentModal.instanceIndex}
 					/>
 				</Suspense>
 			)}
@@ -566,7 +569,7 @@ export const TemplateList = ({
 						)
 						.map((inst) => ({ id: inst.id, label: inst.label, service: inst.service }))}
 					themeGradient={themeGradient}
-					onSelectInstance={(instanceId, instanceLabel) => {
+					onSelectInstance={(instanceId, instanceLabel, instanceIndex) => {
 						dispatch({
 							type: "INSTANCE_TO_DEPLOY",
 							data: {
@@ -574,6 +577,7 @@ export const TemplateList = ({
 								templateName: modals.instanceSelectorTemplate!.templateName,
 								instanceId,
 								instanceLabel,
+								instanceIndex,
 							},
 						});
 					}}
@@ -669,11 +673,13 @@ export const TemplateList = ({
 								Remove from Instance?
 							</h3>
 							<p className="text-sm text-muted-foreground">
-								Are you sure you want to unlink template &quot;{modals.unlinkConfirm.templateName}
+								Are you sure you want to unlink template &quot;
+								{displayTemplate(modals.unlinkConfirm.templateName)}
 								&quot; from instance &quot;
-								{incognitoMode
-									? getLinuxInstanceName(modals.unlinkConfirm.instanceName)
-									: modals.unlinkConfirm.instanceName}
+								{displayInstance(
+									modals.unlinkConfirm.instanceName,
+									modals.unlinkConfirm.instanceIndex,
+								)}
 								&quot;?
 							</p>
 							<p className="text-xs text-muted-foreground">

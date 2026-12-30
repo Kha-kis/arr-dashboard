@@ -584,3 +584,47 @@ describe("quality override confirmed selected-link readback", () => {
 		);
 	});
 });
+
+it("keeps the masked panel choice across a reorder and saves only the selected ID", async () => {
+	localStorage.setItem("arr-dashboard-incognito-mode", "true");
+	const accesses: string[] = [];
+	transport((id, method) => {
+		accesses.push(`${method} ${id}`);
+		return response(
+			method === "PUT"
+				? { success: true }
+				: readback(id, accesses.length === 1 ? undefined : savedQuality),
+		);
+	});
+	const template = {
+		id: "template-a",
+		name: "Vault Template",
+		serviceType: "RADARR",
+		config: { customFormats: [], customFormatGroups: [], customQualityConfig: defaultQuality },
+		instanceOverrides: {},
+	} as unknown as TrashTemplate;
+	const client = new QueryClient({
+		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+	});
+	clients.push(client);
+	const instances = [
+		{ id: "other", label: "Vault Series", service: "SONARR" },
+		{ id: "instance-a", label: "Vault One", service: "RADARR" },
+		{ id: "instance-b", label: "Vault Two", service: "RADARR" },
+	];
+	const panel = (items: typeof instances) =>
+		wrap(<InstanceOverridesPanel template={template} instances={items} />, client);
+	const view = render(panel(instances));
+	fireEvent.click(screen.getByRole("button", { name: /Instance Quality Overrides/ }));
+	const row = screen
+		.getByText("Instance 2")
+		.closest("div.flex.items-center.justify-between") as HTMLElement;
+	fireEvent.click(within(row).getByRole("button", { name: "Customize" }));
+	await ready();
+	view.rerender(panel([...instances].reverse()));
+	expect(screen.getByRole("dialog")).toHaveAccessibleName("Quality Settings for Instance 2");
+	expect(document.body.innerHTML).not.toContain("Vault");
+	await save();
+	await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+	expect(accesses).toEqual(["GET instance-b", "PUT instance-b", "GET instance-b"]);
+});

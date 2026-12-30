@@ -22,6 +22,7 @@ import {
 import { useImportProfile, useInstanceProfiles } from "../../../hooks/api/useProfileClone";
 import { useServicesQuery } from "../../../hooks/api/useServicesQuery";
 import { getErrorMessage } from "../../../lib/error-utils";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 
 interface QualityProfileImporterProps {
 	serviceType: "RADARR" | "SONARR";
@@ -34,6 +35,7 @@ export function QualityProfileImporter({
 	onImportComplete,
 	onClose,
 }: QualityProfileImporterProps) {
+	const { displayInstance } = useDeploymentLabels();
 	const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
 	const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null);
 	const [importedProfile, setImportedProfile] = useState<CompleteQualityProfile | null>(null);
@@ -99,6 +101,9 @@ export function QualityProfileImporter({
 
 	// Get selected instance name
 	const selectedInstance = instances?.find((i) => i.id === selectedInstanceId);
+	const selectedLabel = selectedInstance
+		? displayInstance(selectedInstance.label, instances?.indexOf(selectedInstance))
+		: undefined;
 	const _selectedProfile = profiles?.find((p) => p.id === selectedProfileId);
 
 	return (
@@ -130,9 +135,9 @@ export function QualityProfileImporter({
 					className="w-full"
 				>
 					<SelectOption value="">Select an instance...</SelectOption>
-					{instances?.map((instance) => (
+					{instances?.map((instance, index) => (
 						<SelectOption key={instance.id} value={instance.id}>
-							{instance.label} ({instance.service})
+							{displayInstance(instance.label, index)} ({instance.service})
 						</SelectOption>
 					))}
 				</NativeSelect>
@@ -221,7 +226,7 @@ export function QualityProfileImporter({
 							</div>
 							<div>
 								<span className="text-muted-foreground">Source Instance:</span>
-								<div className="font-medium text-foreground">{selectedInstance?.label}</div>
+								<div className="font-medium text-foreground">{selectedLabel}</div>
 							</div>
 							<div>
 								<span className="text-muted-foreground">Upgrade Allowed:</span>

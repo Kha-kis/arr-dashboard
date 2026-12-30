@@ -3,6 +3,7 @@
 import { AlertCircle, ChevronDown, Download, Loader2, X } from "lucide-react";
 import { useThemeGradient } from "../../../hooks/useThemeGradient";
 import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 
 interface InstanceOption {
 	id: string;
@@ -31,6 +32,7 @@ const DeployCFModal = ({
 	onClose,
 	isPending,
 }: DeployCFModalProps) => {
+	const { displayInstance } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 
 	return (
@@ -139,9 +141,9 @@ const DeployCFModal = ({
 									style={{ ["--tw-ring-color" as string]: themeGradient.from }}
 								>
 									<option value="">Choose an instance...</option>
-									{availableInstances.map((instance) => (
+									{availableInstances.map((instance, index) => (
 										<option key={instance.id} value={instance.id}>
-											{instance.label} ({instance.service})
+											{displayInstance(instance.label, index)} ({instance.service})
 										</option>
 									))}
 								</select>

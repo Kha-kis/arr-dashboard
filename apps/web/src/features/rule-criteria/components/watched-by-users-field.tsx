@@ -6,7 +6,7 @@ import { isCurrentAuthoritativePlexEvidence } from "@/lib/plex-evidence";
 import { MultiSelectField } from "./multi-select-field";
 
 interface WatchedByUsersFieldProps {
-	provider: "Plex" | "Tautulli";
+	provider: "Plex" | "Tautulli" | "Jellyfin";
 	fixedRuleType?: boolean;
 	fieldOptions: CleanupFieldOptionsResponse | undefined;
 	selected: string[];
@@ -32,7 +32,7 @@ export function tautulliWatchedByHint(fields?: CleanupFieldOptionsResponse) {
 }
 
 function getViewerOptions(
-	provider: "Plex" | "Tautulli",
+	provider: "Plex" | "Tautulli" | "Jellyfin",
 	fields: CleanupFieldOptionsResponse | undefined,
 	fixedRuleType: boolean,
 ) {
@@ -40,6 +40,12 @@ function getViewerOptions(
 		return {
 			users: [],
 			emptyMessage: `Couldn’t load ${provider} users. Reload the page to try again. Unsaved changes will be lost.`,
+		};
+	}
+	if (provider === "Jellyfin") {
+		return {
+			users: fields.jellyfinUsers ?? [],
+			emptyMessage: "No viewers in the current Jellyfin watch history.",
 		};
 	}
 	if (provider === "Tautulli") {

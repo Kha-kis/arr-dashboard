@@ -196,9 +196,31 @@ describe("CleanupRuleDialog", () => {
 		mockFieldOptions.hasJellyfin = false;
 		mockFieldOptions.plexEvidence = undefined;
 		mockFieldOptions.plexUsers = [];
+		mockFieldOptions.jellyfinUsers = [];
 	});
 
 	describe("Watched By selectors", () => {
+		it("masks colliding Jellyfin usernames in a single rule and saves the raw selection", async () => {
+			localStorage.setItem("arr-dashboard-incognito-mode", "true");
+			mockFieldOptions.hasJellyfin = true;
+			mockFieldOptions.jellyfinUsers = ["Alex", "B"];
+			const onSave = vi.fn();
+			renderDialog({
+				editRule: makeEditRule({
+					ruleType: "jellyfin_watched_by",
+					parameters: { operator: "includes_any", userNames: ["Alex"] },
+				}),
+				onSave,
+			});
+			await screen.findByText("Jellyfin Users");
+			expect(screen.queryByText("Alex")).not.toBeInTheDocument();
+			expect(screen.getByRole("checkbox", { name: "root 1" })).toBeChecked();
+			fireEvent.click(screen.getByRole("checkbox", { name: "root 2" }));
+			fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+			await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+			expect(onSave.mock.calls[0]?.[0]).toMatchObject({ parameters: { userNames: ["Alex", "B"] } });
+		});
+
 		function setCurrentPlexViewers() {
 			mockFieldOptions.hasTautulliPositiveWatchCount = true;
 			mockFieldOptions.hasPlex = true;

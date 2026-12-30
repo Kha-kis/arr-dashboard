@@ -11,6 +11,7 @@
 
 "use client";
 
+import { useDeploymentLabels } from "../hooks/use-deployment-labels";
 import type { CustomFormatScoreEntry } from "@arr/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -129,6 +130,7 @@ interface BulkScoreManagerProps {
 }
 
 export function BulkScoreManager({ userId: _userId, onOperationComplete }: BulkScoreManagerProps) {
+	const { displayInstance } = useDeploymentLabels();
 	const { gradient: themeGradient } = useThemeGradient();
 	const queryClient = useQueryClient();
 
@@ -647,9 +649,9 @@ export function BulkScoreManager({ userId: _userId, onOperationComplete }: BulkS
 								.filter(
 									(instance) => instance.service === "radarr" || instance.service === "sonarr",
 								)
-								.map((instance) => (
+								.map((instance, index) => (
 									<option key={instance.id} value={instance.id}>
-										{instance.label} ({instance.service.toUpperCase()})
+										{displayInstance(instance.label, index)} ({instance.service.toUpperCase()})
 									</option>
 								))}
 						</select>

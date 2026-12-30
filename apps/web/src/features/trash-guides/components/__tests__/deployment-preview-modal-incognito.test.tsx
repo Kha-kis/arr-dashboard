@@ -155,6 +155,12 @@ describe("DeploymentPreviewModal privacy boundary", () => {
 	});
 
 	it("masks the reachable plan without changing execution authority", async () => {
+		// The same ID may still have an older label in the preview cache.
+		hookMocks.useDeploymentPreview.mockReturnValue({
+			data: { success: true, data: { ...preview, instanceLabel: "Old private server" } },
+			isLoading: false,
+			error: null,
+		});
 		localStorage.setItem("arr-dashboard-incognito-mode", "true");
 		const mutate = vi.fn();
 		hookMocks.useExecuteDeployment.mockReturnValue({
@@ -173,11 +179,12 @@ describe("DeploymentPreviewModal privacy boundary", () => {
 				templateName="Private Movie Profile"
 				instanceId="instance-1"
 				instanceLabel="Private Radarr"
+				instanceIndex={1}
 			/>,
 		);
 
 		expect(await screen.findByText(/TRaSH template/)).toBeInTheDocument();
-		expect(screen.getByText(/Radarr 4K.*RADARR/)).toBeInTheDocument();
+		expect(screen.getByText(/Radarr 4K 2.*RADARR/)).toBeInTheDocument();
 		expect(screen.getByText("Custom Format 1")).toBeInTheDocument();
 		expect(screen.getByText("Custom Format 2")).toBeInTheDocument();
 		expect(screen.getByText("Custom Format 3")).toBeInTheDocument();
