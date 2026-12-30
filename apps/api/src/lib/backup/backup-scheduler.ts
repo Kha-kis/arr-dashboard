@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { FastifyBaseLogger } from "fastify";
 import type { PrismaClient } from "../../lib/prisma.js";
 import type { Encryptor } from "../auth/encryption.js";
@@ -18,6 +19,7 @@ import {
 import { getErrorMessage } from "../utils/error-message.js";
 import { getAppVersion } from "../utils/version.js";
 import { BackupService, scheduledRetentionPlan } from "./backup-service.js";
+import { isRestoreRuntimeContention } from "./restore-runtime-admission.js";
 
 const CHECK_INTERVAL_MS = 60 * 1000; // Check every minute
 
@@ -145,7 +147,40 @@ export class BackupScheduler {
 	 * consider implementing a database advisory lock or a distributed lock mechanism.
 	 */
 	private async checkAndRunBackup(signal = this.scheduledReads.signal) {
-		return withCleanupOperationGuard(() => this.checkAndRunBackupGuarded(signal));
+		// A competing check may finish during either proof, even if it fails to
+		// persist nextRunAt. Never turn this older check into a second backup.
+		const wasRunning = this.isRunning;
+		const attempt = this.backupAttempt;
+		let entered = false;
+		const check = async () => {
+			entered = true;
+			if (wasRunning || this.backupAttempt !== attempt) return;
+			await this.checkAndRunBackupGuarded(signal);
+		};
+
+		try {
+			return await withCleanupOperationGuard(check);
+		} catch (error) {
+			if (entered || !isRestoreRuntimeContention(error)) throw error;
+		}
+
+		// The registry still holds the producer and cleanup lease. Only repeat
+		// the inherited ticket proof, never an entered check or a whole tick.
+		const requireCurrent = () => {
+			if (signal.aborted) throw new RetiredConfigReadError();
+		};
+		requireCurrent();
+		try {
+			await delay(1_500, undefined, { signal });
+			requireCurrent();
+			return await withCleanupOperationGuard(() => {
+				requireCurrent();
+				return check();
+			});
+		} catch (error) {
+			if (!entered) requireCurrent();
+			throw error;
+		}
 	}
 
 	private async checkAndRunBackupGuarded(signal: AbortSignal) {

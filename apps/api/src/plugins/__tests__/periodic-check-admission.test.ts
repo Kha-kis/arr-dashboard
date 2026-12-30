@@ -4,6 +4,7 @@ import fp from "fastify-plugin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as runtime from "../../lib/backup/restore-runtime-admission.js";
 import * as client from "../../lib/backup/restore-runtime-client.js";
+import * as gate from "../../lib/library-cleanup/cleanup-maintenance-gate.js";
 import {
 	withCleanupMaintenanceGuard,
 	withIndependentCleanupOperationGuard,
@@ -349,6 +350,137 @@ describe("periodic checks during SQLite contention", () => {
 		});
 		expect(admit).toHaveBeenCalledOnce();
 		expect(delay).not.toHaveBeenCalled();
+	});
+
+	// The registry proves entry first. Backup then verifies the inherited ticket
+	// immediately before checking settings, inside the same producer.
+	function refuseBackupProof() {
+		const prove = gate.withCleanupOperationGuard;
+		return vi
+			.spyOn(gate, "withCleanupOperationGuard")
+			.mockImplementationOnce(prove)
+			.mockRejectedValueOnce(busy);
+	}
+
+	it("holds one producer and its cleanup lease while rechecking the Backup ticket", async () => {
+		const proof = refuseBackupProof();
+		let resume: (() => void) | undefined;
+		vi.mocked(delay).mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					resume = resolve;
+				}),
+		);
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		try {
+			expect(settings).not.toHaveBeenCalled();
+			expect(vi.mocked(delay).mock.calls.map(([ms]) => ms)).toEqual([1_500]);
+			await expect(withCleanupMaintenanceGuard(async () => undefined)).rejects.toBeInstanceOf(
+				gate.CleanupMaintenanceConflictError,
+			);
+		} finally {
+			resume?.();
+		}
+		await vi.advanceTimersByTimeAsync(0);
+		expect(proof).toHaveBeenCalledTimes(3);
+		expect(settings).toHaveBeenCalledOnce();
+		expect(admit).toHaveBeenCalledOnce();
+		expect(producer).toHaveBeenCalledOnce();
+		expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+			totalRuns: 1,
+			totalFailures: 0,
+		});
+		await expect(withCleanupMaintenanceGuard(async () => undefined)).resolves.toBeUndefined();
+	});
+
+	it.each([busy, new runtime.RestoreRuntimeAdmissionError()])(
+		"fails a second Backup proof refusal once and admits a later tick (%s)",
+		async (refusal) => {
+			refuseBackupProof().mockRejectedValueOnce(refusal);
+			await app.register(backup);
+			await app.ready();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settings).not.toHaveBeenCalled();
+			expect(delay).toHaveBeenCalledOnce();
+			expect(producer).toHaveBeenCalledOnce();
+			expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+				totalRuns: 1,
+				totalFailures: 1,
+				lastError: refusal.message,
+			});
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(settings).toHaveBeenCalledOnce();
+			expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+				totalRuns: 2,
+				totalFailures: 1,
+				consecutiveFailures: 0,
+			});
+		},
+	);
+
+	it.each([false, true])(
+		"retires the deferred Backup proof across restart (reject=%s)",
+		async (reject) => {
+			refuseBackupProof().mockImplementationOnce(async (operation) => {
+				app.backupScheduler.stop();
+				app.backupScheduler.start();
+				if (reject) throw busy;
+				return operation();
+			});
+			await app.register(backup);
+			await app.ready();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(delay).toHaveBeenCalledOnce();
+			expect(producer).toHaveBeenCalledTimes(2);
+			expect(settings).toHaveBeenCalledOnce();
+			expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+				totalRuns: 1,
+				totalFailures: 0,
+			});
+		},
+	);
+
+	it("aborts a pending Backup proof wait on shutdown before any settings read", async () => {
+		const proof = refuseBackupProof();
+		vi.mocked(delay).mockImplementationOnce(
+			(_ms, _, options) =>
+				new Promise<void>((_, reject) => {
+					options?.signal?.addEventListener("abort", () => reject(busy), { once: true });
+				}),
+		);
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(delay).toHaveBeenCalledOnce();
+		await app.close();
+		expect(settings).not.toHaveBeenCalled();
+		expect(proof).toHaveBeenCalledTimes(2);
+		expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+			totalRuns: 0,
+			totalFailures: 0,
+		});
+	});
+
+	it("never repeats the Backup body after a refusal on guard exit", async () => {
+		const prove = gate.withCleanupOperationGuard;
+		vi.spyOn(gate, "withCleanupOperationGuard")
+			.mockImplementationOnce(prove)
+			.mockImplementationOnce(async (operation) => {
+				await prove(operation);
+				throw busy;
+			});
+		await app.register(backup);
+		await app.ready();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(delay).not.toHaveBeenCalled();
+		expect(producer).toHaveBeenCalledOnce();
+		expect(settings).toHaveBeenCalledOnce();
+		expect(app.schedulerRegistry.getStatus(JOB_ID.backup)).toMatchObject({
+			totalRuns: 1,
+			totalFailures: 1,
+		});
 	});
 
 	it("cancels the wait before closing the producer, without entering work", async () => {

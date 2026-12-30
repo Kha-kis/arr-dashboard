@@ -1,7 +1,9 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { FastifyBaseLogger } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "../../../lib/prisma.js";
 import type { Encryptor } from "../../auth/encryption.js";
+import * as gate from "../../library-cleanup/cleanup-maintenance-gate.js";
 import {
 	CleanupMaintenanceConflictError,
 	withCleanupMaintenanceGuard,
@@ -9,6 +11,9 @@ import {
 } from "../../library-cleanup/cleanup-maintenance-gate.js";
 import { BackupScheduler } from "../backup-scheduler.js";
 import { BackupPasswordConfigurationError } from "../backup-service.js";
+import * as runtime from "../restore-runtime-admission.js";
+
+vi.mock("node:timers/promises", { spy: true });
 
 afterEach(() => {
 	vi.unstubAllEnvs();
@@ -164,6 +169,83 @@ describe("BackupScheduler database password wiring", () => {
 });
 
 describe("BackupScheduler restore coordination", () => {
+	it.each(["during proof", "during wait", "already running"])(
+		"does not repeat a competing Backup with failed bookkeeping (%s)",
+		async (timing) => {
+			const busy = new Error("inherited proof refused");
+			const release = deferred<void>();
+			const started = deferred<void>();
+			const read = vi.fn().mockResolvedValue({
+				enabled: true,
+				intervalType: "HOURLY",
+				intervalValue: 1,
+				retentionCount: 3,
+				nextRunAt: new Date(0),
+			});
+			const update = vi.fn().mockRejectedValue(new Error("unknown write outcome"));
+			const notify = vi.fn().mockResolvedValue(undefined);
+			const scheduler = new BackupScheduler(
+				{ backupSettings: { findUnique: read, update } } as unknown as PrismaClient,
+				{
+					error: vi.fn(),
+					info: vi.fn(),
+					warn: vi.fn(),
+					debug: vi.fn(),
+				} as unknown as FastifyBaseLogger,
+				"/unused",
+				notify,
+			);
+			const internals = scheduler as unknown as {
+				runScheduledBackup(retentionCount: number): Promise<void>;
+				checkAndRunBackup(): Promise<void>;
+			};
+			const create = vi.spyOn(internals, "runScheduledBackup").mockImplementation(async () => {
+				started.resolve();
+				if (timing === "already running") await release.promise;
+			});
+			const classify = vi
+				.spyOn(runtime, "isRestoreRuntimeContention")
+				.mockImplementation((error) => error === busy);
+			const guard = vi.spyOn(gate, "withCleanupOperationGuard");
+			const wait = vi.mocked(delay).mockResolvedValue(undefined);
+			try {
+				if (timing === "already running") {
+					const prior = internals.checkAndRunBackup();
+					await started.promise;
+					guard.mockImplementationOnce(async () => {
+						release.resolve();
+						await prior;
+						throw busy;
+					});
+					const other = internals.checkAndRunBackup();
+					release.resolve();
+					await Promise.all([prior, other]);
+				} else {
+					const peer = () => internals.checkAndRunBackup();
+					guard.mockImplementationOnce(async () => {
+						if (timing === "during proof") await peer();
+						throw busy;
+					});
+					if (timing === "during wait") wait.mockImplementationOnce(peer);
+					await internals.checkAndRunBackup();
+				}
+				expect(read).toHaveBeenCalledOnce();
+				expect(create).toHaveBeenCalledOnce();
+				expect(update).toHaveBeenCalledOnce();
+				expect(notify).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining({ eventType: "BACKUP_FAILED" }),
+				);
+			} finally {
+				release.resolve();
+				wait.mockRestore();
+				guard.mockRestore();
+				classify.mockRestore();
+				create.mockRestore();
+				await scheduler.shutdown();
+			}
+		},
+	);
+
 	it("holds mutation ownership through bookkeeping and the completion notification", async () => {
 		const updateStarted = deferred<void>();
 		const finishUpdate = deferred<void>();

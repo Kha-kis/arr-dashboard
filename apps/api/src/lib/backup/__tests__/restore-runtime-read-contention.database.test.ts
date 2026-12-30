@@ -3,8 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import type { FastifyBaseLogger } from "fastify";
+import { describe, expect, it, vi } from "vitest";
+import type { PrismaClient } from "../../prisma.js";
 import { selectStrikeDecayConfigs } from "../../scheduler-registry/scheduled-config-read.js";
+import { BackupScheduler } from "../backup-scheduler.js";
 import {
 	assertRestoreRuntimeOperation,
 	isRestoreRuntimeContention,
@@ -68,6 +71,45 @@ async function fixture(mode: "DELETE" | "WAL" = "DELETE") {
 }
 
 describe("native SQLite read-proof contention recovery", () => {
+	it("checks newly committed Backup settings once when a DELETE writer interrupts the inherited proof", async () => {
+		const f = await fixture();
+		const client = createRuntimePrismaClient(f.runtime, { sqliteTransactionIntent: "write" });
+		const observed: unknown[] = [];
+		const logger = { error: vi.fn(), info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
+		const read = vi.fn(async () => {
+			const row = await client.prisma.backupSettings.findUnique({
+				where: { id: 1 },
+				select: { enabled: true },
+			});
+			observed.push(row);
+			return row;
+		});
+		const scheduler = new BackupScheduler(
+			{ backupSettings: { findUnique: read } } as unknown as PrismaClient,
+			logger as unknown as FastifyBaseLogger,
+			"/unused",
+		);
+		let entries = 0;
+		try {
+			f.main.exec("CREATE TABLE backup_settings (id INTEGER PRIMARY KEY, enabled BOOLEAN)");
+			await f.runtime.runOperation(async () => {
+				entries++;
+				f.writer.exec("BEGIN EXCLUSIVE; INSERT INTO backup_settings VALUES (1, 0)");
+				f.after(750, () => f.writer.exec("COMMIT"));
+				await (scheduler as unknown as { checkAndRunBackup(): Promise<void> }).checkAndRunBackup();
+			});
+			expect(entries).toBe(1);
+			expect(read).toHaveBeenCalledExactlyOnceWith({ where: { id: 1 } });
+			expect(observed).toEqual([{ enabled: false }]);
+			expect(logger.error).not.toHaveBeenCalled();
+			expect(f.losses).toEqual([]);
+		} finally {
+			await scheduler.shutdown();
+			await client.close();
+			await f.close();
+		}
+	});
+
 	it("reads newly committed decay settings after a DELETE writer arrives inside the job", async () => {
 		const f = await fixture();
 		const client = createRuntimePrismaClient(f.runtime, { sqliteTransactionIntent: "write" });
