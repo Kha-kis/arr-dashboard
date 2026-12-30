@@ -110,6 +110,9 @@ class QueueCleanerScheduler {
 		if (this.shuttingDown && !this.shutdownComplete) {
 			throw new Error("Queue cleaner scheduler is shutting down");
 		}
+		// Reinitializing after stop must not inherit the old timer's aborted
+		// signal. Pending reads keep the signal they captured before stop.
+		if (this.scheduledReads.signal.aborted) this.scheduledReads = new AbortController();
 		this.shuttingDown = false;
 		this.shutdownComplete = false;
 		this.shutdownPromise = null;
@@ -560,8 +563,8 @@ class QueueCleanerScheduler {
 			const configs = selectedConfig(
 				await selectStrikeDecayConfigs(this.app.prisma, signal),
 				signal,
+				"retire",
 			);
-			if (signal.aborted) throw new RetiredConfigReadError();
 
 			for (const config of configs) {
 				// stop/start can happen while the preceding DELETE settles.
@@ -613,7 +616,11 @@ class QueueCleanerScheduler {
 		const { signal } = this.scheduledReads;
 		let configs: ScheduledConfig[];
 		try {
-			configs = selectedConfig(await selectEnabledCleanerConfigs(app.prisma, signal), signal);
+			configs = selectedConfig(
+				await selectEnabledCleanerConfigs(app.prisma, signal),
+				signal,
+				"retire",
+			);
 		} catch (error) {
 			if (error instanceof RetiredConfigReadError) throw error;
 			log.error(

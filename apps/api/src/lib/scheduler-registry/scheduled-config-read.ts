@@ -3,12 +3,18 @@ import { isSqliteReadAdmissionBusy } from "../backup/restore-runtime-client.js";
 import type { PrismaClient } from "../prisma.js";
 import { RetiredConfigReadError } from "./scheduler-registry.js";
 
-type ConfigSelection<T> = { value: T; reselected: boolean } | { error: unknown; reselected: true };
+type ConfigSelection<T> = ({ value: T } | { error: unknown }) & { reselected: boolean };
 
-// Apply retirement at the caller after the last await. Both success and
-// failure can reach it after stop/start. Initial backup reads still drain.
-export function selectedConfig<T>(selection: ConfigSelection<T>, signal: AbortSignal): T {
-	if (selection.reselected && signal.aborted) throw new RetiredConfigReadError();
+// Check both outcomes at the caller, after the last await. Queue Cleaner
+// retires pending reads on stop. Backup drains its accepted initial check.
+export function selectedConfig<T>(
+	selection: ConfigSelection<T>,
+	signal: AbortSignal,
+	onStop: "retire" | "drain-initial",
+): T {
+	if (signal.aborted && (onStop === "retire" || selection.reselected)) {
+		throw new RetiredConfigReadError();
+	}
 	if ("error" in selection) throw selection.error;
 	return selection.value;
 }
@@ -23,7 +29,7 @@ async function selectConfig<T>(
 	try {
 		return { value: await read(), reselected: false };
 	} catch (error) {
-		if (!isSqliteReadAdmissionBusy(error)) throw error;
+		if (!isSqliteReadAdmissionBusy(error)) return { error, reselected: false };
 	}
 	if (signal.aborted) throw new RetiredConfigReadError();
 	try {

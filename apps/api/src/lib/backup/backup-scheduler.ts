@@ -159,7 +159,11 @@ export class BackupScheduler {
 		// a backup, an older read must not run it again, even if bookkeeping failed.
 		const observedAttempt = this.backupAttempt;
 		try {
-			const settings = selectedConfig(await selectBackupSettings(this.prisma, signal), signal);
+			const settings = selectedConfig(
+				await selectBackupSettings(this.prisma, signal),
+				signal,
+				"drain-initial",
+			);
 			if (observedAttempt !== this.backupAttempt) return;
 
 			// No settings or disabled

@@ -161,6 +161,9 @@ describe("periodic checks during SQLite contention", () => {
 
 	it.each([
 		["strike decay read", 3, 0],
+		["rejected initial strike decay read", 3, 0],
+		["successful initial enabled read", 4, 0],
+		["rejected initial enabled read", 4, 0],
 		["wait", 4, 1],
 		["rejected read", 5, 1],
 	] as const)(
@@ -183,10 +186,20 @@ describe("periodic checks during SQLite contention", () => {
 				scheduler.stop();
 				scheduler.start(app);
 			};
-			if (stage === "strike decay read") {
+			if (stage === "strike decay read" || stage === "rejected initial strike decay read") {
 				instances.mockImplementationOnce(async () => {
 					restart();
+					if (stage === "rejected initial strike decay read") throw new Error("stale decay");
 					return [{ instanceId: "stale", strikeDecayHours: 12 }];
+				});
+			} else if (
+				stage === "successful initial enabled read" ||
+				stage === "rejected initial enabled read"
+			) {
+				instances.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+					restart();
+					if (stage === "rejected initial enabled read") throw new Error("stale config");
+					return [];
 				});
 			} else {
 				instances.mockResolvedValueOnce([]).mockRejectedValueOnce(proof);
@@ -224,6 +237,42 @@ describe("periodic checks during SQLite contention", () => {
 			expect(scheduler.getHealth().consecutiveFailures).toBe(0);
 		},
 	);
+
+	it("reports a rejected strike deletion but ignores a retired initial decay lookup", async () => {
+		await app.register(queueCleaner);
+		await app.ready();
+		const scheduler = app.queueCleanerScheduler;
+		const restart = () => {
+			scheduler.stop();
+			scheduler.start(app);
+		};
+		// Start from a completed tick, even if the singleton was used in another test.
+		await vi.advanceTimersByTimeAsync(60_000);
+		for (let i = 0; i < 2; i++) {
+			instances.mockRejectedValueOnce(new Error("current decay failure"));
+			await vi.advanceTimersByTimeAsync(60_000);
+		}
+		instances.mockResolvedValueOnce([{ instanceId: "accepted", strikeDecayHours: 12 }]);
+		deleteStrikes.mockImplementationOnce(async () => {
+			restart();
+			throw new Error("deletion outcome unknown");
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		const previous = scheduler.getHealth().warnings;
+		expect(previous).toContainEqual(
+			expect.stringMatching(/3 consecutive failures.*deletion outcome unknown/),
+		);
+		instances.mockImplementationOnce(async () => {
+			restart();
+			throw new Error("retired decay failure");
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(scheduler.getHealth().warnings).toEqual(previous);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(scheduler.getHealth().healthy).toBe(true);
+		expect(deleteStrikes).toHaveBeenCalledOnce();
+		expect(delay).not.toHaveBeenCalled();
+	});
 
 	it("abandons a retired check before asking a busy runtime for a new proof", async () => {
 		await app.register(queueCleaner);
