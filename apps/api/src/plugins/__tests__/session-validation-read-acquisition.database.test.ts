@@ -151,6 +151,84 @@ describe.skipIf(process.env.NOTIFICATION_OUTBOX_TEST_ENGINE === "postgresql")(
 			20_000,
 		);
 
+		it.each([
+			["release", 900, 0],
+			["revoke", 900, 0],
+			["late callback", 900, 0],
+			["late writer", 650, 0],
+			["release", 793, 18],
+			["revoke", 793, 18],
+		] as const)(
+			"uses the remaining admission time after two slow refusals (%s, %i ms elapsed, %i ms late)",
+			async (outcome, elapsed, timerLag) => {
+				const { app, native, request } = await boot();
+				const { databaseUrl } = getRestoreRuntimeClientContext(native.runtime);
+				const writer = new Database(databaseUrl.slice(5), { fileMustExist: true, timeout: 0 });
+				const validate = vi.spyOn(app.sessionService, "validateRequest");
+				const now = performance.now.bind(performance);
+				const clock = vi.spyOn(performance, "now");
+				let attempts = 0;
+				let firstProofAt = 0;
+				try {
+					writer.exec("BEGIN EXCLUSIVE");
+					if (outcome === "revoke")
+						writer.prepare("DELETE FROM sessions WHERE id = ?").run(hash(token));
+					app.restoreRuntime = {
+						...native.runtime,
+						async runIndependentOperation(operation, source) {
+							attempts++;
+							if (attempts === 1) firstProofAt = now();
+							if (attempts === 3 && outcome === "late writer") writer.exec("COMMIT");
+							expect(validate).not.toHaveBeenCalled();
+							if (attempts === 3 && outcome === "late callback") {
+								// Time can run out inside the final proof, before validation starts.
+								clock.mockImplementation(() => now() + 2_001);
+							}
+							try {
+								return await native.runtime.runIndependentOperation(operation, source);
+							} catch (error) {
+								if (attempts === 2 && isRestoreRuntimeContention(error)) {
+									if (outcome !== "late writer") writer.exec("COMMIT");
+									// Model time spent queuing for the first two real proofs.
+									const resumed = now();
+									clock.mockImplementation(() => firstProofAt + elapsed + (now() - resumed));
+									vi.mocked(delay).mockClear();
+									if (timerLag) {
+										// A 1,200 ms timer can fit by 7 ms and still wake too late.
+										vi.mocked(delay).mockImplementationOnce(async (ms = 0) => {
+											const wake = now();
+											clock.mockImplementation(
+												() => firstProofAt + elapsed + ms + timerLag + (now() - wake),
+											);
+										});
+									}
+								}
+								throw error;
+							}
+						},
+					};
+					const response = await request();
+					expect(attempts).toBe(3);
+					if (outcome === "late writer") expect(vi.mocked(delay).mock.calls[0]?.[0]).toBe(1_200);
+					expect(getRestoreRuntimeShutdownStatus(native.runtime).activeOperations).toBe(0);
+					if (outcome === "late callback") {
+						expect(response.statusCode).toBe(503);
+						expect(validate).not.toHaveBeenCalled();
+					} else {
+						expect(response.statusCode).toBe(outcome === "revoke" ? 401 : 200);
+						expect(validate).toHaveBeenCalledTimes(1);
+						if (outcome !== "revoke") expect(response.json().id).toBe(native.userId);
+					}
+				} finally {
+					vi.mocked(delay).mockReset();
+					clock.mockRestore();
+					validate.mockRestore();
+					writer.close();
+				}
+			},
+			20_000,
+		);
+
 		it.each(["POST", "HEAD"] as const)(
 			"bounds %s proofs under sustained contention",
 			async (method) => {
