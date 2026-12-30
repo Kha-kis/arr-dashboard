@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import fp from "fastify-plugin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as runtime from "../../lib/backup/restore-runtime-admission.js";
+import * as client from "../../lib/backup/restore-runtime-client.js";
 import {
 	withCleanupMaintenanceGuard,
 	withIndependentCleanupOperationGuard,
@@ -22,7 +23,8 @@ vi.mock("node:timers/promises", { spy: true });
 describe("periodic checks during SQLite contention", () => {
 	const busy = new Error("typed admission refusal");
 	const settings = vi.fn(async () => null);
-	const instances = vi.fn(async () => []);
+	const instances = vi.fn(async (): Promise<unknown[]> => []);
+	const deleteStrikes = vi.fn(async () => ({ count: 0 }));
 	const enter = async (operation: () => Promise<unknown>) => operation();
 	const admit = vi.fn(enter);
 	const producer = vi.fn(withIndependentCleanupOperationGuard);
@@ -36,6 +38,7 @@ describe("periodic checks during SQLite contention", () => {
 		producer.mockReset();
 		settings.mockReset();
 		instances.mockReset();
+		deleteStrikes.mockClear();
 		app = Fastify();
 		app.decorate("restoreRuntime", { runIndependentOperation: admit } as never);
 		app.decorate("config", { DATABASE_URL: "file:./unused.db" } as never);
@@ -49,6 +52,7 @@ describe("periodic checks during SQLite contention", () => {
 						serviceInstance: { findMany: instances },
 						queueCleanerLog: { findMany: async () => [] },
 						queueCleanerConfig: { findMany: instances },
+						queueCleanerStrike: { deleteMany: deleteStrikes },
 					} as never);
 				},
 				{ name: "prisma" },
@@ -153,6 +157,121 @@ describe("periodic checks during SQLite contention", () => {
 			totalFailures: 2,
 			consecutiveFailures: 0,
 		});
+	});
+
+	it.each([
+		["strike decay read", 3, 0],
+		["rejected initial strike decay read", 3, 0],
+		["successful initial enabled read", 4, 0],
+		["rejected initial enabled read", 4, 0],
+		["wait", 4, 1],
+		["rejected read", 5, 1],
+	] as const)(
+		"preserves Pulse and Queue Cleaner failures after retirement during a %s",
+		async (stage, reads, waits) => {
+			const proof = new Error("busy config proof");
+			vi.spyOn(client, "isSqliteReadAdmissionBusy").mockImplementation((error) => error === proof);
+			await app.register(queueCleaner);
+			await app.ready();
+			const job = JOB_ID.queueCleaner;
+			const scheduler = app.queueCleanerScheduler;
+			instances.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("previous failure"));
+			await vi.advanceTimersByTimeAsync(60_000);
+			const previous = app.schedulerRegistry.getStatus(job);
+			const health = scheduler.getHealth();
+			expect(previous?.consecutiveFailures).toBe(1);
+			expect(health.consecutiveFailures).toBeGreaterThan(0);
+
+			const restart = () => {
+				scheduler.stop();
+				scheduler.start(app);
+			};
+			if (stage === "strike decay read" || stage === "rejected initial strike decay read") {
+				instances.mockImplementationOnce(async () => {
+					restart();
+					if (stage === "rejected initial strike decay read") throw new Error("stale decay");
+					return [{ instanceId: "stale", strikeDecayHours: 12 }];
+				});
+			} else if (
+				stage === "successful initial enabled read" ||
+				stage === "rejected initial enabled read"
+			) {
+				instances.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+					restart();
+					if (stage === "rejected initial enabled read") throw new Error("stale config");
+					return [];
+				});
+			} else {
+				instances.mockResolvedValueOnce([]).mockRejectedValueOnce(proof);
+				if (stage === "wait") {
+					vi.mocked(delay).mockImplementationOnce(async () => restart());
+				} else {
+					vi.mocked(delay).mockResolvedValueOnce(undefined);
+					instances.mockImplementationOnce(async () => {
+						restart();
+						throw proof;
+					});
+				}
+			}
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(delay).toHaveBeenCalledTimes(waits);
+			expect(deleteStrikes).not.toHaveBeenCalled();
+			expect(instances).toHaveBeenCalledTimes(reads);
+			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+				totalRuns: previous?.totalRuns,
+				totalFailures: previous?.totalFailures,
+				lastError: previous?.lastError,
+				lastSuccessAt: previous?.lastSuccessAt,
+				consecutiveFailures: 1,
+			});
+			expect(scheduler.getHealth()).toMatchObject({
+				consecutiveFailures: health.consecutiveFailures,
+				lastSuccessfulTick: health.lastSuccessfulTick,
+				lastError: health.lastError,
+			});
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(app.schedulerRegistry.getStatus(job)).toMatchObject({
+				totalRuns: 2,
+				consecutiveFailures: 0,
+			});
+			expect(scheduler.getHealth().consecutiveFailures).toBe(0);
+		},
+	);
+
+	it("reports a rejected strike deletion but ignores a retired initial decay lookup", async () => {
+		await app.register(queueCleaner);
+		await app.ready();
+		const scheduler = app.queueCleanerScheduler;
+		const restart = () => {
+			scheduler.stop();
+			scheduler.start(app);
+		};
+		// Start from a completed tick, even if the singleton was used in another test.
+		await vi.advanceTimersByTimeAsync(60_000);
+		for (let i = 0; i < 2; i++) {
+			instances.mockRejectedValueOnce(new Error("current decay failure"));
+			await vi.advanceTimersByTimeAsync(60_000);
+		}
+		instances.mockResolvedValueOnce([{ instanceId: "accepted", strikeDecayHours: 12 }]);
+		deleteStrikes.mockImplementationOnce(async () => {
+			restart();
+			throw new Error("deletion outcome unknown");
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		const previous = scheduler.getHealth().warnings;
+		expect(previous).toContainEqual(
+			expect.stringMatching(/3 consecutive failures.*deletion outcome unknown/),
+		);
+		instances.mockImplementationOnce(async () => {
+			restart();
+			throw new Error("retired decay failure");
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(scheduler.getHealth().warnings).toEqual(previous);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(scheduler.getHealth().healthy).toBe(true);
+		expect(deleteStrikes).toHaveBeenCalledOnce();
+		expect(delay).not.toHaveBeenCalled();
 	});
 
 	it("abandons a retired check before asking a busy runtime for a new proof", async () => {

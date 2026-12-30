@@ -4,12 +4,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
+import { selectStrikeDecayConfigs } from "../../scheduler-registry/scheduled-config-read.js";
 import {
 	assertRestoreRuntimeOperation,
 	isRestoreRuntimeContention,
 	openRestoreRuntime,
 	RestoreRuntimeAdmissionError,
 } from "../restore-runtime-admission.js";
+import { createRuntimePrismaClient } from "../restore-runtime-client.js";
 import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
 
 async function fixture(mode: "DELETE" | "WAL" = "DELETE") {
@@ -66,6 +68,38 @@ async function fixture(mode: "DELETE" | "WAL" = "DELETE") {
 }
 
 describe("native SQLite read-proof contention recovery", () => {
+	it("reads newly committed decay settings after a DELETE writer arrives inside the job", async () => {
+		const f = await fixture();
+		const client = createRuntimePrismaClient(f.runtime, { sqliteTransactionIntent: "write" });
+		const signal = new AbortController().signal;
+		let entries = 0;
+		try {
+			f.main.exec(`CREATE TABLE queue_cleaner_configs (
+				id TEXT PRIMARY KEY, instanceId TEXT UNIQUE,
+				strikeSystemEnabled INTEGER, strikeDecayHours INTEGER
+			)`);
+			await f.runtime.runOperation(async () => {
+				entries++;
+				await expect(selectStrikeDecayConfigs(client.prisma, signal)).resolves.toEqual({
+					value: [],
+					reselected: false,
+				});
+				f.writer.exec(`BEGIN EXCLUSIVE;
+					INSERT INTO queue_cleaner_configs VALUES ('config', 'instance', 1, 12)`);
+				f.after(750, () => f.writer.exec("COMMIT"));
+				await expect(selectStrikeDecayConfigs(client.prisma, signal)).resolves.toEqual({
+					value: [{ instanceId: "instance", strikeDecayHours: 12 }],
+					reselected: true,
+				});
+			});
+			expect(entries).toBe(1);
+			expect(f.losses).toEqual([]);
+		} finally {
+			await client.close();
+			await f.close();
+		}
+	});
+
 	it.each([10, 35])(
 		"admits once after a short %ims writer without blocking its release timer",
 		async (ms) => {
