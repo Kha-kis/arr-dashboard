@@ -541,6 +541,7 @@ test("CI builds one image for layout, SQLite, PostgreSQL and supervision smoke c
 	const { build, "smoke-sqlite": sqlite, "smoke-postgres": postgres, supervision } = smoke.jobs;
 	assert.deepEqual(Object.keys(smoke.jobs).sort(), [
 		"build",
+		"cache-capacity",
 		"smoke-postgres",
 		"smoke-sqlite",
 		"supervision",
@@ -685,4 +686,124 @@ test("release promotion and registry guards fail closed in offline fixtures", ()
 		{ cwd: root, encoding: "utf8" },
 	);
 	assert.equal(command.status, 0, command.error?.message ?? command.stdout + command.stderr);
+});
+
+test("the draft runs only one paired diagnostic alongside ordinary checks", () => {
+	const job = smoke.jobs["cache-capacity"];
+	assert(job.name.includes("${{ matrix.journal }}"));
+	assert.deepEqual(job.permissions, { contents: "read" });
+	assert.equal(
+		job.if,
+		[
+			"github.event_name == 'pull_request' && github.event.action == 'synchronize'",
+			"github.event.number == 1100 && github.event.pull_request.draft",
+			"github.repository == 'Kha-kis/arr-dashboard'",
+			"github.event.pull_request.head.repo.full_name == github.repository",
+			"github.head_ref == 'codex/cache-packaged-comparison' && github.base_ref == 'main'",
+			"github.event.before == '6b2503a9c632c317ec1244c8712735b70c292713'",
+			"github.event.after == github.event.pull_request.head.sha",
+			"github.run_attempt == '1'",
+		].join(" && "),
+	);
+	assert.equal(job["timeout-minutes"], 180);
+	assert.equal(job["runs-on"], "${{ matrix.runner }}");
+	assert.deepEqual(job.strategy, {
+		"fail-fast": false,
+		matrix: {
+			include: [{ series: "paired", arch: "amd64", runner: "ubuntu-latest", journal: "wal" }],
+		},
+	});
+	assert.deepEqual(job.env, {
+		TEST_SERIES: "${{ matrix.series }}",
+		TEST_JOURNAL: "${{ matrix.journal }}",
+		EXPECTED_ARCH: "${{ matrix.arch }}",
+		TEST_REVISION: "29a95a7eee0852d95a8cba7eee4cb66bbd28766c",
+		TEST_TREE: "1b62673acb7b1d5f60a1fa91409381249ca0f0d1",
+		BASELINE: "76e5c9212676d46dc0e40c8d7f8bac0019f17690",
+		BASELINE_TREE: "fd8e4dcb998d3dad1225b99b7edd2f586f5fa5d3",
+	});
+	assert.equal(job.steps.length, 8);
+	const [runner, driver, source, reference, control, builder, image, run] = job.steps;
+	assert.equal(runner.if, undefined);
+	assert.deepEqual(runner.env, { RUNNER_KIND: "${{ runner.environment }}" });
+	assert.deepEqual(runner.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'test "$RUNNER_KIND" = github-hosted',
+		'test "$RUNNER_OS" = Linux',
+		'test -z "${DOCKER_CONTEXT:-}"',
+		'test -z "${DOCKER_HOST:-}"',
+		'active="$(docker context show)"',
+		"endpoint=\"$(docker context inspect default --format '{{.Endpoints.docker.Host}}')\"",
+		'test "$active" = default',
+		'test "$endpoint" = unix:///var/run/docker.sock',
+	]);
+	assert.equal(driver.uses, smoke.jobs.build.steps[0].uses);
+	assert.equal(source.uses, driver.uses);
+	assert.equal(reference.uses, driver.uses);
+	assert.deepEqual(driver.with, { "fetch-depth": 3, "persist-credentials": false });
+	assert.deepEqual(source.with, {
+		ref: "${{ env.TEST_REVISION }}",
+		path: "capacity-input",
+		"persist-credentials": false,
+	});
+	assert.equal(reference.if, "matrix.series == 'paired'");
+	assert.deepEqual(reference.with, {
+		ref: "${{ env.BASELINE }}",
+		path: "capacity-reference",
+		"persist-credentials": false,
+	});
+	for (const step of [driver, source, control, builder, image, run])
+		assert.equal(step.if, undefined);
+	assert.deepEqual(control.env, {
+		DRAFT_HEAD: "${{ github.event.pull_request.head.sha }}",
+		DRAFT_BEFORE: "${{ github.event.before }}",
+	});
+	assert.deepEqual(control.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA $TEST_REVISION $DRAFT_HEAD"',
+		'test "$(git rev-list --parents -1 HEAD^2)" = "$DRAFT_HEAD $DRAFT_BEFORE"',
+		'test "$(git -C capacity-input rev-parse HEAD)" = "$TEST_REVISION"',
+		`test "$(git -C capacity-input rev-parse 'HEAD^{tree}')" = "$TEST_TREE"`,
+		'input_changes="$(git -C capacity-input status --porcelain)"',
+		'test -z "$input_changes"',
+		'if [ "$TEST_SERIES" = paired ]; then',
+		'  test "$EXPECTED_ARCH/$TEST_JOURNAL" = amd64/wal',
+		'  test "$(git -C capacity-reference rev-parse HEAD)" = "$BASELINE"',
+		`  test "$(git -C capacity-reference rev-parse 'HEAD^{tree}')" = "$BASELINE_TREE"`,
+		'  ref_changes="$(git -C capacity-reference status --porcelain)"',
+		'  test -z "$ref_changes"',
+		"else",
+		'  test "$TEST_SERIES" = candidate',
+		"fi",
+		"node --test scripts/cache-capacity/fixture.test.mjs scripts/cache-capacity/timer.test.mjs",
+		"python3 -I -B scripts/cache-capacity/controls.py",
+		"python3 -I -B scripts/cache-capacity/timer_controls.py",
+	]);
+	assert.equal(
+		builder.uses,
+		smoke.jobs.build.steps.find((s) => s.uses?.startsWith("docker/setup-buildx-action@")).uses,
+	);
+	assert.deepEqual(image.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'docker buildx build --platform "linux/$EXPECTED_ARCH" --load \\',
+		'  --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$TEST_REVISION" \\',
+		"  --tag arr-dashboard:capacity capacity-input",
+		'if [ "$TEST_SERIES" = paired ]; then',
+		"  docker buildx build --platform linux/amd64 --load \\",
+		'    --build-arg VERSION=smoke-test --build-arg "COMMIT_SHA=$BASELINE" \\',
+		"    --tag arr-dashboard:reference capacity-reference",
+		"fi",
+	]);
+	assert.deepEqual(run.env, { RUNNER_KIND: "${{ runner.environment }}" });
+	assert.deepEqual(run.run.trimEnd().split("\n"), [
+		"set -euo pipefail",
+		'case "$TEST_SERIES" in',
+		"  paired) python3 -I -B scripts/cache-capacity/paired.py ;;",
+		"  *) exit 1 ;;",
+		"esac",
+	]);
+	assert.doesNotMatch(
+		JSON.stringify(job),
+		/--push|--output|--cache-to|secrets\.|packages:|upload-artifact|continue-on-error|self-hosted|docker\/login/,
+	);
 });
