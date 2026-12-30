@@ -19,6 +19,10 @@ import {
 } from "../scheduler-registry/scheduler-registry.js";
 import { getErrorMessage } from "../utils/error-message.js";
 import {
+	expirePendingCleanupApprovals,
+	withoutStartedEpisodeUnmonitor,
+} from "./approval-unmonitor-state.js";
+import {
 	approvalRecordToAuditSnapshot,
 	cleanupAuditEnabled,
 	recordApprovalExpired,
@@ -237,6 +241,12 @@ export class CleanupScheduler {
 		recoverableConfigWhere: Prisma.LibraryCleanupConfigWhereInput,
 	): Promise<void> {
 		const transitions = [
+			{
+				fromStatus: "approved",
+				toStatus: "expired",
+				reason: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+				mutationOutcome: "unknown",
+			},
 			{
 				fromStatus: "executing",
 				toStatus: "expired",
@@ -542,32 +552,28 @@ export class CleanupScheduler {
 							where: { status: "pending", expiresAt: { lt: expiryNow } },
 						})
 					: [];
-				if (expiryAuditRows.length === 0) {
-					await this.prisma.libraryCleanupApproval
-						.updateMany({
-							where: { status: "pending", expiresAt: { lt: expiryNow } },
-							data: {
-								status: "expired",
-								reviewedAt: expiryNow,
-								lastExecutionError: "Approval expired before operator action.",
-							},
-						})
-						.catch((err) => {
-							this.logger.warn({ err }, "Failed to expire stale approvals");
-						});
+				if (!cleanupAuditEnabled(this.prisma)) {
+					await expirePendingCleanupApprovals(this.prisma, expiryNow, "scheduled").catch((err) => {
+						this.logger.warn({ err }, "Failed to expire stale approvals");
+					});
 				} else {
 					for (const approval of expiryAuditRows) {
 						try {
+							const reason =
+								approval.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE
+									? approval.lastExecutionError
+									: "Approval expired before operator action.";
 							const transition = await this.prisma.libraryCleanupApproval.updateMany({
 								where: {
 									id: approval.id,
+									lastExecutionError: approval.lastExecutionError,
 									status: "pending",
 									expiresAt: { lt: expiryNow },
 								},
 								data: {
 									status: "expired",
 									reviewedAt: expiryNow,
-									lastExecutionError: "Approval expired before operator action.",
+									lastExecutionError: reason,
 								},
 							});
 							if (transition.count !== 1) continue;
@@ -579,7 +585,7 @@ export class CleanupScheduler {
 											...approval,
 											status: "expired",
 											reviewedAt: expiryNow,
-											lastExecutionError: "Approval expired before operator action.",
+											lastExecutionError: reason,
 										}),
 										this.logger,
 									),
@@ -609,6 +615,7 @@ export class CleanupScheduler {
 					.updateMany({
 						where: {
 							status: "approved",
+							...withoutStartedEpisodeUnmonitor(),
 							reviewedAt: { lt: stuckThreshold },
 							config: recoverableConfigWhere,
 						},

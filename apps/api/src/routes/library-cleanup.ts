@@ -28,6 +28,7 @@ import {
 	loadAdditionalTargetWatchFacts,
 	positiveTargetWatchRuleTypes,
 } from "../lib/library-cleanup/additional-target-watch-policy.js";
+import { expirePendingCleanupApprovals } from "../lib/library-cleanup/approval-unmonitor-state.js";
 import {
 	approvalRecordToAuditSnapshot,
 	cleanupAuditEnabled,
@@ -461,18 +462,7 @@ export const registerLibraryCleanupRoutes: FastifyPluginCallback = (app, _opts, 
 	const expirePendingApprovals = async (userId: string): Promise<void> => {
 		if (!cleanupAuditEnabled(app.prisma)) return;
 		const now = new Date();
-		const expired = await app.prisma.libraryCleanupApproval.updateMany({
-			where: {
-				config: { userId },
-				status: "pending",
-				expiresAt: { lte: now },
-			},
-			data: {
-				status: "expired",
-				reviewedAt: now,
-				lastExecutionError: "Approval expired before operator action.",
-			},
-		});
+		const expired = await expirePendingCleanupApprovals(app.prisma, now, { userId });
 		if (expired.count === 0) return;
 		await runCleanupAuditBestEffort(
 			async () => {

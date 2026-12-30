@@ -90,6 +90,10 @@ import {
 	revalidateMatchedTargetWatchFacts,
 	withTargetWatchReadBudget,
 } from "./additional-target-watch-policy.js";
+import {
+	SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+	transitionApprovalsPreservingUnmonitor,
+} from "./approval-unmonitor-state.js";
 import { arrPolicyEvidenceFromRaw } from "./arr-policy-evidence.js";
 import {
 	approvalRecordToAuditSnapshot,
@@ -1380,8 +1384,8 @@ const EPISODE_UNMONITOR_STARTED_PHASE = "episode_unmonitor_started";
 const EPISODE_UNMONITOR_CONFIRMED_PHASE = "episode_unmonitor_confirmed";
 export const SONARR_EPISODE_UNMONITOR_CONFIRMED_RECOVERY_MESSAGE =
 	"Sonarr confirmed the episode unmonitor, but arr-dashboard did not durably record the episode file deletion outcome. The deletion outcome is unknown and the mutation remains retryable.";
-export const SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE =
-	"Cleanup stopped because an interrupted episode unmonitor could not be safely attributed. No file deletion was attempted; review the episode in Sonarr before trying again.";
+export { SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE };
+
 const SONARR_EPISODE_UNMONITOR_DURABLE_RECOVERY_MESSAGES: string[] = [
 	SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 	SONARR_EPISODE_UNMONITOR_CONFIRMED_RECOVERY_MESSAGE,
@@ -2478,8 +2482,8 @@ function unresolvedEpisodeUnmonitors(configId: string, userId: string) {
 	return {
 		configId,
 		config: { userId },
-		status: "expired",
 		targetScope: "episode",
+		status: { not: "executed" },
 		lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 	};
 }
@@ -2511,18 +2515,25 @@ async function hasUnresolvedEpisodeUnmonitor(
 	configId: string,
 	userId: string,
 	file: NonNullable<ReturnType<typeof queuedEpisodeFile>>,
+	claimId?: string,
 ) {
 	return (
 		(await deps.prisma.libraryCleanupApproval.findFirst({
-			where: { ...unresolvedEpisodeUnmonitors(configId, userId), ...file },
+			// Approval mode can change while a different claim still holds the started marker.
+			// Expiry and rejection do not reconcile a provider action.
+			where: {
+				...unresolvedEpisodeUnmonitors(configId, userId),
+				...file,
+				...(claimId ? { id: { not: claimId } } : {}),
+			},
 			select: { id: true },
 		})) !== null
 	);
 }
 
-// A cache refresh changes the direct intent ID. An unknown unmonitor still belongs
-// to the original episode and physical file, even after its retry has expired.
-async function unresolvedDirectTargets(
+// A new cache generation or a change to approval mode can create a new intent.
+// The unresolved unmonitor belongs to the original episode and physical file.
+async function unresolvedEpisodeTargets(
 	deps: CleanupExecutorDeps,
 	userId: string,
 	configId: string,
@@ -2593,7 +2604,7 @@ async function loadDirectSelectionState(
 				orderBy: [{ createdAt: "asc" }, { id: "asc" }],
 			}),
 		]);
-		const approvalExclusions = await unresolvedDirectTargets(
+		const approvalExclusions = await unresolvedEpisodeTargets(
 			deps,
 			userId,
 			configId,
@@ -2612,6 +2623,7 @@ async function loadDirectSelectionState(
 				id: retry.id,
 				key: cleanupApprovalTargetKey(retry),
 				value: retry,
+				expiryOnly: retry.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 				reviewedAt: retry.reviewedAt,
 				createdAt: retry.createdAt,
 			})),
@@ -3270,19 +3282,17 @@ async function executeApprovedItemsGuarded(
 		};
 	}
 	const releaseUnclaimedApprovals = () =>
-		deps.prisma.libraryCleanupApproval.updateMany({
-			where: {
+		transitionApprovalsPreservingUnmonitor(
+			deps.prisma,
+			{
 				id: { in: approvalIds },
 				config: { userId },
 				status: "approved",
 				...(approvalRequestToken ? { executionToken: approvalRequestToken } : {}),
 			},
-			data: {
-				status: "pending",
-				executionToken: null,
-				lastExecutionError: "Cleanup execution did not claim this approved item; retry approval.",
-			},
-		});
+			{ status: "pending", executionToken: null },
+			"Cleanup execution did not claim this approved item; retry approval.",
+		);
 
 	let runLease: Awaited<ReturnType<typeof startCleanupRunLease>>;
 	try {
@@ -4923,6 +4933,7 @@ async function executeQueuedCleanupItems(
 		enforceExpiry: boolean;
 		assertExecutionAllowed?: CleanupRunLease["assertOwnership"];
 		claimExecutionToken?: string;
+		expiryOnly?: boolean;
 		getMutationPolicySnapshot?: () => Promise<MutationPolicySnapshot>;
 		auditCorrelationId?: string;
 		deferMediaServerRescans?: boolean;
@@ -5035,6 +5046,7 @@ async function executeQueuedCleanupItemsCore(
 		enforceExpiry: boolean;
 		assertExecutionAllowed?: CleanupRunLease["assertOwnership"];
 		claimExecutionToken?: string;
+		expiryOnly?: boolean;
 		getMutationPolicySnapshot?: () => Promise<MutationPolicySnapshot>;
 		auditCorrelationId?: string;
 		deferMediaServerRescans?: boolean;
@@ -5112,6 +5124,9 @@ async function executeQueuedCleanupItemsCore(
 					status: options.claimStatus,
 					...(options.claimExecutionToken ? { executionToken: options.claimExecutionToken } : {}),
 					...(options.enforceExpiry ? { expiresAt: { gt: now } } : {}),
+					...(options.expiryOnly
+						? { lastExecutionError: { in: [SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE] } }
+						: {}),
 				},
 				data: {
 					status: options.executeStatus,
@@ -5212,11 +5227,7 @@ async function executeQueuedCleanupItemsCore(
 				recoveringEpisodeUnmonitorPartial
 					? approval.lastExecutionError
 					: null;
-			if (
-				options.claimStatus === "retry_pending" &&
-				approvedPlan?.kind === "verified_sonarr_episode" &&
-				approval.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE
-			) {
+			if (approval.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE) {
 				errors.push(SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE);
 				failed++;
 				await updateClaimedCleanupApproval(
@@ -5235,13 +5246,9 @@ async function executeQueuedCleanupItemsCore(
 				expiredIds.push(approval.id);
 				continue;
 			}
-			// Older builds could leave a second pending intent between creation and claim.
-			// Explicit retries bypass selection, so recheck before any target/provider work.
-			if (
-				options.claimStatus === "retry_pending" &&
-				approvedPlan?.kind === "verified_sonarr_episode" &&
-				approval.action !== "unmonitor"
-			) {
+			// Pending retries and approvals can outlive the selection that queued them.
+			// A later approval does not settle a previous unmonitor of the same file.
+			if (approvedPlan?.kind === "verified_sonarr_episode" && approval.action !== "unmonitor") {
 				let hold: string | undefined;
 				try {
 					const file = queuedEpisodeFile(approval);
@@ -5250,8 +5257,10 @@ async function executeQueuedCleanupItemsCore(
 						file.episodeFileId !== approvedPlan.selectedFile.episodeFileId ||
 						file.arrEpisodeId !== approvedPlan.episode.arrEpisodeId
 					) {
-						hold = "Skipped for safety: the episode retry no longer matches its approved file.";
-					} else if (await hasUnresolvedEpisodeUnmonitor(deps, currentConfig.id, userId, file)) {
+						hold = "Skipped for safety: the episode no longer matches its approved file.";
+					} else if (
+						await hasUnresolvedEpisodeUnmonitor(deps, currentConfig.id, userId, file, approval.id)
+					) {
 						hold = UNRESOLVED_EPISODE_UNMONITOR;
 					}
 				} catch (error) {
@@ -8694,7 +8703,9 @@ async function loadApprovalSelectionState(
 	);
 	const now = new Date();
 	let approvalDedupRows: LibraryCleanupApproval[];
+	let approvalExclusions: Map<string, string>;
 	try {
+		approvalExclusions = await unresolvedEpisodeTargets(deps, userId, config.id, flagged, []);
 		approvalDedupRows = await deps.prisma.libraryCleanupApproval.findMany({
 			where: {
 				configId: config.id,
@@ -8734,11 +8745,11 @@ async function loadApprovalSelectionState(
 		else approvalDedupRowsByTarget.set(targetKey, [row]);
 	}
 
-	const approvalExclusions = new Map<string, string>();
 	for (const item of flagged) {
+		const key = cleanupDeleteTargetKey(flaggedDeleteTarget(item));
+		if (approvalExclusions.has(key)) continue;
 		const memWindow = memoryByRuleId.get(item.match.ruleId) ?? { mode: "off" as const };
-		const targetRows =
-			approvalDedupRowsByTarget.get(cleanupDeleteTargetKey(flaggedDeleteTarget(item))) ?? [];
+		const targetRows = approvalDedupRowsByTarget.get(key) ?? [];
 		const existing = targetRows.find((row) => {
 			if (ACTIVE_APPROVAL_STATUSES.includes(row.status)) return true;
 			if (row.status !== "rejected") return false;
@@ -8750,7 +8761,7 @@ async function loadApprovalSelectionState(
 		});
 		if (existing) {
 			approvalExclusions.set(
-				cleanupDeleteTargetKey(flaggedDeleteTarget(item)),
+				key,
 				buildApprovalDedupSkipReason(existing.status, memWindow) ??
 					"Already pending in the approval queue",
 			);
@@ -9057,6 +9068,7 @@ export async function executeDirectRemoval(
 	for (const retry of directRetries) {
 		try {
 			const retryResult = await executeQueuedCleanupItems(deps, userId, [retry.id], {
+				expiryOnly: retry.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 				claimStatus: "retry_pending",
 				executeStatus: "retry_executing",
 				retryStatus: "retry_pending",

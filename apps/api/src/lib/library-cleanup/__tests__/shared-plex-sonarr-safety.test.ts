@@ -1673,7 +1673,7 @@ describe("shared Plex deletion safety for Sonarr", () => {
 		expect(fixture.deps.quiClientFactory).not.toHaveBeenCalled();
 	});
 
-	function degradedPlexPreviewFixture() {
+	function degradedPlexPreviewFixture(requireApproval = false) {
 		const fixture = makeSonarrDeps();
 		const secondPlexInstance = {
 			...fixture.plexInstance,
@@ -1713,7 +1713,7 @@ describe("shared Plex deletion safety for Sonarr", () => {
 			userId: "user-1",
 			enabled: true,
 			dryRunMode: true,
-			requireApproval: false,
+			requireApproval,
 			maxRemovalsPerRun: 10,
 			respectQuiSeeding: false,
 			rules: [episodeCleanupRule()],
@@ -1765,45 +1765,76 @@ describe("shared Plex deletion safety for Sonarr", () => {
 		return fixture;
 	}
 
-	it("defers an unresolved same-file unmonitor in direct preview without creating an intent", async () => {
-		const fixture = degradedPlexPreviewFixture();
-		try {
-			vi.mocked(fixture.deps.prisma.libraryCleanupApproval.findMany).mockImplementation((async ({
-				where,
-			}: {
-				where: { status: string };
-			}) =>
-				where.status === "expired"
-					? [
-							{
-								id: "lost-ack",
-								instanceId: "sonarr-4k",
-								configId: "config-1",
-								arrItemId: 201,
-								arrEpisodeId: 9001,
-								episodeFileId: 3001,
-								status: "expired",
-								targetScope: "episode",
-								lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
-							},
-						]
-					: []) as never);
-			const result = await executeCleanupPreview(fixture.deps, "user-1");
-			expect(result.details).toEqual([
-				expect.objectContaining({
-					targetScope: "episode",
-					arrEpisodeId: 9001,
-					previewDisposition: "deferred",
-					reason: expect.stringContaining("cannot safely retry this file"),
-				}),
-			]);
-			expect(fixture.deps.prisma.libraryCleanupApproval.create).not.toHaveBeenCalled();
-			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
-			expect(fixture.bulkDelete).not.toHaveBeenCalled();
-		} finally {
-			positiveEpisodeEvidence.clear();
-		}
-	});
+	it.each([
+		{ requireApproval: false, file: 3001 },
+		{ requireApproval: true, file: 3001 },
+		{ requireApproval: true, file: 3000 },
+		{ requireApproval: true, file: null },
+	])(
+		"checks an unresolved unmonitor in preview (approval $requireApproval, held file $file)",
+		async ({ requireApproval, file }) => {
+			const fixture = degradedPlexPreviewFixture(requireApproval);
+			try {
+				const store = fixture.deps.prisma.libraryCleanupApproval;
+				vi.mocked(store.findMany).mockImplementation((async ({
+					where,
+				}: {
+					where: { lastExecutionError?: string };
+				}) => {
+					if (where.lastExecutionError !== SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE)
+						return [];
+					if (file === null) throw new Error("synthetic unavailable holds");
+					return [
+						{
+							id: "held",
+							instanceId: "sonarr-4k",
+							arrItemId: 201,
+							arrEpisodeId: 9001,
+							episodeFileId: file,
+						},
+					];
+				}) as never);
+				const result = await executeCleanupPreview(fixture.deps, "user-1");
+				expect(store.findMany).toHaveBeenCalledWith(
+					expect.objectContaining({
+						where: {
+							configId: "config-1",
+							config: { userId: "user-1" },
+							status: { not: "executed" },
+							targetScope: "episode",
+							lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+						},
+					}),
+				);
+				if (file === null) {
+					expect(result.details).toEqual([
+						expect.objectContaining({
+							previewDisposition: "deferred",
+							reason: expect.stringContaining("could not be loaded"),
+						}),
+					]);
+				} else if (file !== 3001) {
+					expect(result.details).toEqual([
+						expect.objectContaining({ arrEpisodeId: 9001, previewDisposition: "selected" }),
+					]);
+				} else {
+					expect(result.details).toEqual([
+						expect.objectContaining({
+							targetScope: "episode",
+							arrEpisodeId: 9001,
+							previewDisposition: "deferred",
+							reason: expect.stringContaining("cannot safely retry this file"),
+						}),
+					]);
+				}
+				expect(store.create).not.toHaveBeenCalled();
+				expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+				expect(fixture.bulkDelete).not.toHaveBeenCalled();
+			} finally {
+				positiveEpisodeEvidence.clear();
+			}
+		},
+	);
 
 	it("selects the reporter episode from Plex A while Plex B remains degraded", async () => {
 		const fixture = degradedPlexPreviewFixture();
@@ -4071,10 +4102,15 @@ describe("verified Sonarr mutation handoff", () => {
 		vi.mocked(deps.prisma.libraryCleanupApproval.findMany).mockImplementation((async ({
 			where,
 		}: {
-			where: { status?: string };
+			where: { status?: string | { not: string }; lastExecutionError?: string };
 		}) => {
-			if (where.status === "expired") {
-				return retries.filter((retry) => retry.status === "expired");
+			if (where.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE) {
+				const status = where.status;
+				return retries.filter(
+					(retry) =>
+						retry.lastExecutionError === where.lastExecutionError &&
+						(typeof status === "string" ? retry.status === status : retry.status !== status?.not),
+				);
 			}
 			if (where.status === "retry_pending") {
 				return retries.filter((retry) => retry.status === "retry_pending");
@@ -4770,6 +4806,65 @@ describe("verified Sonarr mutation handoff", () => {
 		},
 	);
 
+	it.each(["pending", "rejected", "executing", "approved"])(
+		"reserves the sole direct slot for another file after an unresolved unmonitor (%s)",
+		async (status) => {
+			const fixture = makeSonarrDeps();
+			const intents = configureRetryStore(fixture.deps);
+			intents.push({
+				id: "older",
+				configId: "config-1",
+				instanceId: "sonarr-4k",
+				arrItemId: 201,
+				arrEpisodeId: 9002,
+				episodeFileId: 3002,
+				targetScope: "episode",
+				status,
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+			});
+			const eligible = directEpisodeFlaggedItem(fixture) as Parameters<
+				typeof executeDirectRemoval
+			>[3][number];
+			const held = {
+				...eligible,
+				episodeTarget: {
+					...eligible.episodeTarget!,
+					arrEpisodeId: 9002,
+					episodeNumber: 2,
+					episodeFileId: 3002,
+					episodeFileConsumerIds: [9002],
+				},
+			};
+			const result = await executeDirectRemoval(
+				fixture.deps,
+				{
+					id: "config-1",
+					maxRemovalsPerRun: 1,
+					respectQuiSeeding: true,
+					rules: [episodeCleanupRule()],
+				} as never,
+				"user-1",
+				[held, eligible],
+				2,
+				2,
+				Date.now(),
+			);
+			expect(result.details).toContainEqual(
+				expect.objectContaining({
+					arrEpisodeId: 9002,
+					action: "skipped",
+					reason: expect.stringContaining("cannot safely retry this file"),
+				}),
+			);
+			expect(result.itemsRemoved).toBe(1);
+			expect(fixture.setEpisodeMonitored).toHaveBeenCalledExactlyOnceWith([9001], false);
+			expect(fixture.bulkDelete).toHaveBeenCalledExactlyOnceWith([3001]);
+			expect(intents[0]).toMatchObject({
+				status,
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+			});
+		},
+	);
 	it.each(["delete", "delete_files"] as const)(
 		"reserves an episode file with an unknown unmonitor before direct %s selection",
 		async (action) => {
@@ -4806,7 +4901,7 @@ describe("verified Sonarr mutation handoff", () => {
 						configId: "config-1",
 						config: { userId: "user-1" },
 						targetScope: "episode",
-						status: "expired",
+						status: { not: "executed" },
 						lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 					},
 				}),
@@ -4854,7 +4949,7 @@ describe("verified Sonarr mutation handoff", () => {
 				where: {
 					configId: "config-1",
 					config: { userId: "user-1" },
-					status: "expired",
+					status: { not: "executed" },
 					targetScope: "episode",
 					lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 					instanceId: "sonarr-4k",
@@ -5304,8 +5399,24 @@ describe("verified Sonarr mutation handoff", () => {
 		expect(fixture.bulkDelete).not.toHaveBeenCalled();
 	});
 
-	it.each(["scheduled", "explicit", "unreadable", "replacement"] as const)(
-		"checks an older expired sibling before retrying an episode (%s)",
+	it.each([
+		"scheduled",
+		"scheduled-own",
+		"scheduled-own-older",
+		"scheduled-own-newer",
+		"explicit",
+		"unreadable",
+		"replacement",
+		"approved",
+		"approved-replacement",
+		"approved-unreadable",
+		"approved-retry_pending",
+		"approved-retry_executing",
+		"explicit-pending",
+		"explicit-executing",
+		"approved-executed",
+	] as const)(
+		"checks an unresolved sibling before executing a queued episode with the same file (%s)",
 		async (mode) => {
 			const fixture = makeSonarrDeps();
 			const target = exactEpisodeTarget();
@@ -5314,17 +5425,22 @@ describe("verified Sonarr mutation handoff", () => {
 			const plan = context.plans.get(cleanupDeleteTargetKey(target));
 			if (plan?.kind !== "verified_sonarr_episode")
 				throw new Error("Expected verified Sonarr episode plan");
+			const approved = mode.startsWith("approved");
+			const replacement = mode.endsWith("replacement");
+			const own = mode.startsWith("scheduled-own");
+			const resolved = mode === "approved-executed";
 			const pending = {
 				...approval(),
 				sizeOnDisk: 2001n,
-				status: "retry_pending",
+				status: approved ? "approved" : "retry_pending",
 				configId: "config-1",
 				targetScope: "episode",
 				arrEpisodeId: 9_001,
 				seasonNumber: 1,
 				episodeNumber: 1,
 				episodeTitle: "Episode 1",
-				lastExecutionError: null,
+				episodeFileId: 3001,
+				lastExecutionError: own ? SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE : null,
 				reviewedAt: null,
 				createdAt: new Date(),
 				safetySnapshot: serializeExecutableSafetyPlan(plan),
@@ -5332,25 +5448,57 @@ describe("verified Sonarr mutation handoff", () => {
 			const sibling = {
 				...pending,
 				id: "earlier-unknown",
-				status: "expired",
+				status:
+					["retry_pending", "retry_executing", "pending", "executing", "executed"].find((status) =>
+						mode.endsWith(`-${status}`),
+					) ?? "expired",
 				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
-				episodeFileId: mode === "replacement" ? 3_000 : 3_001,
+				episodeFileId: replacement ? 3_000 : 3_001,
 			};
 			configureApprovalStore(fixture.deps, pending);
 			const store = fixture.deps.prisma.libraryCleanupApproval;
 			const lookup = vi.mocked(store.findFirst);
-			if (mode === "unreadable") lookup.mockRejectedValue(new Error("synthetic query failure"));
-			else lookup.mockResolvedValue(mode === "replacement" ? null : (sibling as never));
-			if (mode === "scheduled") {
+			if (mode.endsWith("unreadable"))
+				lookup.mockRejectedValue(new Error("synthetic query failure"));
+			else
+				lookup.mockImplementation((async ({
+					where,
+				}: {
+					where: { status: string | { not: string }; id?: { not: string }; episodeFileId: number };
+				}) => {
+					const matches =
+						typeof where.status === "string"
+							? where.status === sibling.status
+							: where.status.not !== sibling.status;
+					return matches &&
+						where.id?.not !== sibling.id &&
+						where.episodeFileId === sibling.episodeFileId
+						? { id: sibling.id }
+						: null;
+				}) as never);
+			if (mode === "scheduled" || own) {
+				const ordinary = {
+					...pending,
+					id: "another-retry",
+					lastExecutionError: null,
+					createdAt: new Date(
+						pending.createdAt.getTime() + (mode === "scheduled-own-older" ? 1000 : -1000),
+					),
+				};
+				const both = mode === "scheduled-own-older" || mode === "scheduled-own-newer";
 				vi.mocked(store.findMany).mockImplementation((async ({
 					where,
 				}: {
-					where: { status: string };
+					where: { status: string; lastExecutionError?: string };
 				}) =>
-					where.status === "expired"
-						? [sibling]
-						: where.status === pending.status
+					where.lastExecutionError === SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE
+						? own
 							? [pending]
+							: [sibling]
+						: where.status === pending.status
+							? both && where.status === "retry_pending"
+								? [pending, ordinary]
+								: [pending]
 							: []) as never);
 				const result = await executeDirectRemoval(
 					fixture.deps,
@@ -5366,17 +5514,36 @@ describe("verified Sonarr mutation handoff", () => {
 					0,
 					Date.now(),
 				);
+				if (own) {
+					expect(ordinary.status).toBe("retry_pending");
+					expect(pending).toMatchObject({
+						status: "expired",
+						lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+					});
+					expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+					expect(fixture.bulkDelete).not.toHaveBeenCalled();
+					return;
+				}
 				expect(result).toMatchObject({ itemsRemoved: 0, itemsFilesDeleted: 0, itemsSkipped: 1 });
 				expect(result.details[0]?.reason).toContain("cannot safely retry this file");
 				expect(store.updateMany).not.toHaveBeenCalled();
 			} else {
-				const result = await executeRetryItems(fixture.deps, "user-1", ["approval-1"]);
-				if (mode !== "replacement") expect(result).toMatchObject({ removed: 0, failed: 1 });
+				const execute = approved ? executeApprovedItems : executeRetryItems;
+				const result = await execute(fixture.deps, "user-1", ["approval-1"]);
+				if (!replacement && !resolved) {
+					expect(result).toMatchObject({ removed: 0, failed: 1 });
+					expect(result.errors).toContainEqual(
+						expect.stringContaining(
+							mode.endsWith("unreadable") ? "unable to verify" : "cannot safely retry this file",
+						),
+					);
+				}
 				expect(lookup).toHaveBeenCalledWith({
 					where: {
 						configId: "config-1",
 						config: { userId: "user-1" },
-						status: "expired",
+						status: { not: "executed" },
+						id: { not: "approval-1" },
 						targetScope: "episode",
 						lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 						instanceId: "sonarr-4k",
@@ -5386,14 +5553,13 @@ describe("verified Sonarr mutation handoff", () => {
 					},
 					select: { id: true },
 				});
-				if (mode === "replacement") {
+				if (replacement || resolved) {
 					expect(result).toMatchObject({ removed: 1, failed: 0 });
 					expect(fixture.bulkDelete).toHaveBeenCalledWith([3_001]);
 					return;
 				}
-				expect(result).toMatchObject({ removed: 0, failed: 1 });
 			}
-			expect(pending.status).toBe("retry_pending");
+			expect(pending.status).toBe(approved ? "pending" : "retry_pending");
 			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
 			expect(fixture.bulkDelete).not.toHaveBeenCalled();
 		},
@@ -5466,42 +5632,46 @@ describe("verified Sonarr mutation handoff", () => {
 		expect(fixture.bulkDelete).toHaveBeenCalledWith([3_001]);
 	});
 
-	it("expires a started recovery before a transient instance lookup can erase its phase", async () => {
-		const fixture = makeSonarrDeps();
-		const episodeTarget = exactEpisodeTarget();
-		const context = createSharedPlexSafetyContext();
-		await findSharedPlexDeleteBlocks(fixture.deps, "user-1", [episodeTarget], context);
-		const plan = context.plans.get(cleanupDeleteTargetKey(episodeTarget));
-		if (plan?.kind !== "verified_sonarr_episode") {
-			throw new Error("Expected verified Sonarr episode plan");
-		}
-		const storedApproval = {
-			...approval(),
-			status: "retry_pending",
-			lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
-			targetScope: "episode",
-			arrEpisodeId: 9_001,
-			seasonNumber: 1,
-			episodeNumber: 1,
-			episodeTitle: "Episode 1",
-			safetySnapshot: serializeExecutableSafetyPlan(plan),
-		} as unknown as Record<string, unknown>;
-		configureApprovalStore(fixture.deps, storedApproval);
-		vi.mocked(fixture.deps.prisma.serviceInstance.findFirst).mockRejectedValue(
-			new Error("database offline"),
-		);
+	it.each(["retry_pending", "approved"] as const)(
+		"expires a started recovery before a transient instance lookup can erase its phase (%s)",
+		async (status) => {
+			const fixture = makeSonarrDeps();
+			const episodeTarget = exactEpisodeTarget();
+			const context = createSharedPlexSafetyContext();
+			await findSharedPlexDeleteBlocks(fixture.deps, "user-1", [episodeTarget], context);
+			const plan = context.plans.get(cleanupDeleteTargetKey(episodeTarget));
+			if (plan?.kind !== "verified_sonarr_episode") {
+				throw new Error("Expected verified Sonarr episode plan");
+			}
+			const storedApproval = {
+				...approval(),
+				status,
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+				targetScope: "episode",
+				arrEpisodeId: 9_001,
+				seasonNumber: 1,
+				episodeNumber: 1,
+				episodeTitle: "Episode 1",
+				safetySnapshot: serializeExecutableSafetyPlan(plan),
+			} as unknown as Record<string, unknown>;
+			configureApprovalStore(fixture.deps, storedApproval);
+			vi.mocked(fixture.deps.prisma.serviceInstance.findFirst).mockRejectedValue(
+				new Error("database offline"),
+			);
 
-		const result = await executeRetryItems(fixture.deps, "user-1", ["approval-1"]);
+			const execute = status === "approved" ? executeApprovedItems : executeRetryItems;
+			const result = await execute(fixture.deps, "user-1", ["approval-1"]);
 
-		expect(result).toMatchObject({ removed: 0, failed: 1 });
-		expect(storedApproval).toMatchObject({
-			status: "expired",
-			lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
-		});
-		expect(fixture.deps.prisma.serviceInstance.findFirst).not.toHaveBeenCalled();
-		expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
-		expect(fixture.bulkDelete).not.toHaveBeenCalled();
-	});
+			expect(result).toMatchObject({ removed: 0, failed: 1 });
+			expect(storedApproval).toMatchObject({
+				status: "expired",
+				lastExecutionError: SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
+			});
+			expect(fixture.deps.prisma.serviceInstance.findFirst).not.toHaveBeenCalled();
+			expect(fixture.setEpisodeMonitored).not.toHaveBeenCalled();
+			expect(fixture.bulkDelete).not.toHaveBeenCalled();
+		},
+	);
 
 	it("preserves a confirmed recovery across a transient instance lookup failure", async () => {
 		const fixture = makeSonarrDeps();

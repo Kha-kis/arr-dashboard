@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Fastify from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	createInjectAuthenticated,
+	setupAuthInjection,
+} from "../../../routes/__tests__/test-helpers.js";
+import { registerLibraryCleanupRoutes } from "../../../routes/library-cleanup.js";
 import { SqliteSchemaFixture } from "../../__tests__/sqlite-schema-fixture.js";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
 import { ArrClientFactory } from "../../arr/client-factory.js";
@@ -11,11 +17,14 @@ import { evidenceFingerprint } from "../../evidence-fingerprint.js";
 import type { PrismaClient, ServiceInstance } from "../../prisma.js";
 import { TargetWatchReadBudget } from "../../tautulli/target-watch-read-budget.js";
 import {
+	CleanupRunAlreadyInProgressError,
 	CleanupRunLeaseLostError,
 	executeApprovedItems,
 	executeCleanupPreview,
 	executeCleanupRun,
+	SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE,
 } from "../cleanup-executor.js";
+import { CleanupScheduler } from "../cleanup-scheduler.js";
 import { createArrServiceFingerprint } from "../shared-plex-safety.js";
 import type { CleanupExecutorDeps } from "../types.js";
 
@@ -573,6 +582,145 @@ it.each([
 		expect(
 			await fixture.prisma.libraryCleanupConfig.findUnique({ where: { userId: USER_ID } }),
 		).toMatchObject({ runClaimToken: "successor" });
+	},
+	15_000,
+);
+
+it.each([
+	"late approval",
+	"expiry interrupted",
+	"scheduled expiry",
+	"interrupted approval",
+	"lease conflict",
+] as const)(
+	"retains an unresolved episode marker across %s without any upstream writes",
+	async (phase) => {
+		const fixture = await createFixture("jellyfin", true);
+		const { prisma, deps } = fixture;
+		const started = SONARR_EPISODE_UNMONITOR_STARTED_RECOVERY_MESSAGE;
+		// Exercise the actual state transitions without issuing a provider command.
+		const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		const approved = phase === "interrupted approval" || phase === "lease conflict";
+		await prisma.libraryCleanupConfig.update({
+			where: { userId: USER_ID },
+			data: {
+				enabled: false,
+				...(phase === "lease conflict"
+					? { runClaimToken: "other-run", runClaimedAt: new Date() }
+					: {}),
+			},
+		});
+		const row = await prisma.libraryCleanupApproval.create({
+			data: {
+				id: "uncertain-episode",
+				sizeOnDisk: 2001n,
+				configId: "positive-watch-config",
+				instanceId: fixture.arr.id,
+				arrItemId: 201,
+				itemType: "series",
+				title: "Synthetic series",
+				targetScope: "episode",
+				arrEpisodeId: 9001,
+				episodeFileId: 3001,
+				matchedRuleId: "episode-rule",
+				matchedRuleName: "Episode cleanup",
+				reason: "Match",
+				action: "delete",
+				status: approved ? "approved" : "pending",
+				reviewedAt: approved ? old : null,
+				executionToken: approved ? "request-1" : null,
+				lastExecutionError: started,
+				expiresAt: approved ? new Date(Date.now() + 60_000) : old,
+			},
+		});
+		if (!approved) {
+			await prisma.libraryCleanupApproval.create({
+				data: {
+					...row,
+					id: "ordinary-approval",
+					arrItemId: 202,
+					arrEpisodeId: 9002,
+					episodeFileId: 3002,
+					lastExecutionError: null,
+				},
+			});
+		}
+		if (phase === "late approval" || phase === "expiry interrupted") {
+			if (phase === "expiry interrupted") {
+				await prisma.$executeRaw`CREATE TRIGGER refuse_held_expiry BEFORE UPDATE ON library_cleanup_approvals
+					WHEN OLD.id = 'uncertain-episode' AND NEW.status = 'expired'
+					BEGIN SELECT RAISE(ABORT, 'synthetic expiry failure'); END`;
+			}
+			const app = Fastify();
+			try {
+				setupAuthInjection(app, { id: USER_ID, username: "owner" });
+				app.decorate("prisma", prisma);
+				app.register(registerLibraryCleanupRoutes);
+				await app.ready();
+				const response = await createInjectAuthenticated(app)(
+					"POST",
+					`/library-cleanup/approval-queue/${row.id}/approve`,
+				);
+				if (phase === "expiry interrupted") {
+					expect(response.statusCode).toBe(500);
+					expect(await prisma.libraryCleanupApproval.count({ where: { status: "pending" } })).toBe(
+						2,
+					);
+					expect(
+						await prisma.libraryCleanupApproval.findUniqueOrThrow({ where: { id: row.id } }),
+					).toMatchObject({ lastExecutionError: started });
+					expect(await prisma.libraryCleanupAuditEvent.count()).toBe(0);
+					expect(fixture.state.puts).toHaveLength(0);
+					return;
+				}
+				expect(response.statusCode).toBe(404);
+			} finally {
+				await app.close();
+			}
+		} else if (phase === "lease conflict") {
+			await expect(
+				executeApprovedItems(deps, USER_ID, [row.id], "request-2"),
+			).rejects.toBeInstanceOf(CleanupRunAlreadyInProgressError);
+			expect(
+				await prisma.libraryCleanupApproval.findUniqueOrThrow({ where: { id: row.id } }),
+			).toMatchObject({
+				status: "approved",
+				executionToken: "request-1",
+				lastExecutionError: started,
+			});
+			await expect(
+				executeApprovedItems(deps, USER_ID, [row.id], "request-1"),
+			).rejects.toBeInstanceOf(CleanupRunAlreadyInProgressError);
+		} else {
+			const scheduler = new CleanupScheduler(
+				prisma,
+				deps.arrClientFactory,
+				deps.encryptor!,
+				deps.log,
+			);
+			await (scheduler as unknown as { checkAndRun: () => Promise<void> }).checkAndRun();
+		}
+		const expectedStatus = phase === "lease conflict" ? "pending" : "expired";
+		expect(
+			await prisma.libraryCleanupApproval.findUniqueOrThrow({ where: { id: row.id } }),
+		).toMatchObject({ status: expectedStatus, lastExecutionError: started, executionToken: null });
+		if (!approved) {
+			expect(
+				await prisma.libraryCleanupApproval.findUniqueOrThrow({
+					where: { id: "ordinary-approval" },
+				}),
+			).toMatchObject({
+				status: "expired",
+				lastExecutionError: "Approval expired before operator action.",
+			});
+		}
+		if (expectedStatus === "expired") {
+			const event = await prisma.libraryCleanupAuditEvent.findFirstOrThrow({
+				where: { actionId: row.id },
+			});
+			expect(event.reason).toBe(started);
+		}
+		expect(fixture.state.puts).toHaveLength(0);
 	},
 	15_000,
 );
