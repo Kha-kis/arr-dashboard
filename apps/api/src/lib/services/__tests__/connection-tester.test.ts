@@ -122,6 +122,28 @@ describe("testServiceConnection provider probes (#465, #976)", () => {
 		expect(fetchSpy.mock.calls[0]?.[0]).toBe("http://sonarr:8989/api/v3/system/status");
 	});
 
+	it.each([
+		["sonarr", "5.0.0.3190"],
+		["radarr", "6.4.4.10685"],
+		["radarr", "7.1.2.11103"],
+	])(
+		"uses one compatibility status read for %s %s under the configured base path",
+		async (service, version) => {
+			fetchSpy.mockResolvedValueOnce(jsonResponse({ version }));
+			const result = await testServiceConnection(
+				"https://media.example.test/sub/",
+				"test-key",
+				service,
+			);
+			expect(result).toMatchObject({ success: true, version });
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(fetchSpy).toHaveBeenCalledWith(
+				"https://media.example.test/sub/api/v3/system/status",
+				expect.objectContaining({ headers: expect.objectContaining({ "X-Api-Key": "test-key" }) }),
+			);
+		},
+	);
+
 	it("sends HTTP Basic Auth alongside the service API key on every Seerr probe", async () => {
 		fetchSpy
 			.mockResolvedValueOnce(jsonResponse({ version: "2.0.0" }))

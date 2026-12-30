@@ -22,6 +22,30 @@ afterEach(() => {
 });
 
 describe("manual import candidate availability and privacy", () => {
+	it.each([
+		["sonarr", "/api/v3/manualimport"],
+		["radarr", "/api/v3/manualimport"],
+		["lidarr", "/api/v1/manualimport"],
+		["readarr", "/api/v1/manualimport"],
+	] as const)(
+		"retains the %s preview path and singular downloadId without the typed resource",
+		async (service, path) => {
+			const get = vi.fn().mockResolvedValue([]);
+			const client = { get } as unknown as RadarrClient;
+			await expect(
+				fetchManualImportCandidatesWithSdk(client, service, {
+					downloadId: "one-file",
+					filterExistingFiles: false,
+				}),
+			).resolves.toEqual([]);
+			expect(get).toHaveBeenCalledTimes(1);
+			expect(get).toHaveBeenCalledWith(path, {
+				downloadId: "one-file",
+				filterExistingFiles: false,
+			});
+		},
+	);
+
 	it.each(["sonarr", "radarr", "lidarr", "readarr"] as const)(
 		"%s preserves valid/empty responses and rejects malformed evidence at its SDK boundary",
 		async (service) => {

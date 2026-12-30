@@ -1,3 +1,4 @@
+import { radarrV3, sonarrV3 } from "arr-sdk/protocol";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import type { ServiceInstance } from "../prisma.js";
 import { logQuiActivity, type QuiBackfillCompleteDetails } from "../qui/activity-log.js";
@@ -76,12 +77,10 @@ export async function fetchInfoHashFromArrHistory({
 	arrItemId,
 	log,
 }: FetchInfoHashArgs): Promise<string | null> {
-	const path =
-		itemType === "series"
-			? `/api/v3/history/series?seriesId=${arrItemId}`
-			: `/api/v3/history/movie?movieId=${arrItemId}`;
-
 	try {
+		// The SDK validates the provider ID before building a scoped history URL.
+		const path =
+			itemType === "series" ? sonarrV3.seriesHistory(arrItemId) : radarrV3.movieHistory(arrItemId);
 		const response = await app.arrClientFactory.rawRequest(
 			{
 				id: arrInstance.id,

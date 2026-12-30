@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { radarrV3 } from "arr-sdk/protocol";
 
 /** Root Library artwork only; never accept a client-supplied provider URL/path. */
 export const LIBRARY_POSTER_SERVICES = {
@@ -35,7 +36,7 @@ export function libraryPosterPath(
 	data: string,
 ): string {
 	// Radarr Forms authentication protects the web cover path with a login redirect.
-	if (itemType === "movie") return `/api/v3/mediacover/${itemId}/poster-500.jpg`;
+	if (itemType === "movie") return radarrV3.poster(itemId, "poster-500.jpg");
 
 	let extension = "jpg";
 	// Sonarr saves posters as JPEG. Lidarr/Readarr retain the

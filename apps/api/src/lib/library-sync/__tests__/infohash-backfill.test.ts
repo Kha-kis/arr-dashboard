@@ -1,6 +1,6 @@
 import type { FastifyBaseLogger } from "fastify";
-import type { ServiceInstance } from "../../prisma.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ServiceInstance } from "../../prisma.js";
 import {
 	backfillInfoHashForRow,
 	countBackfillCandidates,
@@ -125,6 +125,19 @@ describe("fetchInfoHashFromArrHistory", () => {
 			"/api/v3/history/movie?movieId=99",
 		);
 	});
+
+	it.each(["movie", "series"] as const)(
+		"never requests unscoped %s history with an invalid provider ID",
+		async (itemType) => {
+			const app = makeApp({ ok: true, records: [{ downloadId: VALID_SHA1 }] });
+			for (const arrItemId of [0, -1, 1.5, Number.NaN, 2147483648]) {
+				await expect(
+					fetchInfoHashFromArrHistory({ app, arrInstance, itemType, arrItemId }),
+				).resolves.toBeNull();
+			}
+			expect(app.arrClientFactory.rawRequest).not.toHaveBeenCalled();
+		},
+	);
 
 	it("returns null for benign 4xx responses (e.g. 404 — no history record exists)", async () => {
 		const app = makeApp({ ok: false }); // status 500 by default in the helper

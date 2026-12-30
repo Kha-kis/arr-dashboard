@@ -36,7 +36,7 @@
 		"@simplewebauthn/server": "^13.3.2",
 		"@streamparser/json": "^0.0.22",
 		"argon2": "^0.45.0",
-		"arr-sdk": "^0.7.1",
+		"arr-sdk": "0.8.0",
 		"better-sqlite3": "^12.11.1",
 		"dequal": "^2.0.3",
 		"dotenv": "^17.4.2",
