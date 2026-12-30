@@ -93,12 +93,12 @@ async function validateSession(
 	};
 	reply.raw.once("close", cancel);
 	try {
-		// Keep the full pause when it fits. Otherwise leave time for the
-		// final proof without issuing back-to-back checks against the writer.
+		// Leave a SQLite read-proof window after the pause. A timer that
+		// barely fits can wake after the deadline even if the writer is gone.
 		const minimumPauseMs = 200;
+		const proofWindowMs = 100;
 		for (const preferred of [minimumPauseMs, 1_200]) {
-			const remaining = check();
-			const ms = preferred < remaining ? preferred : Math.floor(remaining) - minimumPauseMs;
+			const ms = Math.min(preferred, Math.floor(check()) - proofWindowMs);
 			if (ms < minimumPauseMs) throw refusal;
 			try {
 				await delay(ms, undefined, { signal });

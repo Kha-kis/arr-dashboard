@@ -151,9 +151,16 @@ describe.skipIf(process.env.NOTIFICATION_OUTBOX_TEST_ENGINE === "postgresql")(
 			20_000,
 		);
 
-		it.each(["release", "revoke", "late callback", "late writer"] as const)(
-			"uses the remaining admission time after two slow refusals (%s)",
-			async (outcome) => {
+		it.each([
+			["release", 900, 0],
+			["revoke", 900, 0],
+			["late callback", 900, 0],
+			["late writer", 650, 0],
+			["release", 793, 18],
+			["revoke", 793, 18],
+		] as const)(
+			"uses the remaining admission time after two slow refusals (%s, %i ms elapsed, %i ms late)",
+			async (outcome, elapsed, timerLag) => {
 				const { app, native, request } = await boot();
 				const { databaseUrl } = getRestoreRuntimeClientContext(native.runtime);
 				const writer = new Database(databaseUrl.slice(5), { fileMustExist: true, timeout: 0 });
@@ -183,11 +190,18 @@ describe.skipIf(process.env.NOTIFICATION_OUTBOX_TEST_ENGINE === "postgresql")(
 								if (attempts === 2 && isRestoreRuntimeContention(error)) {
 									if (outcome !== "late writer") writer.exec("COMMIT");
 									// Model time spent queuing for the first two real proofs.
-									// At 650 ms the full pause fits. At 900 ms it no longer does.
-									const elapsed = outcome === "late writer" ? 650 : 900;
 									const resumed = now();
 									clock.mockImplementation(() => firstProofAt + elapsed + (now() - resumed));
 									vi.mocked(delay).mockClear();
+									if (timerLag) {
+										// A 1,200 ms timer can fit by 7 ms and still wake too late.
+										vi.mocked(delay).mockImplementationOnce(async (ms = 0) => {
+											const wake = now();
+											clock.mockImplementation(
+												() => firstProofAt + elapsed + ms + timerLag + (now() - wake),
+											);
+										});
+									}
 								}
 								throw error;
 							}
@@ -206,6 +220,7 @@ describe.skipIf(process.env.NOTIFICATION_OUTBOX_TEST_ENGINE === "postgresql")(
 						if (outcome !== "revoke") expect(response.json().id).toBe(native.userId);
 					}
 				} finally {
+					vi.mocked(delay).mockReset();
 					clock.mockRestore();
 					validate.mockRestore();
 					writer.close();
