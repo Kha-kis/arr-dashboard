@@ -671,6 +671,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 					seriesId: 12,
 					episodeId: 13,
 					seasonNumber: 1,
+					status: "downloading",
 					downloadId: "synthetic-s1-download",
 					episode: { id: 13, seriesId: 12, seasonNumber: 1 },
 				},

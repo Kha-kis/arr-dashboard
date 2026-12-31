@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
 	isSupportedSonarrMissingVersion,
 	type SupportedSonarrMissingVersion,
+	sonarrMissingApi,
 } from "./sonarr-missing-version.js";
 
 const MAX_OPERATION_MS = 8_000;
@@ -36,16 +37,20 @@ const seriesSchema = z.object({
 	seriesType: z.enum(["standard", "daily", "anime"]),
 	seasons: z.array(seasonSchema).max(MAX_SEASONS),
 });
-const episodeSchema = z.object({
-	id: sonarrId,
-	seriesId: sonarrId,
-	seasonNumber: z.number().int().nonnegative().max(2_147_483_647),
-	episodeNumber: z.number().int().nonnegative().max(2_147_483_647),
-	airDateUtc: z.iso.datetime({ offset: true }).nullable().optional(),
-	monitored: z.boolean(),
-	hasFile: z.boolean(),
-	finaleType: z.string().max(32).nullable().optional(),
-});
+const episodeSchema = z
+	.object({
+		id: sonarrId,
+		seriesId: sonarrId,
+		seasonNumber: z.number().int().nonnegative().max(2_147_483_647),
+		episodeNumber: z.number().int().nonnegative().max(2_147_483_647),
+		airDateUtc: z.iso.datetime({ offset: true }).nullable().optional(),
+		monitored: z.boolean(),
+		hasFile: z.boolean(),
+		episodeFileId: z.number().int().nonnegative().max(2_147_483_647).optional(),
+		episodeFile: z.unknown().optional(),
+		finaleType: z.string().max(32).nullable().optional(),
+	})
+	.refine((episode) => episode.hasFile || episode.episodeFile == null);
 
 export type SonarrSeasonSeries = Readonly<{
 	id: number;
@@ -65,6 +70,7 @@ export type SonarrSeasonEpisode = Readonly<{
 	airDateUtc: string | null;
 	monitored: boolean;
 	hasFile: boolean;
+	episodeFileId?: number;
 	finaleType: string | null;
 }>;
 
@@ -107,6 +113,7 @@ function canonicalEpisode(raw: z.infer<typeof episodeSchema>): SonarrSeasonEpiso
 		airDateUtc: raw.airDateUtc ?? null,
 		monitored: raw.monitored,
 		hasFile: raw.hasFile,
+		episodeFileId: raw.episodeFileId,
 		finaleType: raw.finaleType ?? null,
 	};
 }
@@ -120,6 +127,7 @@ function rowWitness(episode: SonarrSeasonEpisode) {
 		episode.airDateUtc,
 		episode.monitored,
 		episode.hasFile,
+		episode.episodeFileId,
 		episode.finaleType,
 	];
 }
@@ -147,7 +155,7 @@ function completionEvidence(
 }
 
 /**
- * Read a complete, repeatable Sonarr v5 series/episode snapshot. The result
+ * Read a complete, repeatable Sonarr series/episode snapshot. The result
  * proves only the observed membership and policy fields. A continuing latest
  * season remains unproven unless Sonarr supplies a finale marker or a later
  * standard episode has aired. It never implies command authorization.
@@ -210,8 +218,9 @@ export async function readSonarrSeasonInventory(
 	)
 		throw new Error("Unsupported Sonarr inventory version");
 
-	const seriesPath = `/api/v5/series/${requestedSeriesId}`;
-	const episodesPath = `/api/v5/episode?seriesId=${requestedSeriesId}`;
+	const api = sonarrMissingApi(version.version);
+	const seriesPath = `/api/${api}/series/${requestedSeriesId}`;
+	const episodesPath = `/api/${api}/episode?seriesId=${requestedSeriesId}`;
 	const rawSeries = seriesSchema.parse(await readJson(seriesPath));
 	const rawEpisodes = z
 		.array(episodeSchema)
@@ -270,6 +279,8 @@ export async function readSonarrSeasonInventory(
 		const episodeNumberKey = `${episode.seasonNumber}:${episode.episodeNumber}`;
 		if (
 			episode.seriesId !== requestedSeriesId ||
+			(api === "v3" && episode.episodeFileId === undefined) ||
+			(episode.episodeFileId !== undefined && episode.hasFile !== episode.episodeFileId > 0) ||
 			seenEpisodeIds.has(episode.id) ||
 			seenEpisodeNumbers.has(episodeNumberKey)
 		) {
@@ -298,9 +309,9 @@ export async function readSonarrSeasonInventory(
 	}
 
 	const now = Date.now();
-	const standardSeasons =
-		series.seriesType === "standard" ? seasons.filter((season) => season.seasonNumber > 0) : [];
-	return standardSeasons.map((season) => {
+	const searchable =
+		series.seriesType === "daily" ? [] : seasons.filter((season) => season.seasonNumber > 0);
+	return searchable.map((season) => {
 		const members = bySeason.get(season.seasonNumber) ?? [];
 		const completion = completionEvidence(series, season.seasonNumber, members, episodes, now);
 		const witness = createHash("sha256")

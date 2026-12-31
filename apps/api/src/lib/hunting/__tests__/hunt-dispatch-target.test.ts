@@ -66,7 +66,7 @@ describe("normalized Sonarr effect scope", () => {
 			provider: "SONARR",
 			OR: [
 				{ target: "SERIES", seriesId: 1 },
-				{ target: "SEASON", seriesId: 1, seasonNumber: 0 },
+				{ target: "SEASON", seriesId: 1 },
 				{ target: "EPISODE", episodeId: 47 },
 			],
 		});
@@ -91,10 +91,20 @@ describe("Hunting claim cooldown", () => {
 	it("treats zero as never re-search and leaves all uncertain phases held", () => {
 		const where = huntSonarrBlockingClaims(target, now, 0, binding);
 		expect(where).toEqual({
-			AND: [
-				huntSonarrOverlap(target),
+			OR: [
 				{
-					OR: [{ phase: { in: ["PREPARED", "DISPATCH_MARKED"] } }, { phase: "ACKNOWLEDGED" }],
+					provider: "SONARR",
+					seriesId: target.seriesId,
+					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
+				},
+				{ provider: "SONARR", NOT: binding, phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
+				{
+					AND: [
+						huntSonarrOverlap(target),
+						{
+							OR: [{ phase: { in: ["PREPARED", "DISPATCH_MARKED"] } }, { phase: "ACKNOWLEDGED" }],
+						},
+					],
 				},
 			],
 		});
@@ -103,20 +113,30 @@ describe("Hunting claim cooldown", () => {
 	it("expires only a previously acknowledged and dated claim after the full configured period", () => {
 		const where = huntSonarrBlockingClaims(target, now, 3, binding);
 		expect(where).toEqual({
-			AND: [
-				huntSonarrOverlap(target),
+			OR: [
 				{
-					OR: [
-						{ phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
+					provider: "SONARR",
+					seriesId: target.seriesId,
+					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
+				},
+				{ provider: "SONARR", NOT: binding, phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
+				{
+					AND: [
+						huntSonarrOverlap(target),
 						{
-							phase: "ACKNOWLEDGED",
 							OR: [
-								{ NOT: binding },
-								{ providerCommandId: null },
-								{ providerCommandId: { lte: 0 } },
-								{ acknowledgedAtMs: null },
-								{ acknowledgedAtMs: { lte: 0n } },
-								{ acknowledgedAtMs: { gte: now - 259_200_000n } },
+								{ phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
+								{
+									phase: "ACKNOWLEDGED",
+									OR: [
+										{ NOT: binding },
+										{ providerCommandId: null },
+										{ providerCommandId: { lte: 0 } },
+										{ acknowledgedAtMs: null },
+										{ acknowledgedAtMs: { lte: 0n } },
+										{ acknowledgedAtMs: { gte: now - 259_200_000n } },
+									],
+								},
 							],
 						},
 					],

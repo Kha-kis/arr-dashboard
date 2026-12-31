@@ -1,4 +1,6 @@
+import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -10,6 +12,7 @@ import {
 } from "../../../routes/__tests__/test-helpers.js";
 import { registerHuntingRoutes } from "../../../routes/hunting.js";
 import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
+import { ArrClientFactory } from "../../arr/client-factory.js";
 import { Encryptor } from "../../auth/encryption.js";
 import {
 	loadRuntimeSchemaRegistry,
@@ -56,12 +59,22 @@ describe("Sonarr Missing destination authority", () => {
 	let emptyWanted: boolean;
 	let loseReply: boolean;
 	let collide: boolean;
-	let seriesType: "standard" | "anime";
+	let secondaryEpisode: boolean;
+	let seriesType: "standard" | "anime" | "daily";
+	let filedSibling: boolean;
+	let firstSeason: number;
+	let wholeSibling: boolean;
+	let changedFile: boolean;
+	let inventoryReads: number;
 	let version: string;
 	let statusReads: number;
+	let wantedPaths: string[];
+	let driftAt: number | undefined;
+	let scaledPage: number | undefined;
 	let changeVersionAt: number | undefined;
 	let malformed: "wanted" | "inventory" | "receipt" | undefined;
 	let queue: unknown[];
+	let activeCount: number;
 	let commands: unknown[];
 	let emptySchema: Database.Database;
 	// The scheduler intentionally retains its in-process manual cooldown
@@ -85,7 +98,7 @@ describe("Sonarr Missing destination authority", () => {
 		});
 	}
 
-	// Only transport and the outer Restore runtime are synthetic. Admission,
+	// The provider and outer Restore runtime are synthetic. Admission,
 	// accounting, command markers and their transactions use the real client.
 	async function rawRequest(
 		instance: { id: string },
@@ -97,23 +110,33 @@ describe("Sonarr Missing destination authority", () => {
 		const episode = {
 			id: seriesId * 10,
 			seriesId,
-			seasonNumber: 1,
+			seasonNumber: firstSeason,
 			episodeNumber: 1,
 			airDateUtc: "2020-01-01T00:00:00Z",
 			monitored: true,
 			hasFile: false,
+			episodeFileId: 0,
 		};
+		const missing = wholeSibling
+			? [episode, { ...episode, id: episode.id + 2, seasonNumber: 2 }]
+			: [episode];
 		if (options.method === "POST") {
 			posts.push(instance.id);
 			commands.push({ path, body: options.body });
 			if (loseReply) throw new Error("synthetic lost acknowledgement");
 			if (malformed === "receipt") return Response.json({ id: 41 }, { status: 201 });
 			return Response.json(
-				{ id: 40 + seriesId, name: "SeasonSearch", status: "queued", body: options.body },
+				{
+					id: 40 + seriesId,
+					name: (options.body as { name: string }).name,
+					status: "queued",
+					body: options.body,
+				},
 				{ status: 201 },
 			);
 		}
 		reads.push(instance.id);
+		const api = version.startsWith("4.") ? "v3" : "v5";
 		switch (pathname) {
 			case "/api/v3/system/status":
 				statusReads++;
@@ -121,13 +144,30 @@ describe("Sonarr Missing destination authority", () => {
 					appName: "Sonarr",
 					version: statusReads === changeVersionAt ? "5.0.0.3119" : version,
 				});
-			case "/api/v5/wanted/missing":
+			case `/api/${api}/wanted/missing`:
+				wantedPaths.push(path);
+				if (driftAt === wantedPaths.length) episode.episodeNumber++;
+				if (scaledPage !== undefined && !searchParams.has("seriesIds")) {
+					const totalRecords = 342_235;
+					const length = Math.min(500, totalRecords - (scaledPage - 1) * 500);
+					const records = Array.from({ length }, (_, i) =>
+						i === 0
+							? episode
+							: { ...episode, seriesId: seriesId + 100, id: i + 1000, episodeNumber: i },
+					);
+					return Response.json({ page: scaledPage, totalRecords, pageSize: 500, records });
+				}
 				if (emptyWanted)
 					return Response.json({ page: 1, pageSize: 500, totalRecords: 0, records: [] });
 				if (malformed === "wanted")
 					return Response.json({ page: 1, pageSize: 500, totalRecords: 2, records: [episode] });
-				return Response.json({ page: 1, pageSize: 500, totalRecords: 1, records: [episode] });
-			case `/api/v5/series/${seriesId}`:
+				return Response.json({
+					page: 1,
+					pageSize: 500,
+					totalRecords: missing.length,
+					records: missing,
+				});
+			case `/api/${api}/series/${seriesId}`:
 				return Response.json({
 					id: seriesId,
 					monitored: true,
@@ -135,22 +175,54 @@ describe("Sonarr Missing destination authority", () => {
 					qualityProfileId: 1,
 					status: "ended",
 					year: 2020,
-					seriesType,
+					seriesType: secondaryEpisode && instance.id === "anime" ? "anime" : seriesType,
 					seasons: [
 						{
-							seasonNumber: 1,
+							seasonNumber: firstSeason,
 							monitored: true,
-							statistics: { episodeCount: 1, totalEpisodeCount: 1 },
+							statistics: filedSibling
+								? { episodeCount: 2, totalEpisodeCount: 2, episodeFileCount: 1 }
+								: { episodeCount: 1, totalEpisodeCount: 1, episodeFileCount: 0 },
 						},
+						...(wholeSibling
+							? [
+									{
+										seasonNumber: 2,
+										monitored: true,
+										statistics: { episodeCount: 1, totalEpisodeCount: 1, episodeFileCount: 0 },
+									},
+								]
+							: []),
 					],
 				});
-			case "/api/v5/episode":
+			case `/api/${api}/episode`:
 				if (malformed === "inventory") return Response.json([{ ...episode, hasFile: "false" }]);
-				return Response.json([episode]);
+				inventoryReads++;
+				if (changedFile && inventoryReads > 2) episode.episodeFileId = 97;
+				return Response.json(
+					filedSibling
+						? [
+								...missing,
+								{
+									...episode,
+									id: episode.id + 1,
+									episodeNumber: 2,
+									hasFile: true,
+									episodeFileId: 41,
+								},
+							]
+						: missing,
+				);
 			case "/api/v3/queue": {
 				const pageSize = Number(searchParams.get("pageSize"));
-				const records = pageSize === 512 ? queue : [];
-				return Response.json({ page: 1, pageSize, totalRecords: records.length, records });
+				if (pageSize === 512)
+					return Response.json({ page: 1, pageSize, totalRecords: queue.length, records: queue });
+				return Response.json({
+					page: 1,
+					pageSize,
+					totalRecords: activeCount,
+					records: activeCount ? [{ id: 901 }] : [],
+				});
 			}
 			default:
 				throw new Error("unexpected synthetic request");
@@ -195,13 +267,23 @@ describe("Sonarr Missing destination authority", () => {
 		emptyWanted = false;
 		loseReply = false;
 		collide = false;
+		secondaryEpisode = false;
 		seriesType = "standard";
+		filedSibling = false;
+		firstSeason = 1;
+		wholeSibling = false;
+		changedFile = false;
+		inventoryReads = 0;
 		version = "5.0.0.3190";
 		statusReads = 0;
+		wantedPaths = [];
+		driftAt = undefined;
+		scaledPage = undefined;
 		changeVersionAt = undefined;
 		malformed = undefined;
 		commands = [];
 		queue = [];
+		activeCount = 0;
 		start += 72 * hour;
 		vi.useFakeTimers({
 			now: start,
@@ -246,7 +328,95 @@ describe("Sonarr Missing destination authority", () => {
 		vi.advanceTimersByTime(hour + 1);
 	}
 
-	it.each(["5.0.0.3041", "5.0.0.3119", "5.0.0.3190", "5.0.0.3250", "5.0.0.9876"])(
+	async function runDueTick() {
+		let pending: Promise<unknown> | undefined;
+		scheduler.setTrackTick((task) => {
+			const tick = task();
+			pending = tick;
+			return tick;
+		});
+		scheduler.start(app);
+		vi.advanceTimersByTime(60_000);
+		expect(pending).toBeDefined();
+		await pending;
+	}
+
+	it.each([
+		["4.0.20.3014", "scheduled"],
+		["5.0.0.3190", "manual"],
+	] as const)(
+		"carries an exact %s anime episode through the %s entry and loopback transport",
+		async (reported, origin) => {
+			version = reported;
+			seriesType = "anime";
+			queue = ["delay", "downloadClientUnavailable"].map((status, i) => ({
+				id: 901 + i,
+				status,
+				episodeId: 77 + i,
+				seriesId: 7 + i,
+				seasonNumber: 4,
+				episode: { id: 77 + i, seriesId: 7 + i, seasonNumber: 4 },
+			}));
+			activeCount = 1;
+			const wire: string[] = [];
+			const server = createServer(async (req, res) => {
+				try {
+					if (req.headers["x-api-key"] !== "synthetic-tv" || !req.url || !req.method)
+						throw new Error("Unexpected binding");
+					wire.push(`${req.method} ${req.url}`);
+					let data = "";
+					for await (const part of req) data += part;
+					const reply = await rawRequest({ id: "tv" }, req.url, {
+						method: req.method,
+						body: data ? JSON.parse(data) : undefined,
+					});
+					res.writeHead(reply.status, { "content-type": "application/json" });
+					res.end(await reply.text());
+				} catch {
+					res.writeHead(500);
+					res.end();
+				}
+			});
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			try {
+				const address = server.address();
+				if (!address || typeof address === "string") throw new Error("Missing fixture address");
+				await save("tv", `http://127.0.0.1:${address.port}`);
+				app.arrClientFactory = new ArrClientFactory(encryptor);
+				await prepare("tv");
+				vi.advanceTimersByTime(hour + 1);
+				if (origin === "manual") {
+					expect((await trigger("tv")).json()).toMatchObject({ queued: true });
+					await scheduler.shutdown();
+				} else await runDueTick();
+				expect(wire.slice(-3)).toEqual([
+					"GET /api/v3/queue?page=1&pageSize=1&status=queued&status=downloading&status=paused&status=delay",
+					"GET /api/v3/queue?page=1&pageSize=512&includeUnknownSeriesItems=true&includeEpisode=true",
+					"POST /api/v3/command",
+				]);
+				expect(commands).toEqual([
+					{ path: "/api/v3/command", body: { name: "EpisodeSearch", episodeIds: [10] } },
+				]);
+				expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+					{ phase: "ACKNOWLEDGED", episodeId: 10 },
+				]);
+			} finally {
+				server.closeAllConnections();
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+			}
+		},
+	);
+
+	it.each([
+		"4.0.20.3014",
+		"4.0.21.3099",
+		"5.0.0.3041",
+		"5.0.0.3119",
+		"5.0.0.3190",
+		"5.0.0.3250",
+		"5.0.0.9876",
+	])(
 		"charges a manual TV and a scheduled Anime-labelled standard season separately on %s",
 		async (reported) => {
 			version = reported;
@@ -255,16 +425,7 @@ describe("Sonarr Missing destination authority", () => {
 			await scheduler.shutdown();
 			expect(posts).toEqual(["tv"]);
 			await scheduler.initialize(app);
-			let pending: Promise<unknown> | undefined;
-			scheduler.setTrackTick((task) => {
-				const tick = task();
-				pending = tick;
-				return tick;
-			});
-			scheduler.start(app);
-			vi.advanceTimersByTime(60_000);
-			expect(pending).toBeDefined();
-			await pending;
+			await runDueTick();
 			expect(posts).toEqual(["tv", "anime"]);
 			expect(commands).toEqual(
 				[1, 2].map((seriesId) => ({
@@ -272,7 +433,15 @@ describe("Sonarr Missing destination authority", () => {
 					body: { name: "SeasonSearch", seriesId, seasonNumber: 1 },
 				})),
 			);
-			for (const id of posts) expect(reads.filter((read) => read === id)).toHaveLength(20);
+			const cost = reported.startsWith("4.") ? 16 : 20;
+			for (const id of posts) expect(reads.filter((read) => read === id)).toHaveLength(cost);
+			if (reported.startsWith("4.")) {
+				expect(wantedPaths).toEqual(
+					Array(6).fill(
+						"/api/v3/wanted/missing?page=1&pageSize=500&sortKey=series.sortTitle&sortDirection=ascending&monitored=true",
+					),
+				);
+			}
 			expect(
 				(await getControls()).map((row) => [
 					row.boundInstanceId,
@@ -280,13 +449,13 @@ describe("Sonarr Missing destination authority", () => {
 					row.reservedOffers,
 				]),
 			).toEqual([
-				["tv", 20, 1],
-				["anime", 20, 1],
+				["tv", cost, 1],
+				["anime", cost, 1],
 			]);
 			const status = await request("GET", "/api/hunting/status");
 			expect(
 				status.json().instances.map((row: { apiCallsThisHour: number }) => row.apiCallsThisHour),
-			).toEqual([21, 21]);
+			).toEqual([cost + 1, cost + 1]);
 			expect(await db.huntDispatchClaim.count({ where: { phase: "ACKNOWLEDGED" } })).toBe(2);
 			expect(
 				await db.huntDispatchCursor.findMany({
@@ -606,21 +775,27 @@ describe("Sonarr Missing destination authority", () => {
 		expect(reads).toEqual([]);
 	});
 
-	it("charges only the winning offer when two active destinations select colliding targets concurrently", async () => {
-		await enrollBoth();
-		collide = true;
-		for (const id of ["anime", "tv"]) expect(await prepare(id)).toEqual({ used: 0 });
-		await Promise.all(
-			["tv", "anime"].map((id) => executeScopedSonarrMissing(app, { id, userId: owner }, "manual")),
-		);
-		expect(new Set(reads)).toEqual(new Set(["tv", "anime"]));
-		expect(posts).toHaveLength(1);
-		expect(await db.huntDispatchClaim.findMany()).toMatchObject([
-			{ instanceId: posts[0], phase: "ACKNOWLEDGED" },
-		]);
-		for (const row of await getControls())
-			expect(row.reservedOffers).toBe(row.boundInstanceId === posts[0] ? 1 : 0);
-	});
+	it.each([false, true])(
+		"charges only the concurrent winner when the secondary selects a colliding target (episode: %s)",
+		async (single) => {
+			await enrollBoth();
+			secondaryEpisode = single;
+			collide = true;
+			for (const id of ["anime", "tv"]) expect(await prepare(id)).toEqual({ used: 0 });
+			await Promise.all(
+				["tv", "anime"].map((id) =>
+					executeScopedSonarrMissing(app, { id, userId: owner }, "manual"),
+				),
+			);
+			expect(new Set(reads)).toEqual(new Set(["tv", "anime"]));
+			expect(posts).toHaveLength(1);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+				{ instanceId: posts[0], phase: "ACKNOWLEDGED" },
+			]);
+			for (const row of await getControls())
+				expect(row.reservedOffers).toBe(row.boundInstanceId === posts[0] ? 1 : 0);
+		},
+	);
 
 	it("keeps an exhausted incumbent from borrowing a secondary allowance", async () => {
 		await enrollBoth();
@@ -636,6 +811,62 @@ describe("Sonarr Missing destination authority", () => {
 			expect.objectContaining({ boundInstanceId: "anime", reservedReads: 20, reservedOffers: 1 }),
 		]);
 	});
+
+	it.each(["delay", "downloadClientUnavailable"])(
+		"accepts only unrelated, identified pending %s work without a download ID",
+		async (status) => {
+			await enrollBoth();
+			queue = [
+				{
+					id: 901,
+					status,
+					episodeId: 77,
+					seriesId: 7,
+					seasonNumber: 4,
+					episode: { id: 77, seriesId: 7, seasonNumber: 4 },
+				},
+			];
+			await executeScopedSonarrMissing(app, { id: "anime", userId: owner }, "manual");
+			expect(reads).toEqual(Array(20).fill("anime"));
+			expect(posts).toEqual(["anime"]);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+				{ instanceId: "anime", phase: "ACKNOWLEDGED" },
+			]);
+			expect(await prepare("tv")).toEqual({ used: 0 });
+		},
+	);
+
+	it.each([
+		["delay", 2, 20, "conflicting queue"],
+		["downloadClientUnavailable", 2, 99, "conflicting queue"],
+		["delay", 7, 20, "conflicting queue"],
+		["fallback", 7, 77, "complete Sonarr queue"],
+	] as const)(
+		"withholds %s for series %i and episode %i",
+		async (status, seriesId, episodeId, reason) => {
+			await enrollBoth();
+			queue = [
+				{
+					id: 901,
+					status,
+					episodeId,
+					seriesId,
+					seasonNumber: 1,
+					episode: { id: episodeId, seriesId, seasonNumber: 1 },
+				},
+			];
+			const result = await executeScopedSonarrMissing(
+				app,
+				{ id: "anime", userId: owner },
+				"manual",
+			);
+			expect(result.message).toContain(reason);
+			expect(posts).toEqual([]);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+				{ phase: "PROVEN_NOT_OFFERED" },
+			]);
+		},
+	);
 
 	it("withholds a secondary offer on an unknown queue identity and preserves its neighbor's allowance", async () => {
 		await enrollBoth();
@@ -658,6 +889,72 @@ describe("Sonarr Missing destination authority", () => {
 		await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
 		expect(reads).toHaveLength(20);
 		expect(posts).toEqual(["tv"]);
+	});
+
+	it.each(["4.0.20.3014", "5.0.0.3250"])(
+		"bounds both ends of a 342,235-item library under %s",
+		async (reported) => {
+			await enrollBoth();
+			version = reported;
+			const isV4 = reported.startsWith("4.");
+			const cost = isV4 ? 16 : 20;
+			for (const [id, page] of [
+				["tv", 1],
+				["anime", 685],
+			] as const) {
+				await prepare(id);
+				scaledPage = page;
+				if (page > 1) {
+					const row = (await getControls()).find((row) => row.boundInstanceId === id)!;
+					const witness = await readSonarrMissingDispatchWitness(db, owner, id);
+					if (!witness) throw new Error("Missing test binding");
+					await db.huntDispatchCursor.create({
+						data: {
+							instanceId: id,
+							scope: "CATALOG",
+							seriesId: 0,
+							incarnation: row.incarnation,
+							authorityEpoch: row.authorityEpoch,
+							connectionWitness: witness.connectionWitness,
+							policyWitness: witness.policyWitness,
+							afterId: page,
+							throughId: 0,
+						},
+					});
+				}
+				const before = wantedPaths.length;
+				await executeScopedSonarrMissing(app, { id, userId: owner }, "manual");
+				expect(reads.filter((value) => value === id)).toHaveLength(cost);
+				expect(wantedPaths.slice(before).filter((path) => !path.includes("seriesIds"))).toEqual(
+					Array(isV4 ? 3 : 2).fill(
+						`/api/${isV4 ? "v3" : "v5"}/wanted/missing?page=${page}&pageSize=500&sortKey=series.sortTitle&sortDirection=ascending&monitored=true`,
+					),
+				);
+				expect(
+					await db.huntDispatchCursor.findFirst({ where: { instanceId: id, scope: "CATALOG" } }),
+				).toMatchObject({
+					afterId: page,
+					throughId: id === "tv" ? -1 : -2,
+				});
+			}
+			expect(posts).toEqual(["tv", "anime"]);
+			expect((await getControls()).map((r) => [r.reservedReads, r.reservedOffers])).toEqual([
+				[cost, 1],
+				[cost, 1],
+			]);
+		},
+	);
+
+	it.each([2, 3])("holds a changed Sonarr 4 broad page on observation %i", async (at) => {
+		await enrollBoth();
+		version = "4.0.20.3014";
+		driftAt = at;
+		await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		expect(wantedPaths).toHaveLength(at);
+		expect(posts).toEqual([]);
+		expect(await db.huntDispatchClaim.findMany()).toMatchObject(
+			at === 2 ? [] : [{ phase: "PROVEN_NOT_OFFERED" }],
+		);
 	});
 
 	it.each([2, 3])(
@@ -699,14 +996,208 @@ describe("Sonarr Missing destination authority", () => {
 		expect(await db.huntDispatchClaim.findMany()).toMatchObject([{ phase: "DISPATCH_MARKED" }]);
 	});
 
-	it("keeps actual anime titles outside the standard season command", async () => {
+	it.each([
+		["4.0.20.3014", "anime", false, 16],
+		["5.0.0.3190", "anime", false, 20],
+		["5.0.0.3250", "standard", true, 20],
+		["4.0.19.2979", "standard", true, 16],
+	] as const)(
+		"offers one exact episode on %s for %s and excludes a filed sibling",
+		async (reported, type, partial, cost) => {
+			await enrollBoth();
+			version = reported;
+			seriesType = type;
+			filedSibling = partial;
+			const answer = await executeScopedSonarrMissing(
+				app,
+				{ id: "anime", userId: owner },
+				"manual",
+			);
+			expect(answer.message).toContain("acknowledged the episode search");
+			expect(reads).toHaveLength(cost);
+			expect(commands).toEqual([
+				{ path: "/api/v3/command", body: { name: "EpisodeSearch", episodeIds: [20] } },
+			]);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+				{
+					instanceId: "anime",
+					target: "EPISODE",
+					episodeId: 20,
+					seriesId: 2,
+					seasonNumber: 1,
+					phase: "ACKNOWLEDGED",
+				},
+			]);
+			expect((await getControls())[1]).toMatchObject({ reservedReads: cost, reservedOffers: 1 });
+		},
+	);
+
+	it("prefers a verified whole season over a lower-ID partial season in the same series", async () => {
+		await enrollBoth();
+		filedSibling = true;
+		wholeSibling = true;
+		await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		expect(commands).toEqual([
+			{ path: "/api/v3/command", body: { name: "SeasonSearch", seriesId: 1, seasonNumber: 2 } },
+		]);
+	});
+
+	it.each(["peer", "never", "expired", "legacy"])(
+		"protects regrouped episodes after a prior season (%s)",
+		async (mode) => {
+			await enrollBoth();
+			collide = true;
+			const config = await db.huntConfig.update({
+				where: { instanceId: "tv" },
+				data: { researchAfterDays: mode === "never" ? 0 : 1 },
+			});
+			if (mode === "legacy") {
+				await db.huntSearchHistory.create({
+					data: {
+						configId: config.id,
+						mediaType: "season",
+						mediaId: 1,
+						seasonNumber: 1,
+						title: "Synthetic",
+						huntType: "missing",
+						searchedAt: new Date(),
+					},
+				});
+			} else {
+				await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+				expect(commands).toEqual([
+					{ path: "/api/v3/command", body: { name: "SeasonSearch", seriesId: 1, seasonNumber: 1 } },
+				]);
+			}
+			const claims = await db.huntDispatchClaim.findMany();
+			firstSeason = 2;
+			filedSibling = true;
+			vi.advanceTimersByTime(48 * hour);
+			const id = mode === "peer" || mode === "legacy" ? "anime" : "tv";
+			const answer = await executeScopedSonarrMissing(app, { id, userId: owner }, "manual");
+			if (mode === "expired") {
+				expect(posts).toEqual(["tv", "tv"]);
+				expect(commands[1]).toMatchObject({ body: { name: "EpisodeSearch", episodeIds: [10] } });
+			} else {
+				expect(posts).toEqual(mode === "legacy" ? [] : ["tv"]);
+				expect(answer.message).toContain("prior claims");
+				expect(await db.huntDispatchClaim.findMany()).toEqual(claims);
+			}
+		},
+	);
+
+	it.each(["delay", "downloading", "downloadClientUnavailable", "completed"])(
+		"respects a newer full page with unrelated %s at threshold one",
+		async (status) => {
+			await enrollBoth();
+			await db.huntConfig.update({ where: { instanceId: "tv" }, data: { queueThreshold: 1 } });
+			queue = [
+				{
+					id: 901,
+					status,
+					episodeId: 77,
+					seriesId: 7,
+					seasonNumber: 4,
+					...(["downloading", "completed"].includes(status) ? { downloadId: "other" } : {}),
+					episode: { id: 77, seriesId: 7, seasonNumber: 4 },
+				},
+			];
+			const answer = await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+			expect(reads).toHaveLength(20);
+			if (["delay", "downloading"].includes(status)) {
+				expect(posts).toEqual([]);
+				expect(answer.message).toContain("at or above the limit");
+				expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+					{ phase: "PROVEN_NOT_OFFERED" },
+				]);
+			} else {
+				expect(posts).toEqual(["tv"]);
+			}
+		},
+	);
+
+	it("requires active capacity even if the complete pending row would be unrelated", async () => {
 		await enrollBoth();
 		seriesType = "anime";
-		await executeScopedSonarrMissing(app, { id: "anime", userId: owner }, "manual");
-		expect(reads.length).toBeGreaterThan(1);
+		activeCount = 1;
+		await db.huntConfig.update({ where: { instanceId: "tv" }, data: { queueThreshold: 1 } });
+		const result = await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		expect(result.message).toContain("at or above the limit");
+		expect(reads).toHaveLength(19);
 		expect(posts).toEqual([]);
-		expect(await db.huntDispatchClaim.count()).toBe(0);
+		expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+			{ target: "EPISODE", phase: "PROVEN_NOT_OFFERED" },
+		]);
 	});
+
+	it("expires only an exact episode acknowledgement under its owner's policy", async () => {
+		await enrollBoth();
+		seriesType = "anime";
+		await db.huntConfig.update({ where: { instanceId: "tv" }, data: { researchAfterDays: 1 } });
+		const run = () => executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		await run();
+		vi.advanceTimersByTime(24 * hour);
+		await run();
+		expect(posts).toEqual(["tv"]);
+		vi.advanceTimersByTime(1);
+		await run();
+		expect(posts).toEqual(["tv", "tv"]);
+		expect(
+			await db.huntDispatchClaim.count({ where: { target: "EPISODE", phase: "ACKNOWLEDGED" } }),
+		).toBe(2);
+	});
+
+	it.each(["season", "episode"])(
+		"protects an earlier %s search against an overlapping peer after restart",
+		async (first) => {
+			await enrollBoth();
+			collide = true;
+			seriesType = first === "episode" ? "anime" : "standard";
+			await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+			expect(posts).toEqual(["tv"]);
+			const claim = await db.huntDispatchClaim.findFirstOrThrow();
+			expect(claim.target).toBe(first.toUpperCase());
+			await db.$disconnect();
+			db = createTestPrismaClient(join(directory, "fixture.db"));
+			app.prisma = db;
+			seriesType = first === "episode" ? "standard" : "anime";
+			vi.advanceTimersByTime(48 * hour);
+			const result = await executeScopedSonarrMissing(
+				app,
+				{ id: "anime", userId: owner },
+				"manual",
+			);
+			expect(result.message).toContain("prior claims");
+			expect(posts).toEqual(["tv"]);
+			expect(await db.huntDispatchClaim.findMany()).toEqual([claim]);
+		},
+	);
+
+	it.each(["overlap", "ambiguous", "file-drift", "daily"])(
+		"never widens an episode offer on %s",
+		async (why) => {
+			await enrollBoth();
+			seriesType = why === "daily" ? "daily" : "anime";
+			changedFile = why === "file-drift";
+			if (why === "overlap" || why === "ambiguous") {
+				queue = [
+					{
+						id: 901,
+						status: "delay",
+						seriesId: 2,
+						seasonNumber: 1,
+						episodeId: 20,
+						episode: { id: why === "ambiguous" ? 21 : 20, seriesId: 2, seasonNumber: 1 },
+					},
+				];
+			}
+			await executeScopedSonarrMissing(app, { id: "anime", userId: owner }, "manual");
+			expect(posts).toEqual([]);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject(
+				why === "daily" ? [] : [{ target: "EPISODE", phase: "PROVEN_NOT_OFFERED" }],
+			);
+		},
+	);
 
 	it.each([
 		["tv", "anime", 0],
@@ -885,9 +1376,16 @@ describe("Sonarr Missing destination authority", () => {
 		expect(posts).toEqual([]);
 	});
 
-	it.each([true, false])(
-		"holds a peer after lost acknowledgement and client restart (matching numeric IDs: %s)",
-		async (sameIds) => {
+	it.each([
+		[true, "standard", "standard"],
+		[false, "standard", "standard"],
+		[false, "standard", "anime"],
+		[false, "anime", "standard"],
+		[true, "anime", "anime"],
+	] as const)(
+		"holds a peer across lost acknowledgement and restart (matching IDs %s, %s to %s)",
+		async (sameIds, beforeType, afterType) => {
+			seriesType = beforeType;
 			await enrollBoth();
 			collide = sameIds;
 			loseReply = true;
@@ -902,6 +1400,7 @@ describe("Sonarr Missing destination authority", () => {
 			db = createTestPrismaClient(join(directory, "fixture.db"));
 			app.prisma = db;
 			loseReply = false;
+			seriesType = afterType;
 			vi.resetModules();
 			const restarted = await import("../sonarr-missing-run.js");
 			for (const instance of [anime, tv]) {

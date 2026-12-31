@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readSonarrQueueTarget } from "arr-sdk/protocol";
 import type { ArrClientFactory } from "../arr/client-factory.js";
 import {
 	assertRestoreRuntimeOperation,
@@ -52,7 +53,12 @@ function claimScope(target: SonarrOfferTarget) {
 				seriesId: target.seriesId,
 				seasonNumber: target.seasonNumber,
 			})
-		: normalizeHuntSonarrTarget({ kind: "episode", ...target });
+		: normalizeHuntSonarrTarget({
+				kind: "episode",
+				seriesId: target.seriesId,
+				seasonNumber: target.seasonNumber,
+				episodeId: target.episodeId,
+			});
 }
 
 function copyOfferTarget(target: SonarrOfferTarget): SonarrOfferTarget {
@@ -343,7 +349,7 @@ export class SonarrMissingOfferBudgetExhausted extends Error {
 }
 
 /**
- * Reserve the offer and its mandatory queue observation together. A known
+ * Reserve the offer and its mandatory queue observations together. A known
  * budget shortfall must stop before creating a claim that can hold future work.
  */
 export async function reserveSonarrMissingOffer(
@@ -353,7 +359,7 @@ export async function reserveSonarrMissingOffer(
 	const request = { ...input, target: copyOfferTarget(input.target) };
 	const target = claimScope(request.target);
 	const seasonMembers = "episodeIds" in request.target ? request.target.episodeIds : undefined;
-	const finalReads = seasonMembers ? 2 : 1;
+	const finalReads = 2; // Active threshold and complete overlap, for either command.
 	const operationId = randomUUID();
 	const budgetResetAtMs = await prisma.$transaction(
 		async (tx) => {
@@ -642,8 +648,8 @@ export async function markSonarrMissingOffer(
 }
 
 // Preserve the active-status filter used by the existing Hunting queue path.
-const ACTIVE_QUEUE_PATH =
-	"/api/v3/queue?page=1&pageSize=1&status=queued&status=downloading&status=paused&status=delay";
+const ACTIVE_STATUSES = ["queued", "downloading", "paused", "delay"];
+const ACTIVE_QUEUE_PATH = `/api/v3/queue?page=1&pageSize=1&status=${ACTIVE_STATUSES.join("&status=")}`;
 const SEASON_QUEUE_SIZE = 512;
 const SEASON_OVERLAP_QUEUE_PATH = `/api/v3/queue?page=1&pageSize=${SEASON_QUEUE_SIZE}&includeUnknownSeriesItems=true&includeEpisode=true`;
 const MAX_ACTIVE_QUEUE_BYTES = 256 * 1024;
@@ -728,10 +734,11 @@ function readActiveQueueCount(body: unknown): number | undefined {
 	return count;
 }
 
+/** A clear complete page returns its own active count, never a sum of two observations. */
 function checkSeasonQueue(
 	body: unknown,
-	target: Extract<SonarrOfferTarget, { episodeIds: readonly number[] }>,
-): "clear" | "scope-conflict" | SeasonQueueFailure {
+	target: SonarrOfferTarget,
+): number | "scope-conflict" | SeasonQueueFailure {
 	if (!body || typeof body !== "object") return "incomplete-page";
 	const count = readQueueCount(body);
 	const records: unknown = Reflect.get(body, "records");
@@ -748,38 +755,20 @@ function checkSeasonQueue(
 	const seen = new Set<number>();
 	const downloadScopes = new Map<string, string>();
 	const episodeScopes = new Map<number, string>();
-	const members = new Set(target.episodeIds);
+	const members = new Set("episodeIds" in target ? target.episodeIds : [target.episodeId]);
 	let conflict = false;
+	let active = 0;
 	for (const entry of records) {
-		if (!entry || typeof entry !== "object") return "invalid-identity";
-		const id = Reflect.get(entry, "id");
-		const series = Reflect.get(entry, "seriesId");
-		const episode = Reflect.get(entry, "episodeId");
-		const season = Reflect.get(entry, "seasonNumber");
-		const download = Reflect.get(entry, "downloadId");
-		const details = Reflect.get(entry, "episode");
-		if (
-			!Number.isSafeInteger(id) ||
-			id <= 0 ||
-			seen.has(id) ||
-			!Number.isSafeInteger(series) ||
-			series <= 0 ||
-			!Number.isSafeInteger(episode) ||
-			episode <= 0 ||
-			!Number.isSafeInteger(season) ||
-			season < 0 ||
-			typeof download !== "string" ||
-			!download ||
-			!details ||
-			typeof details !== "object" ||
-			Reflect.get(details, "id") !== episode ||
-			Reflect.get(details, "seriesId") !== series ||
-			Reflect.get(details, "seasonNumber") !== season
-		) {
+		const row = readSonarrQueueTarget("v3", entry);
+		if (row.kind === "unknown" || seen.has(row.queueId) || row.episodes.length !== 1)
 			return "invalid-identity";
-		}
+		if (ACTIVE_STATUSES.includes(entry.status)) active++;
+		const { queueId: id, seriesId: series } = row;
+		const { id: episode, seasonNumber: season } = row.episodes[0]!;
+		// A proven pending release has a queue identity but no download yet.
+		// Do not group unrelated pending rows under a shared missing download ID.
 		const scope = `${series}/${season}`;
-		const knownScope = downloadScopes.get(download);
+		const knownScope = row.kind === "matched" ? downloadScopes.get(row.downloadId) : undefined;
 		const knownEpisodeScope = episodeScopes.get(episode);
 		if (
 			(knownScope !== undefined && knownScope !== scope) ||
@@ -788,13 +777,13 @@ function checkSeasonQueue(
 			return "ambiguous-identity";
 		}
 		seen.add(id);
-		downloadScopes.set(download, scope);
+		if (row.kind === "matched") downloadScopes.set(row.downloadId, scope);
 		episodeScopes.set(episode, scope);
 		if (members.has(episode) || (series === target.seriesId && season === target.seasonNumber)) {
 			conflict = true;
 		}
 	}
-	return conflict ? "scope-conflict" : "clear";
+	return conflict ? "scope-conflict" : active;
 }
 
 function unsettledMarkedClaim(marker: CommittedSonarrDispatchMarker, marked: CommittedOffer) {
@@ -876,8 +865,8 @@ export async function offerMarkedSonarrMissingEpisode(
 	marker: CommittedSonarrDispatchMarker,
 	factory: Pick<ArrClientFactory, "rawRequest">,
 	runtime: RestoreRuntime,
-	admission: "independent" | "existing" = "independent",
-	revalidateSeason?: () => Promise<boolean>,
+	admission: "independent" | "existing",
+	revalidateTarget: () => Promise<boolean>,
 ) {
 	const marked = committedMarkers.get(marker);
 	if (!marked || marked.prisma !== prisma || !committedMarkers.delete(marker)) return held;
@@ -905,18 +894,16 @@ export async function offerMarkedSonarrMissingEpisode(
 			// A successful, low sample may expire during local validation.
 			// Only this case can purchase one more observation.
 			for (let read = 0; read < 2; read++) {
-				if (season) {
-					let stillWanted = false;
-					let resetAtMs: bigint | undefined;
-					try {
-						stillWanted = (await revalidateSeason?.()) ?? false;
-					} catch (error) {
-						if (error instanceof SonarrMissingOfferBudgetExhausted) resetAtMs = error.resetAtMs;
-					}
-					if (!stillWanted) {
-						const outcome = await retireUnsent();
-						return { ...outcome, scopeEvidence: "unverifiable" as const, resetAtMs };
-					}
+				let stillWanted = false;
+				let resetAtMs: bigint | undefined;
+				try {
+					stillWanted = await revalidateTarget();
+				} catch (error) {
+					if (error instanceof SonarrMissingOfferBudgetExhausted) resetAtMs = error.resetAtMs;
+				}
+				if (!stillWanted) {
+					const outcome = await retireUnsent();
+					return { ...outcome, scopeEvidence: "unverifiable" as const, resetAtMs };
 				}
 				const { instance, queueThreshold } =
 					read === 0
@@ -924,7 +911,7 @@ export async function offerMarkedSonarrMissingEpisode(
 								(tx) => checkCurrentOffer(tx, marked),
 								transactionOptions(entryDeadline(request)),
 							)
-						: await reserveSonarrMissingRead(prisma, request, budgetResetAtMs, season ? 2 : 1);
+						: await reserveSonarrMissingRead(prisma, request, budgetResetAtMs, 2);
 				if (!Number.isSafeInteger(queueThreshold) || queueThreshold < 0)
 					return await retireUnsent();
 				const queueDeadline = Math.min(
@@ -933,7 +920,7 @@ export async function offerMarkedSonarrMissingEpisode(
 				);
 				await assertRestoreRuntimeOperation(runtime);
 				if (!canEnterSonarrMissingTransport(request, budgetResetAtMs)) return await retireUnsent();
-				queueEvidence = { kind: season ? "active-unverifiable" : "unverifiable" };
+				queueEvidence = { kind: "active-unverifiable" };
 				let count: number | undefined;
 				try {
 					const response = await readFinalQueue(
@@ -955,55 +942,57 @@ export async function offerMarkedSonarrMissingEpisode(
 				} catch {
 					// No command was offered. The count remains unverified.
 				}
-				if (count === undefined) return season ? await retireUnsent() : held;
+				if (count === undefined) return await retireUnsent();
 				queueEvidence = undefined;
 				if (queueThreshold > 0 && count >= queueThreshold) {
 					queueEvidence = { kind: "at-limit", count, threshold: queueThreshold };
 					return await retireUnsent();
 				}
 
-				if (season) {
-					// The configured active count excludes completed items waiting for import.
-					// Require one complete unfiltered page. Sonarr does not snapshot across pages.
-					await assertRestoreRuntimeOperation(runtime);
-					if (!canEnterSonarrMissingTransport(request, budgetResetAtMs))
-						return await retireUnsent();
-					if (performance.now() >= queueDeadline) continue;
-					const observation: OverlapObservation = {
-						rawRequestInvoked: false,
-						reason: "queue-ordering",
-					};
-					queueEvidence = { kind: "unverifiable", overlap: observation };
-					const overlapResponse = await readFinalQueue(
-						prisma,
-						marked,
-						runtime,
-						factory,
-						instance,
-						SEASON_OVERLAP_QUEUE_PATH,
-						queueDeadline,
-						observation,
-					);
-					observation.reason = "body-read";
-					const responseObservation: { failure?: SonarrResponseFailure } = {};
-					const overlap = await readBoundedHuntSonarrResponse(
-						overlapResponse,
-						200,
-						queueDeadline,
-						MAX_SEASON_QUEUE_BYTES,
-						responseObservation,
-					);
-					const status = checkSeasonQueue(overlap, target);
-					if (status === "scope-conflict") {
-						queueEvidence = { kind: status };
-						return await retireUnsent();
-					}
-					if (status !== "clear") {
-						observation.reason = responseObservation.failure ?? status;
-						return await retireUnsent();
-					}
-					queueEvidence = undefined;
+				// The configured active count excludes completed items waiting for import.
+				// Require one complete unfiltered page. Sonarr does not snapshot across pages.
+				await assertRestoreRuntimeOperation(runtime);
+				if (!canEnterSonarrMissingTransport(request, budgetResetAtMs)) return await retireUnsent();
+				if (performance.now() >= queueDeadline) continue;
+				const observation: OverlapObservation = {
+					rawRequestInvoked: false,
+					reason: "queue-ordering",
+				};
+				queueEvidence = { kind: "unverifiable", overlap: observation };
+				const overlapResponse = await readFinalQueue(
+					prisma,
+					marked,
+					runtime,
+					factory,
+					instance,
+					SEASON_OVERLAP_QUEUE_PATH,
+					queueDeadline,
+					observation,
+				);
+				observation.reason = "body-read";
+				const responseObservation: { failure?: SonarrResponseFailure } = {};
+				const overlap = await readBoundedHuntSonarrResponse(
+					overlapResponse,
+					200,
+					queueDeadline,
+					MAX_SEASON_QUEUE_BYTES,
+					responseObservation,
+				);
+				const status = checkSeasonQueue(overlap, target);
+				if (status === "scope-conflict") {
+					queueEvidence = { kind: status };
+					return await retireUnsent();
 				}
+				if (typeof status !== "number") {
+					observation.reason = responseObservation.failure ?? status;
+					return await retireUnsent();
+				}
+				// This later independent observation may already show a full queue.
+				if (queueThreshold > 0 && status >= queueThreshold) {
+					queueEvidence = { kind: "at-limit", count: status, threshold: queueThreshold };
+					return await retireUnsent();
+				}
+				queueEvidence = undefined;
 
 				await assertRestoreRuntimeOperation(runtime);
 				if (performance.now() >= queueDeadline) continue;

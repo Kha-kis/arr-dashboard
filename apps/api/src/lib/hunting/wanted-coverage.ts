@@ -7,6 +7,7 @@ import {
 	isSupportedSonarrMissingVersion,
 	STOCK_SONARR_V5_VERSION,
 	type SupportedSonarrMissingVersion,
+	sonarrMissingApi,
 } from "./sonarr-missing-version.js";
 
 const PAGE_SIZE = 500;
@@ -320,25 +321,30 @@ const monitoredMissingEpisode = z.object({
 	airDateUtc: z.iso.datetime({ offset: true }),
 	monitored: z.literal(true),
 	hasFile: z.literal(false),
+	episodeFileId: z.literal(0).optional(),
+	episodeFile: z.null().optional(),
 });
 
 function missingEpisodeFields(raw: unknown) {
-	const { seasonNumber, episodeNumber, airDateUtc } = monitoredMissingEpisode.parse(raw);
-	return { seasonNumber, episodeNumber, airDateUtc };
+	const { seasonNumber, episodeNumber, airDateUtc, episodeFileId } =
+		monitoredMissingEpisode.parse(raw);
+	return { seasonNumber, episodeNumber, airDateUtc, episodeFileId };
 }
 
 /** Recheck one already-nominated series without purchasing another discovery page. */
-export function readFreshMonitoredMissingScope(
+export async function readFreshMonitoredMissingScope(
 	fetch: ReadResponse,
 	seriesId: number,
 	operationDeadline: number,
+	broadPage?: DiscoveryPage,
 ) {
-	return readScope(
-		makeBoundedReader(fetch, operationDeadline, MAX_PAGES),
-		"missing",
-		seriesId,
-		missingEpisodeFields,
-	);
+	const read = makeBoundedReader(fetch, operationDeadline, MAX_PAGES);
+	if (broadPage) {
+		const fresh = await readWantedDiscoveryPage(read, broadPage.page, "v3");
+		confirmDiscovery(broadPage, fresh);
+		return broadSeriesEpisodes(fresh, seriesId);
+	}
+	return readScope(read, "missing", seriesId, missingEpisodeFields);
 }
 
 /** Witness episode fields used by Missing selection. Series policy and dispatch require separate checks. */
@@ -355,7 +361,8 @@ export function readConfirmedMonitoredMissingScope(
 		(first, second) =>
 			first.seasonNumber === second.seasonNumber &&
 			first.episodeNumber === second.episodeNumber &&
-			first.airDateUtc === second.airDateUtc,
+			first.airDateUtc === second.airDateUtc &&
+			first.episodeFileId === second.episodeFileId,
 		observation,
 	);
 }
@@ -407,7 +414,8 @@ async function readWitnessedSonarrCatalog(read: ReadBody, mode: "missing" | "cut
 		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
 		const supported =
 			mode === "missing"
-				? isSupportedSonarrMissingVersion(version.version)
+				? isSupportedSonarrMissingVersion(version.version) &&
+					sonarrMissingApi(version.version) === "v5"
 				: version.version === STOCK_SONARR_V5_VERSION;
 		if (!supported) return { status: "unavailable", reason: "unsupported-version" } as const;
 	} catch {
@@ -446,7 +454,7 @@ export function isWantedDiscoveryCursor(position: WantedCatalogCursor) {
 	);
 }
 
-async function readWantedDiscoveryPage(read: ReadBody, page: number) {
+async function readWantedDiscoveryPage(read: ReadBody, page: number, api: "v3" | "v5") {
 	const query = new URLSearchParams({
 		page: String(page),
 		pageSize: String(PAGE_SIZE),
@@ -455,7 +463,7 @@ async function readWantedDiscoveryPage(read: ReadBody, page: number) {
 		monitored: "true",
 	});
 	const result = wantedDiscoveryPageSchema.parse(
-		await readJson(read, `/api/v5/wanted/missing?${query}`),
+		await readJson(read, `/api/${api}/wanted/missing?${query}`),
 	);
 	const remaining = Math.max(0, result.totalRecords - (page - 1) * PAGE_SIZE);
 	if (
@@ -466,33 +474,54 @@ async function readWantedDiscoveryPage(read: ReadBody, page: number) {
 		throw new Error("Incomplete Wanted discovery page");
 	}
 	const membership = new Map<number, number>();
+	const episodes = new Map<number, ReturnType<typeof missingEpisodeFields>>();
 	for (const raw of result.records) {
 		const { id, seriesId } = wantedIdentitySchema.parse(raw);
 		if (membership.has(id)) throw new Error("Ambiguous Wanted discovery episode");
 		membership.set(id, seriesId);
+		if (api === "v3") {
+			const row = missingEpisodeFields(raw);
+			if (row.episodeFileId !== 0) throw new Error("Unproven Wanted file state");
+			episodes.set(id, row);
+		}
 	}
-	return { total: result.totalRecords, membership };
+	return { page, total: result.totalRecords, membership, episodes };
 }
 
-async function readConfirmedDiscoveryPage(read: ReadBody, page: number) {
-	let first: Awaited<ReturnType<typeof readWantedDiscoveryPage>>;
+type DiscoveryPage = Awaited<ReturnType<typeof readWantedDiscoveryPage>>;
+
+function confirmDiscovery(first: DiscoveryPage, confirmed: DiscoveryPage) {
+	if (first.total !== confirmed.total || first.membership.size !== confirmed.membership.size) {
+		throw new Error("Wanted discovery membership changed");
+	}
+	for (const [id, seriesId] of first.membership) {
+		if (
+			confirmed.membership.get(id) !== seriesId ||
+			JSON.stringify(first.episodes.get(id)) !== JSON.stringify(confirmed.episodes.get(id))
+		) {
+			throw new Error("Wanted discovery membership changed");
+		}
+	}
+}
+
+// Sonarr 4 has no verified series filter. Only rows on the very same
+// bounded broad page can nominate work, even in a much larger library.
+function broadSeriesEpisodes(page: DiscoveryPage, seriesId: number) {
+	return new Map([...page.episodes].filter(([id]) => page.membership.get(id) === seriesId));
+}
+
+async function readConfirmedDiscoveryPage(read: ReadBody, page: number, api: "v3" | "v5") {
+	let first: DiscoveryPage;
 	try {
-		first = await readWantedDiscoveryPage(read, page);
+		first = await readWantedDiscoveryPage(read, page, api);
 	} catch (error) {
 		if (error instanceof ResponseByteLimitExceeded) return { status: "too-large" } as const;
 		throw error;
 	}
 	// If the second observation alone is oversized, the page may have changed.
 	// In that case the ordinary unavailable path leaves the position intact.
-	const confirmed = await readWantedDiscoveryPage(read, page);
-	if (first.total !== confirmed.total || first.membership.size !== confirmed.membership.size) {
-		throw new Error("Wanted discovery membership changed");
-	}
-	for (const [id, seriesId] of first.membership) {
-		if (confirmed.membership.get(id) !== seriesId) {
-			throw new Error("Wanted discovery membership changed");
-		}
-	}
+	const confirmed = await readWantedDiscoveryPage(read, page, api);
+	confirmDiscovery(first, confirmed);
 	return { ...first, status: "witnessed" } as const;
 }
 
@@ -510,8 +539,8 @@ export async function readBoundedSonarrMissingSelection(
 		reason: "provider-unavailable",
 	} as const;
 	if (!Number.isFinite(operationDeadline)) return providerUnavailable;
-	// Keep the prior budget: version, two discovery pages, two series details
-	// and two complete (at most six pages each) observations of the selected scope.
+	// v3 uses only status and two broad pages. v5 additionally reads two series
+	// details and two complete (at most six pages each) observations of the selected scope.
 	const read = makeBoundedReader(fetch, operationDeadline, MAX_READS + 2);
 	let providerVersion: SupportedSonarrMissingVersion;
 	try {
@@ -528,7 +557,7 @@ export async function readBoundedSonarrMissingSelection(
 	const page = position.after;
 	let discovery: Awaited<ReturnType<typeof readConfirmedDiscoveryPage>>;
 	try {
-		discovery = await readConfirmedDiscoveryPage(read, page);
+		discovery = await readConfirmedDiscoveryPage(read, page, sonarrMissingApi(providerVersion));
 	} catch {
 		return { ...coverage, status: "unavailable", reason: "discovery-unavailable" } as const;
 	}
@@ -561,6 +590,15 @@ export async function readBoundedSonarrMissingSelection(
 		seriesId,
 		cursor: nextSeries === undefined ? nextPage : { after: page, through: -seriesId },
 	};
+	if (sonarrMissingApi(providerVersion) === "v3") {
+		return {
+			...selected,
+			status: "scoped",
+			providerVersion,
+			scope: { episodes: broadSeriesEpisodes(discovery, seriesId) },
+			broadPage: discovery,
+		} as const;
+	}
 	const unavailable = { ...selected, status: "unavailable", reason: "scope-unavailable" } as const;
 	try {
 		const scope = await readConfirmedSonarrMissingSelectionScope(read, seriesId, observation);

@@ -34,12 +34,12 @@ import {
 	isScheduledSonarrMissingDue,
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
-import { isWhollyWantedSonarrSeason } from "./sonarr-missing-selection.js";
-import type { SupportedSonarrMissingVersion } from "./sonarr-missing-version.js";
 import {
-	readSonarrSeasonInventory,
-	type SonarrSeasonCandidate,
-} from "./sonarr-season-inventory.js";
+	type SonarrMissingTarget,
+	selectSonarrMissingTargets,
+} from "./sonarr-missing-selection.js";
+import type { SupportedSonarrMissingVersion } from "./sonarr-missing-version.js";
+import { readSonarrSeasonInventory } from "./sonarr-season-inventory.js";
 import {
 	readBoundedSonarrMissingSelection,
 	readFreshMonitoredMissingScope,
@@ -47,10 +47,10 @@ import {
 	type SonarrMissingSelectionObservation,
 } from "./wanted-coverage.js";
 
-type EligibleSeason = Readonly<{ candidate: SonarrSeasonCandidate; position: number }>;
-
 const RUN_BUDGET_MS = 15_000;
 const MAX_CANDIDATE_CHECKS = 4;
+// Preserve the conservative pre-status admission floor. Sonarr 4 consumes four
+// fewer reads by reusing its broad discovery pair instead of a v5 series filter.
 // Version, two discovery pages, two series reads and two scoped Wanted pages.
 // Then two five-read inventory witnesses, one fresh Wanted page, two queue
 // observations and one offer. Larger scopes can require additional pages.
@@ -212,7 +212,7 @@ function logSonarrMissingRefusal(app: FastifyInstance, evidence: SonarrMissingRe
 	}
 }
 
-/** Ordinary Missing path for one finished, wholly wanted standard Sonarr season. */
+/** Offer at most one Missing command against the repeated, current inventory. */
 export async function executeScopedSonarrMissing(
 	app: FastifyInstance,
 	instance: Pick<ServiceInstance, "id" | "userId">,
@@ -376,7 +376,7 @@ export async function executeScopedSonarrMissing(
 				switch (coverage.reason) {
 					case "unsupported-version":
 						return result(
-							"Sonarr Missing requires a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
+							"Sonarr Missing requires Sonarr 4.0 or a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
 						);
 					case "discovery-empty":
 						return result("No Sonarr Missing series was nominated by the observed Wanted page.");
@@ -408,43 +408,44 @@ export async function executeScopedSonarrMissing(
 				coverage.providerVersion,
 			);
 			const filters = parseFilters(policy, "sonarr", app.log);
-			const seasons: EligibleSeason[] = [];
-			for (const candidate of inventory) {
-				const position = candidate.episodeIds[0];
-				if (
-					position !== undefined &&
-					isWhollyWantedSonarrSeason(candidate, coverage.scope.episodes, filters)
-				) {
-					seasons.push({ candidate, position });
-				}
-			}
-			if (seasons.length === 0) {
+			const targets = inventory.flatMap((candidate) =>
+				selectSonarrMissingTargets(candidate, coverage.scope.episodes, filters),
+			);
+			if (targets.length === 0) {
 				return result(
-					"No finished, wholly wanted standard Sonarr season could be verified. Mixed, partly filed or uncertain seasons stay protected.",
+					"No finished, wholly wanted standard Sonarr season or eligible single episode could be verified.",
 				);
 			}
-			seasons.sort((first, second) => first.position - second.position);
+			targets.sort((first, second) => first.position - second.position);
 			const series = await readSonarrMissingCursor(prisma, authority, coverage.seriesId);
 			const position = series.position;
 			const continuation = position
-				? seasons.findIndex(
-						(season) => season.position > position.after && season.position <= position.through,
+				? targets.findIndex(
+						(option) => option.position > position.after && option.position <= position.through,
 					)
 				: -1;
-			const ordered =
+			const rotated =
 				continuation > 0
-					? [...seasons.slice(continuation), ...seasons.slice(0, continuation)]
-					: seasons;
-			let lastInspected: EligibleSeason | undefined;
-			let target: SonarrSeasonCandidate | undefined;
-			for (const season of ordered.slice(0, MAX_CANDIDATE_CHECKS)) {
+					? [...targets.slice(continuation), ...targets.slice(0, continuation)]
+					: targets;
+			// Keep the existing rotation within each class. A partial season
+			// with a lower episode ID must not displace a whole season.
+			const ordered = [
+				...rotated.filter((target) => target.episodeId === undefined),
+				...rotated.filter((target) => target.episodeId !== undefined),
+			];
+			let lastInspected: SonarrMissingTarget | undefined;
+			let target: SonarrMissingTarget | undefined;
+			for (const option of ordered.slice(0, MAX_CANDIDATE_CHECKS)) {
 				if (!canEnterSonarrMissingTransport(authority, budgetResetAtMs)) {
 					throw new Error("Sonarr Missing candidate deadline elapsed");
 				}
-				lastInspected = season;
-				const candidate = season.candidate;
+				lastInspected = option;
+				const { candidate, episodeId } = option;
 				const huntTarget = normalizeHuntSonarrTarget({
-					kind: "season",
+					...(episodeId === undefined
+						? { kind: "season" as const }
+						: { kind: "episode" as const, episodeId }),
 					seriesId: coverage.seriesId,
 					seasonNumber: candidate.seasonNumber,
 				});
@@ -478,19 +479,23 @@ export async function executeScopedSonarrMissing(
 								? { OR: [{ configId: { not: policy.id } }, { searchedAt: { gte: cutoff } }] }
 								: {},
 						OR: [
-							{ mediaType: "episode", mediaId: { in: [...candidate.episodeIds] } },
+							{
+								mediaType: "episode",
+								mediaId: { in: episodeId === undefined ? [...candidate.episodeIds] : [episodeId] },
+							},
 							{ mediaType: "series", mediaId: coverage.seriesId },
 							{
 								mediaType: "season",
 								mediaId: coverage.seriesId,
-								seasonNumber: candidate.seasonNumber,
+								// Legacy season history also lacks original member IDs.
+								...(episodeId === undefined ? { seasonNumber: candidate.seasonNumber } : {}),
 							},
 						],
 					},
 					select: { id: true },
 				});
 				if (!recent) {
-					target = candidate;
+					target = option;
 					break;
 				}
 			}
@@ -500,7 +505,7 @@ export async function executeScopedSonarrMissing(
 				const through =
 					position && after > position.after && after <= position.through
 						? position.through
-						: (seasons.at(-1)?.position ?? after);
+						: (targets.at(-1)?.position ?? after);
 				await assertRestoreRuntimeOperation(restoreRuntime);
 				await advanceSonarrMissingCursor(
 					prisma,
@@ -511,12 +516,20 @@ export async function executeScopedSonarrMissing(
 				);
 			}
 			if (!target)
-				return result("Verified Sonarr seasons remain held by prior claims or search history.");
+				return result("Verified Sonarr targets remain held by prior claims or search history.");
 
-			const { seasonNumber, episodeIds, witness } = target;
+			const {
+				candidate: { seasonNumber, episodeIds, witness },
+				episodeId,
+			} = target;
+			const unit = episodeId === undefined ? "season" : "episode";
 			const reservation = await reserveSonarrMissingOffer(prisma, {
 				...authority,
-				target: { seriesId: coverage.seriesId, seasonNumber, episodeIds },
+				target: {
+					seriesId: coverage.seriesId,
+					seasonNumber,
+					...(episodeId === undefined ? { episodeIds } : { episodeId }),
+				},
 			});
 			const marker = await markSonarrMissingOffer(prisma, reservation, restoreRuntime);
 			const offer = await offerMarkedSonarrMissingEpisode(
@@ -530,6 +543,7 @@ export async function executeScopedSonarrMissing(
 						readProvider,
 						coverage.seriesId,
 						entryDeadline,
+						"broadPage" in coverage ? coverage.broadPage : undefined,
 					);
 					const current = await readSonarrSeasonInventory(
 						readProvider,
@@ -541,7 +555,9 @@ export async function executeScopedSonarrMissing(
 						(candidate) =>
 							candidate.seasonNumber === seasonNumber &&
 							candidate.witness === witness &&
-							isWhollyWantedSonarrSeason(candidate, wanted, filters),
+							selectSonarrMissingTargets(candidate, wanted, filters).some(
+								(current) => current.episodeId === episodeId,
+							),
 					);
 				},
 			);
@@ -562,12 +578,12 @@ export async function executeScopedSonarrMissing(
 			switch (offer.kind) {
 				case "acknowledged":
 					return result(
-						`Sonarr acknowledged the season search for ${episodeIds.length} verified episodes. The response may refer to an existing command. Search completion, grabs, and imports are unconfirmed.`,
+						`Sonarr acknowledged the ${unit} search for ${episodeId === undefined ? `${episodeIds.length} verified episodes` : "one verified episode"}. The response may refer to an existing command. Search completion, grabs, and imports are unconfirmed.`,
 					);
 				case "not-offered":
 					if (queueEvidence?.kind === "active-unverifiable") {
 						return result(
-							"The final Sonarr active queue count could not be verified. The season search was withheld.",
+							`The final Sonarr active queue count could not be verified. The ${unit} search was withheld.`,
 						);
 					}
 					if ("scopeEvidence" in offer) {
@@ -580,14 +596,14 @@ export async function executeScopedSonarrMissing(
 						};
 					}
 					if (queueEvidence?.kind === "scope-conflict") {
-						return result("Sonarr already has conflicting queue or import work for this season.");
+						return result(`Sonarr already has conflicting queue or import work for this ${unit}.`);
 					}
 					if (queueEvidence?.kind === "unverifiable") {
 						return result(
-							"The complete Sonarr queue could not be verified. The season search was not offered.",
+							`The complete Sonarr queue could not be verified. The ${unit} search was not offered.`,
 						);
 					}
-					return result(`${busyQueue}Sonarr Missing season command was not offered.`);
+					return result(`${busyQueue}Sonarr Missing ${unit} command was not offered.`);
 				case "held":
 					if (busyQueue)
 						return result(`${busyQueue}ARR could not confirm that it cleared the hold.`);

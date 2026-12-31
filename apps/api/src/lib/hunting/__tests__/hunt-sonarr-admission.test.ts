@@ -154,7 +154,7 @@ function fixture(input?: {
 	return { db, tx, updateControl, control, existingClaim, create, mark, transaction, cursor };
 }
 
-describe("dormant Sonarr Missing admission", () => {
+describe("Sonarr Missing admission", () => {
 	it("takes the exact parent first, reserves once and marks one known reservation once", async () => {
 		const f = fixture();
 		const r = await reserveSonarrMissingOffer(f.db, request());
@@ -413,6 +413,27 @@ const matching = {
 	body: { name: "EpisodeSearch", episodeIds: [47] },
 };
 
+function completeQueue() {
+	return Response.json({ page: 1, pageSize: 512, totalRecords: 0, records: [] });
+}
+
+// These controls isolate admission and settlement after membership passes.
+// The service tests use the actual inventory and Wanted revalidation.
+function offerConfirmedEpisode(
+	db: HuntAdmissionDatabase,
+	marker: Parameters<typeof offerMarkedSonarrMissingEpisode>[1],
+	rawRequest: Parameters<typeof offerMarkedSonarrMissingEpisode>[2]["rawRequest"],
+) {
+	return offerMarkedSonarrMissingEpisode(
+		db,
+		marker,
+		{ rawRequest },
+		runtime,
+		"independent",
+		async () => true,
+	);
+}
+
 function offer(
 	db: HuntAdmissionDatabase,
 	marker: Parameters<typeof offerMarkedSonarrMissingEpisode>[1],
@@ -422,8 +443,9 @@ function offer(
 	const rawRequest = vi
 		.fn()
 		.mockResolvedValueOnce(activeQueue(0))
+		.mockResolvedValueOnce(completeQueue())
 		.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
-	return offerMarkedSonarrMissingEpisode(db, marker, { rawRequest }, runtime);
+	return offerConfirmedEpisode(db, marker, rawRequest);
 }
 
 describe("Sonarr Missing acknowledgment settlement", () => {
@@ -540,24 +562,23 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 		const rawRequest = vi
 			.fn()
 			.mockResolvedValueOnce(activeQueue(0))
+			.mockResolvedValueOnce(completeQueue())
 			.mockImplementationOnce(() => {
 				postStarted = true;
 				return queued;
 			});
 		let done = false;
-		const finished = offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime).then(
-			(outcome) => {
-				done = true;
-				return outcome;
-			},
-		);
-		await expect.poll(() => rawRequest.mock.calls.length).toBe(2);
+		const finished = offerConfirmedEpisode(f.db, marker, rawRequest).then((outcome) => {
+			done = true;
+			return outcome;
+		});
+		await expect.poll(() => rawRequest.mock.calls.length).toBe(3);
 		expect(done).toBe(false);
-		expect(rawRequest.mock.calls[1]?.[2]).toMatchObject({ method: "POST" });
+		expect(rawRequest.mock.calls[2]?.[2]).toMatchObject({ method: "POST" });
 		release(Response.json(matching, { status: 201 }));
 		expect(await finished).toEqual({ kind: "unknown" });
 		expect(f.mark).toHaveBeenCalledOnce();
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 			kind: "held",
 		});
 	});
@@ -603,15 +624,20 @@ describe("Sonarr Missing acknowledgment settlement", () => {
 		const rawRequest = vi
 			.fn()
 			.mockResolvedValueOnce(activeQueue(0))
+			.mockResolvedValueOnce(completeQueue())
 			.mockImplementationOnce(() => {
 				// The first entered POST loses the epoch before the receipt transaction opens.
 				f.updateControl.mockResolvedValueOnce({ count: 0 });
 				return Promise.resolve(Response.json(matching, { status: 201 }));
 			});
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marked, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marked, rawRequest)).toEqual({
 			kind: "unknown",
 		});
-		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET", "POST"]);
+		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual([
+			"GET",
+			"GET",
+			"POST",
+		]);
 		expect(f.mark).toHaveBeenCalledTimes(1);
 	});
 });
@@ -626,25 +652,24 @@ describe("Sonarr Missing pre-wire checks", () => {
 		const rawRequest = vi
 			.fn()
 			.mockResolvedValueOnce(activeQueue(50))
+			.mockResolvedValueOnce(completeQueue())
 			.mockResolvedValueOnce(Response.json(matching, { status: 201 }));
-		expect(
-			await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime),
-		).toMatchObject({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toMatchObject({
 			kind: "acknowledged",
 		});
-		expect(rawRequest).toHaveBeenCalledTimes(2);
+		expect(rawRequest).toHaveBeenCalledTimes(3);
 	});
 
-	it("holds when a disabled queue limit still has an unverified count", async () => {
+	it("retires the unsent claim when a disabled queue limit still has an unverified count", async () => {
 		const f = fixture({ queueThreshold: 0 });
 		const marker = await markSonarrMissingOffer(
 			f.db,
 			await reserveSonarrMissingOffer(f.db, request()),
 		);
 		const rawRequest = vi.fn().mockResolvedValueOnce(Response.json({ totalRecords: "0" }));
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
-			kind: "held",
-			queueEvidence: { kind: "unverifiable" },
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
+			kind: "not-offered",
+			queueEvidence: { kind: "active-unverifiable" },
 		});
 		expect(rawRequest).toHaveBeenCalledOnce();
 	});
@@ -659,7 +684,7 @@ describe("Sonarr Missing pre-wire checks", () => {
 		f.control.mockResolvedValueOnce(null);
 		f.updateControl.mockResolvedValueOnce({ count: 0 });
 
-		expect(await offerMarkedSonarrMissingEpisode(f.db, mark, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, mark, rawRequest)).toEqual({
 			kind: "held",
 		});
 		expect(f.control).toHaveBeenLastCalledWith({
@@ -690,10 +715,13 @@ describe("Sonarr Missing pre-wire checks", () => {
 				clock.mockReturnValue(start + 1000);
 				return activeQueue(0);
 			});
-			const result = await offerMarkedSonarrMissingEpisode(f.db, mark, { rawRequest }, runtime);
-			expect(result).toEqual({ kind: "held", queueEvidence: { kind: "unverifiable" } });
+			const result = await offerConfirmedEpisode(f.db, mark, rawRequest);
+			expect(result).toEqual({
+				kind: "not-offered",
+				queueEvidence: { kind: "active-unverifiable" },
+			});
 			clock.mockReturnValue(start);
-			expect(await offerMarkedSonarrMissingEpisode(f.db, mark, { rawRequest }, runtime)).toEqual({
+			expect(await offerConfirmedEpisode(f.db, mark, rawRequest)).toEqual({
 				kind: "held",
 			});
 			expect(rawRequest).toHaveBeenCalledOnce();
@@ -718,7 +746,7 @@ describe("Sonarr Missing pre-wire checks", () => {
 });
 
 describe("dormant queue resampling and no-send retirement", () => {
-	it("charges one fresh read again when a complete under-limit sample expires during authority validation", async () => {
+	it("charges both fresh reads again when a complete under-limit sample expires during authority validation", async () => {
 		const f = fixture();
 		const start = performance.now();
 		const clock = vi.spyOn(performance, "now").mockReturnValue(start);
@@ -731,6 +759,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 			f.control
 				.mockResolvedValueOnce(counter)
 				.mockResolvedValueOnce(counter)
+				.mockResolvedValueOnce(counter)
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 1000);
 					return { id: 1 };
@@ -738,18 +767,22 @@ describe("dormant queue resampling and no-send retirement", () => {
 			const rawRequest = vi
 				.fn()
 				.mockResolvedValueOnce(activeQueue(2))
+				.mockResolvedValueOnce(completeQueue())
 				.mockResolvedValueOnce(activeQueue(1))
+				.mockResolvedValueOnce(completeQueue())
 				.mockResolvedValueOnce(Response.json(matching, { status: 201 }));
-			expect(
-				await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime),
-			).toMatchObject({ kind: "acknowledged" });
+			expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toMatchObject({
+				kind: "acknowledged",
+			});
 			expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual([
+				"GET",
+				"GET",
 				"GET",
 				"GET",
 				"POST",
 			]);
 			expect(
-				f.updateControl.mock.calls.filter(([args]) => args.data.reservedReads?.increment === 1),
+				f.updateControl.mock.calls.filter(([args]) => args.data.reservedReads?.increment === 2),
 			).toHaveLength(2);
 		} finally {
 			clock.mockRestore();
@@ -763,7 +796,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 			await reserveSonarrMissingOffer(f.db, request()),
 		);
 		const rawRequest = vi.fn().mockResolvedValueOnce(activeQueue(25));
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 			kind: "not-offered",
 			queueEvidence: { kind: "at-limit", count: 25, threshold: 25 },
 		});
@@ -783,7 +816,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 			data: { phase: "PROVEN_NOT_OFFERED" },
 		});
 		expect(f.updateControl.mock.calls.filter(([args]) => args.data.reservedOffers)).toHaveLength(1);
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 			kind: "held",
 		});
 		expect(rawRequest).toHaveBeenCalledOnce();
@@ -801,11 +834,13 @@ describe("dormant queue resampling and no-send retirement", () => {
 			f.control
 				.mockResolvedValueOnce({ id: 1 })
 				.mockResolvedValueOnce({ id: 1 })
+				.mockResolvedValueOnce({ id: 1 })
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 1001);
 					return { id: 1 };
 				})
-				.mockResolvedValueOnce({ reservedReads: 2, reservedOffers: 1 })
+				.mockResolvedValueOnce({ reservedReads: 3, reservedOffers: 1 })
+				.mockResolvedValueOnce({ id: 1 })
 				.mockResolvedValueOnce({ id: 1 })
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 2002);
@@ -814,11 +849,18 @@ describe("dormant queue resampling and no-send retirement", () => {
 			const rawRequest = vi
 				.fn()
 				.mockResolvedValueOnce(activeQueue(0))
-				.mockResolvedValueOnce(activeQueue(0));
-			expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+				.mockResolvedValueOnce(completeQueue())
+				.mockResolvedValueOnce(activeQueue(0))
+				.mockResolvedValueOnce(completeQueue());
+			expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 				kind: "not-offered",
 			});
-			expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET", "GET"]);
+			expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual([
+				"GET",
+				"GET",
+				"GET",
+				"GET",
+			]);
 			expect(f.mark).toHaveBeenLastCalledWith(
 				expect.objectContaining({
 					data: { phase: "PROVEN_NOT_OFFERED" },
@@ -829,7 +871,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 		}
 	});
 
-	it("keeps the mark when the single reread fails decoding", async () => {
+	it("retires the unsent mark when the single reread fails decoding", async () => {
 		const f = fixture();
 		const start = performance.now();
 		const clock = vi.spyOn(performance, "now").mockReturnValue(start);
@@ -841,6 +883,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 			f.control
 				.mockResolvedValueOnce({ id: 1 })
 				.mockResolvedValueOnce({ id: 1 })
+				.mockResolvedValueOnce({ id: 1 })
 				.mockImplementationOnce(async () => {
 					clock.mockReturnValue(start + 1000);
 					return { id: 1 };
@@ -848,13 +891,20 @@ describe("dormant queue resampling and no-send retirement", () => {
 			const rawRequest = vi
 				.fn()
 				.mockResolvedValueOnce(activeQueue(0))
+				.mockResolvedValueOnce(completeQueue())
 				.mockResolvedValueOnce(new Response("{bogus", { status: 200 }));
-			expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
-				kind: "held",
-				queueEvidence: { kind: "unverifiable" },
+			expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
+				kind: "not-offered",
+				queueEvidence: { kind: "active-unverifiable" },
 			});
-			expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET", "GET"]);
-			expect(f.mark).toHaveBeenCalledOnce();
+			expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual([
+				"GET",
+				"GET",
+				"GET",
+			]);
+			expect(f.mark).toHaveBeenLastCalledWith(
+				expect.objectContaining({ data: { phase: "PROVEN_NOT_OFFERED" } }),
+			);
 		} finally {
 			clock.mockRestore();
 		}
@@ -884,11 +934,11 @@ describe("dormant queue resampling and no-send retirement", () => {
 				});
 			}
 			const rawRequest = vi.fn().mockResolvedValueOnce(activeQueue(25));
-			expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+			expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 				kind: "held",
 				queueEvidence: { kind: "at-limit", count: 25, threshold: 25 },
 			});
-			expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+			expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 				kind: "held",
 			});
 			expect(rawRequest).toHaveBeenCalledOnce();
@@ -919,14 +969,7 @@ describe("dormant queue resampling and no-send retirement", () => {
 			return result;
 		});
 		let settled = false;
-		const run = offerMarkedSonarrMissingEpisode(
-			f.db,
-			marker,
-			{ rawRequest },
-			runtime,
-			"independent",
-			async () => true,
-		).then((result) => {
+		const run = offerConfirmedEpisode(f.db, marker, rawRequest).then((result) => {
 			settled = true;
 			return result;
 		});
@@ -946,16 +989,21 @@ describe("dormant queue resampling and no-send retirement", () => {
 		const rawRequest = vi
 			.fn()
 			.mockResolvedValueOnce(activeQueue(0))
+			.mockResolvedValueOnce(completeQueue())
 			.mockRejectedValueOnce(new Error("lost response"));
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 			kind: "unknown",
 		});
-		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual(["GET", "POST"]);
+		expect(rawRequest.mock.calls.map(([, , options]) => options.method)).toEqual([
+			"GET",
+			"GET",
+			"POST",
+		]);
 		expect(f.mark).toHaveBeenCalledOnce();
-		expect(await offerMarkedSonarrMissingEpisode(f.db, marker, { rawRequest }, runtime)).toEqual({
+		expect(await offerConfirmedEpisode(f.db, marker, rawRequest)).toEqual({
 			kind: "held",
 		});
-		expect(rawRequest).toHaveBeenCalledTimes(2);
+		expect(rawRequest).toHaveBeenCalledTimes(3);
 	});
 });
 
@@ -1152,18 +1200,18 @@ describe("dormant Sonarr Missing budget rollover", () => {
 		expect(f.updateControl).toHaveBeenCalledTimes(1);
 	});
 
-	it("cannot reserve an offer without its first final-queue read", async () => {
-		const short = fixture({ budgetUsed: 19 });
+	it("cannot reserve an offer without both final queue reads", async () => {
+		const short = fixture({ budgetUsed: 18 });
 		await expect(reserveSonarrMissingOffer(short.db, request())).rejects.toThrow(
 			SonarrMissingOfferBudgetExhausted,
 		);
 		expect(short.create).not.toHaveBeenCalled();
 
-		const enough = fixture({ budgetUsed: 18 });
+		const enough = fixture({ budgetUsed: 17 });
 		await reserveSonarrMissingOffer(enough.db, request());
 		expect(enough.updateControl).toHaveBeenLastCalledWith(
 			expect.objectContaining({
-				data: { reservedReads: { increment: 1 }, reservedOffers: { increment: 1 } },
+				data: { reservedReads: { increment: 2 }, reservedOffers: { increment: 1 } },
 			}),
 		);
 	});
@@ -1176,6 +1224,7 @@ describe("marked Sonarr season dispatch", () => {
 		seriesId: 5,
 		episodeId,
 		seasonNumber,
+		status: "downloading",
 		downloadId,
 		episode: { id: episodeId, seriesId: 5, seasonNumber },
 	});
@@ -1515,7 +1564,7 @@ describe("marked Sonarr season dispatch", () => {
 	it.each([
 		[
 			"completed-but-not-imported overlap",
-			[queued(1001, 522, 2, "awaiting-import")],
+			[{ ...queued(1001, 522, 2, "awaiting-import"), status: "completed" }],
 			1,
 			"scope-conflict",
 		],
@@ -1528,6 +1577,30 @@ describe("marked Sonarr season dispatch", () => {
 		[
 			"duplicate rows",
 			[queued(1001, 501, 1, "one"), queued(1001, 501, 1, "one")],
+			2,
+			"unverifiable",
+		],
+		[
+			"duplicate pending queue id",
+			[
+				{ ...queued(1001, 501, 1, ""), downloadId: null, status: "delay" },
+				{ ...queued(1001, 541, 4, ""), downloadId: null, status: "downloadClientUnavailable" },
+			],
+			2,
+			"unverifiable",
+		],
+		[
+			"contradictory pending state",
+			[{ ...queued(1001, 501, 1, "tracked"), status: "delay" }],
+			1,
+			"unverifiable",
+		],
+		[
+			"same episode in conflicting pending and matched scopes",
+			[
+				{ ...queued(1001, 501, 1, ""), downloadId: null, status: "delay" },
+				queued(1002, 501, 4, "matched"),
+			],
 			2,
 			"unverifiable",
 		],

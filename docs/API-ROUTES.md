@@ -988,22 +988,35 @@ read-only Wanted coverage remain available.
 
 Status also exposes per-instance `missingPauseReason`, `upgradePauseReason`,
 `missingHoldReason`, and `nextMissingEligibleAt`. In builds where
-Sonarr Missing is enabled, ARR can offer one native season search for a
-finished, wholly wanted standard season. The v2.25.4 release supports only
-Sonarr `5.0.0.3041` for this path. This source revision admits Sonarr
-`5.0.0` builds from `3041` onward to discovery. Other versions stop after
-one charged system-status read. A missing, malformed or changing version
-prevents submission. A connection named Anime can search a standard series,
-but anime and daily series stay out of season searches.
+Sonarr Missing is enabled, ARR offers at most one search per run. The
+v2.25.4 release supports only Sonarr `5.0.0.3041` for this path. This source
+revision admits Sonarr `4.0` and `5.0.0` builds (from `3041` for `5.0.0`)
+to discovery. Other versions stop after one charged system-status read.
+A missing, malformed or changing version prevents submission.
+
+ARR prefers a season search for a finished, wholly wanted standard season.
+For an anime series or a partly filed standard season it can search one
+monitored, aired episode when both Wanted and the full inventory confirm
+the same episode has no file. A withheld season search never turns into
+a smaller search. The series type comes from Sonarr regardless of the
+connection label. Daily series and specials stay excluded.
+A season receipt does not retain its episode list. While it still blocks
+re-search, ARR withholds individual episodes of that series even when
+Sonarr has moved an episode to a different season.
 ARR verifies the entire season under current filters and checks the
 active-count limit and overlapping download or import work separately. The
-queue threshold compares a complete active-count sample immediately before
-dispatch: a count equal to or above the configured limit pauses the search.
+queue threshold applies to both the filtered active count and the later
+complete page. If either shows enough active entries to reach the limit,
+ARR pauses the search. It never adds the two counts together.
 Set `0` to disable the active-count limit. Sonarr Missing still verifies
 overlapping queued and awaiting-import work. ARR requires one complete queue
 response within the overlap check's row, byte, and time limits. Incomplete,
-ambiguous, and over-limit queue evidence defers the search. Mixed, partly
-filed, or unverified seasons are deferred. Sonarr selects releases using its
+ambiguous, and over-limit queue evidence defers the search. An identified
+pending release (`delay` or `downloadClientUnavailable`) without a download
+ID can pass the overlap check only when its scope is unrelated. An active
+delay still counts toward the threshold. A missing or unknown queue status
+prevents verification even when a download ID is present.
+Sonarr selects releases using its
 normal rules after the offer.
 Command acknowledgement alone establishes neither a grab nor an import.
 
@@ -1019,7 +1032,7 @@ if saved connections share an endpoint or key, belong to different owners,
 or cannot be verified. Disabled connections cannot hunt. Adding another
 connection preserves the existing allowance and search history.
 
-Matching series and season IDs can represent the same search through
+Matching series, season and episode IDs can represent the same search through
 different connections. ARR withholds overlapping searches across connections
 even when the servers may be independent. Only the original binding can
 apply its re-search interval to its acknowledged search. Matching older
@@ -1034,8 +1047,11 @@ and use a compatible build for recovery. When a Hunting submission remains
 unconfirmed, an identity change or removal of that connection returns HTTP 409.
 The connection edit does not cancel the submission or permit it to be retried.
 
-Sonarr Missing uses bounded Wanted pages to nominate series. ARR separately
-verifies the complete season and current queue state before dispatch. Later
+Sonarr Missing uses bounded Wanted pages to nominate series. Sonarr 4
+must show the target on repeated reads of the same broad Wanted page.
+A season split across pages cannot qualify for a season search there.
+Sonarr 5 also uses a separate series filter to verify membership.
+ARR separately verifies the complete season and current queue state before dispatch. Later
 runs can continue from a saved position. Global Wanted coverage remains
 unknown.
 
@@ -1049,7 +1065,7 @@ budget.
 Authenticated operators can inspect one verified Sonarr series with
 `GET /api/hunting/wanted-coverage/:instanceId?mode=missing` or `mode=cutoff`.
 In this source revision, the read-only `mode=missing` diagnostic supports
-the same Sonarr `5.0.0` builds from `3041` onward. The `mode=cutoff` diagnostic
+only Sonarr `5.0.0` builds from `3041` onward. The `mode=cutoff` diagnostic
 supports only `5.0.0.3041`.
 It returns an observed series count or an unavailable state and always marks
 global coverage incomplete. A response may include an `after` and `witness`
