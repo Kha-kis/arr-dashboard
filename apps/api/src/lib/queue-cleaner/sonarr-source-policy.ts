@@ -22,11 +22,52 @@ function isValidSonarrUtcTimestamp(value: unknown): value is string {
 	);
 }
 
+export type ArrParentService = "SONARR" | "RADARR" | "LIDARR" | "READARR";
+
 export type SonarrQueueOptions = {
 	includeUnknownSeriesItems: boolean;
 	includeEpisode?: boolean;
 	includeSeries?: boolean;
 };
+
+export type ArrQueueOptions =
+	| SonarrQueueOptions
+	| {
+			includeUnknownMovieItems: boolean;
+			includeMovie?: boolean;
+	  }
+	| {
+			includeUnknownArtistItems: boolean;
+			includeArtist?: boolean;
+	  }
+	| {
+			includeUnknownAuthorItems: boolean;
+			includeAuthor?: boolean;
+	  };
+
+type ParentDescriptor = {
+	label: string;
+	idField: "seriesId" | "movieId" | "artistId" | "authorId";
+	objectField: "series" | "movie" | "artist" | "author";
+	entityName: "series" | "movie" | "artist" | "author";
+};
+
+const PARENT_DESCRIPTORS: Record<ArrParentService, ParentDescriptor> = {
+	SONARR: { label: "Sonarr", idField: "seriesId", objectField: "series", entityName: "series" },
+	RADARR: { label: "Radarr", idField: "movieId", objectField: "movie", entityName: "movie" },
+	LIDARR: { label: "Lidarr", idField: "artistId", objectField: "artist", entityName: "artist" },
+	READARR: { label: "Readarr", idField: "authorId", objectField: "author", entityName: "author" },
+};
+
+export function isArrParentService(service: string): service is ArrParentService {
+	return (
+		service === "SONARR" || service === "RADARR" || service === "LIDARR" || service === "READARR"
+	);
+}
+
+export function arrServiceLabel(service: string): string {
+	return isArrParentService(service) ? PARENT_DESCRIPTORS[service].label : service;
+}
 
 export type SonarrSourcePolicyResult =
 	| { status: "eligible" }
@@ -57,13 +98,15 @@ export function groupSonarrQueueBySource(
 	return groups;
 }
 
-export function evaluateSonarrQueuePolicies(
+export function evaluateArrQueuePolicies(
 	queueRecords: Array<RawQueueItem & { id: number }>,
 	config: QueueCleanerConfig,
 	patterns: WhitelistPattern[],
 	now: Date,
 	tagLabels: ReadonlyMap<number, string> | null,
+	service: ArrParentService = "SONARR",
 ): SonarrQueuePolicyObservation {
+	const descriptor = PARENT_DESCRIPTORS[service];
 	const sourceGroups = groupSonarrQueueBySource(queueRecords);
 	const policyByItemId = new Map<number, SonarrSourcePolicyResult>();
 	const evidenceBySourceKey = new Map<string, string>();
@@ -72,29 +115,62 @@ export function evaluateSonarrQueuePolicies(
 		if (!sourceKey) {
 			policyByItemId.set(item.id, {
 				status: "unavailable",
-				reason: "Sonarr download identity is unavailable; source retained.",
+				reason: `${descriptor.label} download identity is unavailable; source retained.`,
 			});
 			continue;
 		}
 		if (policyByItemId.has(item.id)) continue;
 		const siblings = sourceGroups.get(sourceKey) ?? [];
-		const policy = evaluateSonarrSourcePolicy(
+		const policy = evaluateArrSourcePolicy(
 			siblings,
 			sourceKey,
 			config,
 			patterns,
 			now,
 			tagLabels,
+			service,
 		);
 		for (const sibling of siblings) policyByItemId.set(Number(sibling.id), policy);
-		const evidence = sonarrSourceEvidenceFingerprint(siblings, sourceKey, tagLabels, patterns);
+		const evidence = arrSourceEvidenceFingerprint(
+			siblings,
+			sourceKey,
+			tagLabels,
+			patterns,
+			service,
+		);
 		if (evidence !== null) evidenceBySourceKey.set(sourceKey, evidence);
 	}
 	return { policyByItemId, evidenceBySourceKey };
 }
 
+export function evaluateSonarrQueuePolicies(
+	queueRecords: Array<RawQueueItem & { id: number }>,
+	config: QueueCleanerConfig,
+	patterns: WhitelistPattern[],
+	now: Date,
+	tagLabels: ReadonlyMap<number, string> | null,
+): SonarrQueuePolicyObservation {
+	return evaluateArrQueuePolicies(queueRecords, config, patterns, now, tagLabels, "SONARR");
+}
+
 export function hasActiveSonarrTagLabelWhitelist(patterns: WhitelistPattern[]): boolean {
 	return patterns.some((pattern) => pattern.type === "tag" && !!pattern.pattern?.trim());
+}
+
+export function hasActiveArrParentProtection(
+	service: string,
+	config: QueueCleanerConfig,
+	patterns: WhitelistPattern[],
+): boolean {
+	if (!isArrParentService(service)) return false;
+	if (service === "SONARR") return true;
+	const requirements = filterRequirements(config);
+	return (
+		requirements.tags ||
+		requirements.profile ||
+		requirements.invalid ||
+		hasActiveSonarrTagLabelWhitelist(patterns)
+	);
 }
 
 export function sonarrQueueOptions(
@@ -110,6 +186,35 @@ export function sonarrQueueOptions(
 		includeUnknownSeriesItems: anyProtection,
 		...(includeEpisode ? { includeEpisode: true } : {}),
 		...(includeSeries ? { includeSeries: true } : {}),
+	};
+}
+
+export function arrQueueOptions(
+	service: string,
+	config: QueueCleanerConfig,
+	patterns: WhitelistPattern[],
+): ArrQueueOptions | undefined {
+	if (!isArrParentService(service)) return undefined;
+	if (service === "SONARR") return sonarrQueueOptions(config, patterns);
+	if (!hasActiveArrParentProtection(service, config, patterns)) return undefined;
+	const requirements = filterRequirements(config);
+	const includeParent =
+		requirements.tags || requirements.profile || hasActiveSonarrTagLabelWhitelist(patterns);
+	if (service === "RADARR") {
+		return {
+			includeUnknownMovieItems: true,
+			...(includeParent ? { includeMovie: true } : {}),
+		};
+	}
+	if (service === "LIDARR") {
+		return {
+			includeUnknownArtistItems: true,
+			...(includeParent ? { includeArtist: true } : {}),
+		};
+	}
+	return {
+		includeUnknownAuthorItems: true,
+		...(includeParent ? { includeAuthor: true } : {}),
 	};
 }
 
@@ -169,77 +274,119 @@ export function sonarrPolicyEvidenceFingerprint(item: RawQueueItem): string {
 	]);
 }
 
-export function sonarrSourceEvidenceFingerprint(
+export function arrPolicyEvidenceFingerprint(
+	item: RawQueueItem,
+	service: ArrParentService,
+): string {
+	if (service === "SONARR") return sonarrPolicyEvidenceFingerprint(item);
+	const descriptor = PARENT_DESCRIPTORS[service];
+	const parent = record(item[descriptor.objectField]);
+	const tags = Array.isArray(parent?.tags)
+		? parent.tags.map((tag) => tag).sort((a, b) => String(a).localeCompare(String(b)))
+		: parent?.tags;
+	return JSON.stringify([
+		item[descriptor.idField] ?? null,
+		parent?.id ?? null,
+		tags ?? null,
+		parent?.qualityProfileId ?? null,
+	]);
+}
+
+export function arrSourceEvidenceFingerprint(
 	siblings: RawQueueItem[],
 	targetDownloadKey: string | null,
 	tagLabels: ReadonlyMap<number, string> | null,
 	patterns: WhitelistPattern[],
+	service: ArrParentService = "SONARR",
 ): string | null {
 	if (!targetDownloadKey) return null;
 	if (siblings.length === 0) return null;
 	if (siblings.some((item) => queueDownloadKey(item) !== targetDownloadKey)) return null;
+	const descriptor = PARENT_DESCRIPTORS[service];
 	const includeLabels = hasActiveSonarrTagLabelWhitelist(patterns);
 	return JSON.stringify(
 		siblings.map((item) => {
-			const series = record(item.series);
+			const parent = record(item[descriptor.objectField]);
 			const labels =
-				includeLabels && Array.isArray(series?.tags) && tagLabels
-					? series.tags.map((id) => (isTagId(id) ? (tagLabels.get(id) ?? null) : null)).sort()
+				includeLabels && Array.isArray(parent?.tags) && tagLabels
+					? parent.tags.map((id) => (isTagId(id) ? (tagLabels.get(id) ?? null) : null)).sort()
 					: null;
 			return [
 				String(item.id ?? ""),
 				item.downloadId ?? null,
 				item.protocol ?? null,
 				item.downloadClientId ?? null,
-				sonarrPolicyEvidenceFingerprint(item),
+				arrPolicyEvidenceFingerprint(item, service),
 				labels,
 			];
 		}),
 	);
 }
 
+export function sonarrSourceEvidenceFingerprint(
+	siblings: RawQueueItem[],
+	targetDownloadKey: string | null,
+	tagLabels: ReadonlyMap<number, string> | null,
+	patterns: WhitelistPattern[],
+): string | null {
+	return arrSourceEvidenceFingerprint(siblings, targetDownloadKey, tagLabels, patterns, "SONARR");
+}
+
+export function arrItemWithParentFields(
+	item: RawQueueItem,
+	config: QueueCleanerConfig,
+	service: string,
+): RawQueueItem {
+	if (!isArrParentService(service)) return item;
+	const descriptor = PARENT_DESCRIPTORS[service];
+	const parent = record(item[descriptor.objectField]);
+	const requirements = filterRequirements(config);
+	return {
+		...item,
+		...(requirements.tags ? { tags: parent?.tags } : {}),
+		...(requirements.profile ? { qualityProfileId: parent?.qualityProfileId } : {}),
+	};
+}
+
 export function sonarrItemWithParentFields(
 	item: RawQueueItem,
 	config: QueueCleanerConfig,
 ): RawQueueItem {
-	const series = record(item.series);
-	const requirements = filterRequirements(config);
-	return {
-		...item,
-		...(requirements.tags ? { tags: series?.tags } : {}),
-		...(requirements.profile ? { qualityProfileId: series?.qualityProfileId } : {}),
-	};
+	return arrItemWithParentFields(item, config, "SONARR");
 }
 
 /**
- * Evaluate every current queue row tied to one Sonarr source. Missing policy
+ * Evaluate every current queue row tied to one ARR download source. Missing policy
  * evidence protects the source; one protected sibling protects the whole
  * source because queue deletion may remove the shared download.
  */
-export function evaluateSonarrSourcePolicy(
+export function evaluateArrSourcePolicy(
 	siblings: RawQueueItem[],
 	targetDownloadKey: string | null,
 	config: QueueCleanerConfig,
 	patterns: WhitelistPattern[],
 	now: Date,
 	tagLabels: ReadonlyMap<number, string> | null,
+	service: ArrParentService = "SONARR",
 ): SonarrSourcePolicyResult {
+	const descriptor = PARENT_DESCRIPTORS[service];
+	const isSonarr = service === "SONARR";
 	if (!targetDownloadKey) {
 		return {
 			status: "unavailable",
-			reason: "Sonarr download identity is unavailable; source retained.",
+			reason: `${descriptor.label} download identity is unavailable; source retained.`,
 		};
 	}
 	if (siblings.length === 0) {
 		return {
 			status: "unavailable",
-			reason: "Sonarr source membership is unavailable; source retained.",
+			reason: `${descriptor.label} source membership is unavailable; source retained.`,
 		};
 	}
 	if (siblings.some((item) => queueDownloadKey(item) !== targetDownloadKey)) {
 		return {
 			status: "unavailable",
-			reason: "Sonarr source membership changed; source retained.",
+			reason: `${descriptor.label} source membership changed; source retained.`,
 		};
 	}
 	const requirements = filterRequirements(config);
@@ -249,45 +396,45 @@ export function evaluateSonarrSourcePolicy(
 	if (requirements.invalid) {
 		return {
 			status: "unavailable",
-			reason: "Sonarr protective filter configuration is malformed; source retained.",
+			reason: `${descriptor.label} protective filter configuration is malformed; source retained.`,
 		};
 	}
 
 	for (const item of siblings) {
-		const seriesId = positiveId(item.seriesId);
-		const episodeId = positiveId(item.episodeId);
-		const series = record(item.series);
-		const episode = record(item.episode);
+		const parentId = positiveId(item[descriptor.idField]);
+		const parent = record(item[descriptor.objectField]);
 		if (
 			(needsTags || needsProfile || tagWhitelist) &&
-			(!series || !seriesId || series.id !== seriesId)
+			(!parent || !parentId || parent.id !== parentId)
 		) {
 			return {
 				status: "unavailable",
-				reason: "Sonarr parent series evidence is missing or mismatched; source retained.",
+				reason: `${descriptor.label} parent ${descriptor.entityName} evidence is missing or mismatched; source retained.`,
 			};
 		}
 		if (needsTags || tagWhitelist) {
-			if (!Array.isArray(series?.tags) || !series.tags.every(isTagId)) {
+			if (!Array.isArray(parent?.tags) || !parent.tags.every(isTagId)) {
 				return {
 					status: "unavailable",
-					reason: "Sonarr parent tag evidence is missing or malformed; source retained.",
+					reason: `${descriptor.label} parent tag evidence is missing or malformed; source retained.`,
 				};
 			}
 		}
-		if (needsProfile && !isProfileId(series?.qualityProfileId)) {
+		if (needsProfile && !isProfileId(parent?.qualityProfileId)) {
 			return {
 				status: "unavailable",
-				reason: "Sonarr parent quality profile evidence is missing or malformed; source retained.",
+				reason: `${descriptor.label} parent quality profile evidence is missing or malformed; source retained.`,
 			};
 		}
-		if (config.skipFutureEpisodes) {
+		if (isSonarr && config.skipFutureEpisodes) {
+			const episodeId = positiveId(item.episodeId);
+			const episode = record(item.episode);
 			if (
 				!episode ||
-				!seriesId ||
+				!parentId ||
 				!episodeId ||
 				episode.id !== episodeId ||
-				episode.seriesId !== seriesId ||
+				episode.seriesId !== parentId ||
 				!isValidSonarrUtcTimestamp(episode.airDateUtc) ||
 				!parseDate(episode.airDateUtc)
 			) {
@@ -307,8 +454,8 @@ export function evaluateSonarrSourcePolicy(
 		if (needsTags || needsProfile) {
 			const policyItem: RawQueueItem = {
 				...item,
-				...(needsTags ? { tags: series!.tags } : {}),
-				...(needsProfile ? { qualityProfileId: series!.qualityProfileId } : {}),
+				...(needsTags ? { tags: parent!.tags } : {}),
+				...(needsProfile ? { qualityProfileId: parent!.qualityProfileId } : {}),
 			};
 			if (
 				shouldSkipByTagFilter(policyItem, config) ||
@@ -317,8 +464,7 @@ export function evaluateSonarrSourcePolicy(
 				return {
 					status: "protected",
 					rule: "source_retained",
-					reason:
-						"A Sonarr sibling is protected by the active tag or profile filter; shared source retained.",
+					reason: `A ${descriptor.label} sibling is protected by the active tag or profile filter; shared source retained.`,
 				};
 			}
 		}
@@ -327,16 +473,16 @@ export function evaluateSonarrSourcePolicy(
 			if (!tagLabels) {
 				return {
 					status: "unavailable",
-					reason: "Sonarr tag-name evidence is unavailable; shared source retained.",
+					reason: `${descriptor.label} tag-name evidence is unavailable; shared source retained.`,
 				};
 			}
 			const labels: Array<{ label: string }> = [];
-			for (const id of series!.tags as number[]) {
+			for (const id of parent!.tags as number[]) {
 				const label = tagLabels.get(id);
 				if (!label) {
 					return {
 						status: "unavailable",
-						reason: "Sonarr tag-name evidence is incomplete or ambiguous; shared source retained.",
+						reason: `${descriptor.label} tag-name evidence is incomplete or ambiguous; shared source retained.`,
 					};
 				}
 				labels.push({ label });
@@ -349,13 +495,32 @@ export function evaluateSonarrSourcePolicy(
 				return {
 					status: "protected",
 					rule: "whitelisted",
-					reason: `A Sonarr sibling is whitelisted (${result.reason}); shared source retained.`,
+					reason: `A ${descriptor.label} sibling is whitelisted (${result.reason}); shared source retained.`,
 				};
 			}
 		}
 	}
 
 	return { status: "eligible" };
+}
+
+export function evaluateSonarrSourcePolicy(
+	siblings: RawQueueItem[],
+	targetDownloadKey: string | null,
+	config: QueueCleanerConfig,
+	patterns: WhitelistPattern[],
+	now: Date,
+	tagLabels: ReadonlyMap<number, string> | null,
+): SonarrSourcePolicyResult {
+	return evaluateArrSourcePolicy(
+		siblings,
+		targetDownloadKey,
+		config,
+		patterns,
+		now,
+		tagLabels,
+		"SONARR",
+	);
 }
 
 export function readSonarrTagLabels(value: unknown): ReadonlyMap<number, string> | null {

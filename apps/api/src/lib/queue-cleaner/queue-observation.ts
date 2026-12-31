@@ -5,8 +5,12 @@ import { type RawQueueItem, rawQueueItemSchema } from "./queue-item-utils.js";
 import { measureQueuePage } from "./queue-page-metrics.js";
 import { normalizeDownloadId } from "./qui-gate.js";
 import {
+	type ArrParentService,
+	type ArrQueueOptions,
+	arrPolicyEvidenceFingerprint,
+	arrServiceLabel,
+	isArrParentService,
 	type SonarrQueueOptions,
-	sonarrPolicyEvidenceFingerprint,
 } from "./sonarr-source-policy.js";
 
 const PAGE_SIZE = 1000;
@@ -51,12 +55,43 @@ function parseItem(value: unknown): ObservedQueueItem {
 export async function readCompleteQueue(
 	client: QueueCapableClient,
 	service: string,
-	sonarrOptions?: SonarrQueueOptions,
+	queueOptions?: ArrQueueOptions,
 ): Promise<ObservedQueueItem[]> {
 	const records: ObservedQueueItem[] = [];
-	await readWitnessedQueue(client, service, (item) => records.push(item), sonarrOptions);
+	await readWitnessedQueue(client, service, (item) => records.push(item), queueOptions);
 	records.sort((left, right) => left.id - right.id);
 	return records;
+}
+
+/** Witness the full ARR queue while retaining only one candidate's source rows. */
+export async function readArrSourceQueue(
+	client: QueueCapableClient,
+	service: ArrParentService,
+	targetId: number,
+	targetDownloadKey: string | null,
+	queueOptions: ArrQueueOptions,
+): Promise<SonarrSourceQueueObservation | undefined> {
+	if (!Number.isSafeInteger(targetId) || targetId <= 0 || !targetDownloadKey) {
+		throw new QueueObservationError(
+			"source-identity-unavailable",
+			`${arrServiceLabel(service)} source identity is unavailable; cleanup deferred.`,
+		);
+	}
+	let target: ObservedQueueItem | undefined;
+	const siblings: ObservedQueueItem[] = [];
+	await readWitnessedQueue(
+		client,
+		service,
+		(item) => {
+			if (queueDownloadKey(item) !== targetDownloadKey) return;
+			siblings.push(item);
+			if (item.id === targetId) target = item;
+		},
+		queueOptions,
+	);
+	if (!target) return undefined;
+	siblings.sort((left, right) => left.id - right.id);
+	return { target, siblings };
 }
 
 /** Witness the full Sonarr queue while retaining only one candidate's source rows. */
@@ -66,43 +101,23 @@ export async function readSonarrSourceQueue(
 	targetDownloadKey: string | null,
 	sonarrOptions: SonarrQueueOptions,
 ): Promise<SonarrSourceQueueObservation | undefined> {
-	if (!Number.isSafeInteger(targetId) || targetId <= 0 || !targetDownloadKey) {
-		throw new QueueObservationError(
-			"source-identity-unavailable",
-			"Sonarr source identity is unavailable; cleanup deferred.",
-		);
-	}
-	let target: ObservedQueueItem | undefined;
-	const siblings: ObservedQueueItem[] = [];
-	await readWitnessedQueue(
-		client,
-		"SONARR",
-		(item) => {
-			if (queueDownloadKey(item) !== targetDownloadKey) return;
-			siblings.push(item);
-			if (item.id === targetId) target = item;
-		},
-		sonarrOptions,
-	);
-	if (!target) return undefined;
-	siblings.sort((left, right) => left.id - right.id);
-	return { target, siblings };
+	return readArrSourceQueue(client, "SONARR", targetId, targetDownloadKey, sonarrOptions);
 }
 
 async function readWitnessedQueue(
 	client: QueueCapableClient,
 	service: string,
 	collect: (item: ObservedQueueItem) => void,
-	sonarrOptions?: SonarrQueueOptions,
+	queueOptions?: ArrQueueOptions,
 ): Promise<void> {
 	const firstIdentities = new Map<number, string | null>();
 	await visitQueuePass(
 		client,
 		service,
 		(item) => {
-			firstIdentities.set(item.id, observationFingerprint(item, service, sonarrOptions));
+			firstIdentities.set(item.id, observationFingerprint(item, service, queueOptions));
 		},
-		sonarrOptions,
+		queueOptions,
 	);
 	let secondCount = 0;
 	let changed = false;
@@ -113,13 +128,13 @@ async function readWitnessedQueue(
 		service,
 		(item) => {
 			secondCount++;
-			const fingerprint = observationFingerprint(item, service, sonarrOptions);
+			const fingerprint = observationFingerprint(item, service, queueOptions);
 			if (!firstIdentities.has(item.id) || firstIdentities.get(item.id) !== fingerprint) {
 				changed = true;
 			}
 			collect(item);
 		},
-		sonarrOptions,
+		queueOptions,
 	);
 	if (changed || secondCount !== firstIdentities.size)
 		throw new QueueObservationError(
@@ -132,7 +147,7 @@ async function visitQueuePass(
 	client: QueueCapableClient,
 	service: string,
 	visit: (item: ObservedQueueItem) => void,
-	sonarrOptions?: SonarrQueueOptions,
+	queueOptions?: ArrQueueOptions,
 ): Promise<void> {
 	const ids = new Set<number>();
 	let expectedTotal: number | undefined;
@@ -143,8 +158,8 @@ async function visitQueuePass(
 			pageSize: PAGE_SIZE,
 			sortKey: "id",
 			sortDirection: "ascending",
-			...(service === "SONARR" ? sonarrOptions : {}),
 			...(service === "RADARR" ? { includeUnknownMovieItems: true } : {}),
+			...queueOptions,
 		} as const;
 		const raw = await measureQueuePage<unknown>(() => client.queue.get(options));
 		if (!raw || typeof raw !== "object")
@@ -209,12 +224,12 @@ async function visitQueuePass(
 function observationFingerprint(
 	item: RawQueueItem,
 	service: string,
-	sonarrOptions?: SonarrQueueOptions,
+	queueOptions?: ArrQueueOptions,
 ): string | null {
 	const identity = queueItemFingerprint(item);
 	if (identity === null) return null;
-	return service === "SONARR" && sonarrOptions
-		? `${identity}:${sonarrPolicyEvidenceFingerprint(item)}`
+	return queueOptions && isArrParentService(service)
+		? `${identity}:${arrPolicyEvidenceFingerprint(item, service)}`
 		: identity;
 }
 
