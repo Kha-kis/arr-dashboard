@@ -994,7 +994,10 @@ revision admits Sonarr `4.0` and `5.0.0` builds (from `3041` for `5.0.0`)
 to discovery. Other versions stop after one charged system-status read.
 A missing, malformed or changing version prevents submission.
 
-ARR prefers a season search for a finished, wholly wanted standard season.
+When ARR first checks a series, it prefers finished, wholly wanted standard
+seasons. Each run checks up to four candidates for prior searches. On later
+visits to the series, ARR resumes from the saved position and considers
+seasons and individual episodes together.
 For an anime series or a partly filed standard season it can search one
 monitored, aired episode when both Wanted and the full inventory confirm
 the same episode has no file. A withheld season search never turns into

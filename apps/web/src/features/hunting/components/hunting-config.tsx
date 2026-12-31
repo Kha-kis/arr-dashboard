@@ -343,7 +343,7 @@ const InstanceConfigCard = ({
 	const [draft, setDraft] = useState<HuntConfigFormState | null>(null);
 	const formState = draft ?? savedState;
 	const hasChanges = !hasSameSettings(formState, savedState);
-	const useWholeSeasonMissing =
+	const useGuardedSonarrMissing =
 		config.service === "sonarr" &&
 		status !== undefined &&
 		!searchesPaused &&
@@ -457,10 +457,11 @@ const InstanceConfigCard = ({
 					onToggle={(checked) => setFormState((prev) => ({ ...prev, huntMissingEnabled: checked }))}
 				>
 					<div className="grid grid-cols-2 gap-4">
-						{useWholeSeasonMissing ? (
+						{useGuardedSonarrMissing ? (
 							<p className="text-sm text-muted-foreground">
-								Only complete wanted standard seasons qualify. ARR offers at most one season search
-								per hunt. Mixed, partly filed, and uncertain seasons stay protected.
+								ARR offers at most one search per hunt. Only complete wanted standard seasons
+								qualify for a whole-season search. For anime or partly filed standard seasons, ARR
+								can search for one verified missing episode.
 							</p>
 						) : (
 							<ConfigInput
@@ -534,7 +535,7 @@ const InstanceConfigCard = ({
 				</ConfigSection>
 
 				{/* Season Pack Preference - Sonarr Only */}
-				{config.service === "sonarr" && !useWholeSeasonMissing && (
+				{config.service === "sonarr" && !useGuardedSonarrMissing && (
 					<ToggleRow
 						label="Prefer Season Packs"
 						description="Always search for full seasons to catch season pack releases, even when only 1-2 episodes are missing"

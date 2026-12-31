@@ -424,16 +424,18 @@ export async function executeScopedSonarrMissing(
 						(option) => option.position > position.after && option.position <= position.through,
 					)
 				: -1;
-			const rotated =
-				continuation > 0
-					? [...targets.slice(continuation), ...targets.slice(0, continuation)]
-					: targets;
-			// Keep the existing rotation within each class. A partial season
-			// with a lower episode ID must not displace a whole season.
-			const ordered = [
-				...rotated.filter((target) => target.episodeId === undefined),
-				...rotated.filter((target) => target.episodeId !== undefined),
-			];
+			// Prefer whole seasons on first selection. After that, rotate all
+			// candidates together, including on wrap. Reapplying the preference
+			// would let four held seasons consume every inspection indefinitely.
+			let ordered = targets;
+			if (!position) {
+				ordered = [
+					...targets.filter((target) => target.episodeId === undefined),
+					...targets.filter((target) => target.episodeId !== undefined),
+				];
+			} else if (continuation > 0) {
+				ordered = [...targets.slice(continuation), ...targets.slice(0, continuation)];
+			}
 			let lastInspected: SonarrMissingTarget | undefined;
 			let target: SonarrMissingTarget | undefined;
 			for (const option of ordered.slice(0, MAX_CANDIDATE_CHECKS)) {

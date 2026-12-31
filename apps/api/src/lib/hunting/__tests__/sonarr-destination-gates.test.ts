@@ -23,6 +23,7 @@ import {
 	assertSearchGrabConnectionMutation,
 	withSearchGrabConnectionTransaction,
 } from "../../search/grab-connection-guard.js";
+import { huntSonarrBlockingClaims } from "../hunt-dispatch-target.js";
 import { writeHuntRestoreHold } from "../hunt-restore-hold.js";
 import {
 	markSonarrMissingOffer,
@@ -63,7 +64,8 @@ describe("Sonarr Missing destination authority", () => {
 	let seriesType: "standard" | "anime" | "daily";
 	let filedSibling: boolean;
 	let firstSeason: number;
-	let wholeSibling: boolean;
+	let firstId: number | undefined;
+	let wholeSeasonIds: number[];
 	let changedFile: boolean;
 	let inventoryReads: number;
 	let version: string;
@@ -108,7 +110,7 @@ describe("Sonarr Missing destination authority", () => {
 		const { pathname, searchParams } = new URL(path, "https://fixture.invalid");
 		const seriesId = instance.id === "tv" || collide ? 1 : 2;
 		const episode = {
-			id: seriesId * 10,
+			id: firstId ?? seriesId * 10,
 			seriesId,
 			seasonNumber: firstSeason,
 			episodeNumber: 1,
@@ -117,9 +119,12 @@ describe("Sonarr Missing destination authority", () => {
 			hasFile: false,
 			episodeFileId: 0,
 		};
-		const missing = wholeSibling
-			? [episode, { ...episode, id: episode.id + 2, seasonNumber: 2 }]
-			: [episode];
+		const whole = wholeSeasonIds.map((id, index) => ({
+			...episode,
+			id,
+			seasonNumber: firstSeason + index + 1,
+		}));
+		const missing = [episode, ...whole];
 		if (options.method === "POST") {
 			posts.push(instance.id);
 			commands.push({ path, body: options.body });
@@ -127,7 +132,7 @@ describe("Sonarr Missing destination authority", () => {
 			if (malformed === "receipt") return Response.json({ id: 41 }, { status: 201 });
 			return Response.json(
 				{
-					id: 40 + seriesId,
+					id: 40 + posts.length,
 					name: (options.body as { name: string }).name,
 					status: "queued",
 					body: options.body,
@@ -184,15 +189,11 @@ describe("Sonarr Missing destination authority", () => {
 								? { episodeCount: 2, totalEpisodeCount: 2, episodeFileCount: 1 }
 								: { episodeCount: 1, totalEpisodeCount: 1, episodeFileCount: 0 },
 						},
-						...(wholeSibling
-							? [
-									{
-										seasonNumber: 2,
-										monitored: true,
-										statistics: { episodeCount: 1, totalEpisodeCount: 1, episodeFileCount: 0 },
-									},
-								]
-							: []),
+						...whole.map(({ seasonNumber }) => ({
+							seasonNumber,
+							monitored: true,
+							statistics: { episodeCount: 1, totalEpisodeCount: 1, episodeFileCount: 0 },
+						})),
 					],
 				});
 			case `/api/${api}/episode`:
@@ -271,7 +272,8 @@ describe("Sonarr Missing destination authority", () => {
 		seriesType = "standard";
 		filedSibling = false;
 		firstSeason = 1;
-		wholeSibling = false;
+		firstId = undefined;
+		wholeSeasonIds = [];
 		changedFile = false;
 		inventoryReads = 0;
 		version = "5.0.0.3190";
@@ -1035,12 +1037,160 @@ describe("Sonarr Missing destination authority", () => {
 	it("prefers a verified whole season over a lower-ID partial season in the same series", async () => {
 		await enrollBoth();
 		filedSibling = true;
-		wholeSibling = true;
+		wholeSeasonIds = [12];
 		await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
 		expect(commands).toEqual([
 			{ path: "/api/v3/command", body: { name: "SeasonSearch", seriesId: 1, seasonNumber: 2 } },
 		]);
 	});
+
+	it("does not offer a fallback episode when the selected whole season fails its queue check", async () => {
+		await enrollBoth();
+		filedSibling = true;
+		wholeSeasonIds = [12];
+		queue = [
+			{
+				id: 901,
+				status: "delay",
+				seriesId: 1,
+				seasonNumber: 2,
+				episodeId: 12,
+				episode: { id: 12, seriesId: 1, seasonNumber: 2 },
+			},
+		];
+		const result = await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		expect(result.message).toContain("conflicting queue");
+		expect(posts).toEqual([]);
+		expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+			{ phase: "PROVEN_NOT_OFFERED", target: "SEASON", seasonNumber: 2 },
+		]);
+		expect((await getControls())[0]).toMatchObject({ reservedReads: 20, reservedOffers: 1 });
+	});
+
+	it.each([
+		{ ids: [20, 30, 40], reported: "5.0.0.3190" },
+		{ ids: [20, 30, 40, 50], reported: "5.0.0.3190" },
+		{ ids: [2, 4, 6, 8], reported: "5.0.0.3190" },
+		{ ids: [2, 4, 6, 8], reported: "4.0.20.3014" },
+		{ ids: [20, 30, 40, 50], reported: "4.0.20.3014" },
+	])(
+		"reaches a distinct eligible episode after held whole seasons $ids on $reported",
+		async ({ ids, reported }) => {
+			await enrollBoth();
+			version = reported;
+			collide = true;
+			// Earn an actual peer receipt for each episode. No prior season or
+			// unresolved work may hold the separate, partly filed first season.
+			seriesType = "anime";
+			for (const [index, id] of ids.entries()) {
+				firstSeason = index + 2;
+				firstId = id;
+				await executeScopedSonarrMissing(app, { id: "anime", userId: owner }, "manual");
+				expect(commands[index]).toMatchObject({
+					body: { name: "EpisodeSearch", episodeIds: [id] },
+				});
+				vi.advanceTimersByTime(hour + 1);
+			}
+			const peer = () =>
+				db.huntDispatchClaim.findMany({
+					where: { instanceId: "anime" },
+					orderBy: { seasonNumber: "asc" },
+				});
+			const previous = await peer();
+			expect(previous).toMatchObject(
+				ids.map((episodeId, index) => ({
+					episodeId,
+					providerCommandId: 41 + index,
+					seasonNumber: index + 2,
+					phase: "ACKNOWLEDGED",
+					target: "EPISODE",
+				})),
+			);
+			const priorBudget = (await getControls())[1];
+			firstSeason = 1;
+			firstId = 10;
+			filedSibling = true;
+			wholeSeasonIds = ids;
+			seriesType = "standard";
+			const tv = { id: "tv", userId: owner };
+			const cursor = () =>
+				db.huntDispatchCursor.findFirstOrThrow({
+					where: { instanceId: "tv", scope: "SERIES", seriesId: 1 },
+				});
+			let checks = 0;
+			async function reopen() {
+				await db.$disconnect();
+				db = createTestPrismaClient(join(directory, "fixture.db"), {
+					onQuery: (sql) => {
+						// Count candidate lookups separately from the locked reservation.
+						if (/^SELECT .*reservedAtMs.* FROM .*HuntDispatchClaim/.test(sql)) checks++;
+					},
+				});
+				app.prisma = db;
+			}
+			await reopen();
+			const initial = await executeScopedSonarrMissing(app, tv, "manual");
+			expect(checks).toBe(4);
+			const throughId = Math.max(...ids, 10);
+			const heldReads = version.startsWith("4.") ? 8 : 12;
+			if (ids.length === 4) {
+				expect(initial.message).toContain("prior claims");
+				expect(posts).toEqual(ids.map(() => "anime"));
+				expect((await getControls())[0]).toMatchObject({
+					reservedReads: heldReads,
+					reservedOffers: 0,
+				});
+				const saved = await cursor();
+				expect(saved).toMatchObject({ afterId: ids[3], throughId });
+				// Check the real overlap predicate independently before resuming.
+				const witness = await readSonarrMissingDispatchWitness(db, owner, tv.id);
+				if (!witness) throw new Error("Missing TV witness");
+				expect(await db.huntSearchHistory.count()).toBe(0);
+				expect(
+					await db.huntDispatchClaim.count({
+						where: huntSonarrBlockingClaims(
+							{ target: "EPISODE", seriesId: 1, seasonNumber: 1, episodeId: 10 },
+							BigInt(Date.now()),
+							witness.researchAfterDays,
+							{
+								ownerId: owner,
+								instanceId: tv.id,
+								connectionWitness: witness.connectionWitness,
+								incarnation: saved.incarnation,
+							},
+						),
+					}),
+				).toBe(0);
+				await reopen();
+				vi.resetModules();
+				const restarted = await import("../sonarr-missing-run.js");
+				expect(await cursor()).toEqual(saved);
+				checks = 0;
+				await restarted.executeScopedSonarrMissing(app, tv, "manual");
+				expect(posts).toEqual([...ids.map(() => "anime"), "tv"]);
+				expect(checks).toBe(1);
+			}
+			expect(commands.slice(ids.length)).toEqual([
+				{ path: "/api/v3/command", body: { name: "EpisodeSearch", episodeIds: [10] } },
+			]);
+			expect(await db.huntDispatchClaim.findMany({ where: { instanceId: "tv" } })).toMatchObject([
+				{ phase: "ACKNOWLEDGED", target: "EPISODE", seasonNumber: 1, episodeId: 10 },
+			]);
+			expect(await cursor()).toMatchObject({ afterId: 10, throughId });
+			expect((await getControls())[0]).toMatchObject({
+				reservedReads: (ids.length === 4 ? heldReads : 0) + heldReads + 8,
+				reservedOffers: 1,
+			});
+			// Wrap back to the first whole season without replaying the singleton.
+			checks = 0;
+			await executeScopedSonarrMissing(app, tv, "manual");
+			expect(checks).toBe(4);
+			expect((await cursor()).afterId).toBe(ids.length === 4 ? ids[3] : 10);
+			expect(posts.filter((id) => id === "tv")).toEqual(["tv"]);
+			expect(await peer()).toEqual(previous);
+			expect((await getControls())[1]).toEqual(priorBudget);
+		},
+	);
 
 	it.each(["peer", "never", "expired", "legacy"])(
 		"protects regrouped episodes after a prior season (%s)",
