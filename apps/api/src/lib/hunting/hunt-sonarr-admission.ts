@@ -440,7 +440,9 @@ async function retireNoSendClaim(
 	prisma: HuntAdmissionDatabase,
 	runtime: RestoreRuntime,
 	request: SonarrRunAuthority,
-	where: Prisma.HuntDispatchClaimWhereInput,
+	where:
+		| Prisma.HuntDispatchClaimWhereInput
+		| ((tx: Prisma.TransactionClient) => Promise<Prisma.HuntDispatchClaimWhereInput>),
 	deadline: number,
 	eligibleAfterMs?: bigint,
 ) {
@@ -450,6 +452,7 @@ async function retireNoSendClaim(
 		await prisma.$transaction(async (tx) => {
 			await lockSonarrHuntParent(tx, request, deadline);
 			const binding = await readSonarrMissingConnection(tx, request.ownerId, request.instanceId);
+			const exactClaim = typeof where === "function" ? await where(tx) : where;
 			if (
 				binding?.connectionWitness !== request.connectionWitness ||
 				!open ||
@@ -460,7 +463,7 @@ async function retireNoSendClaim(
 			assertRestoreRuntimeTicket(runtime);
 			remainingMs(deadline);
 			const retired = await tx.huntDispatchClaim.updateMany({
-				where,
+				where: exactClaim,
 				data: { phase: "PROVEN_NOT_OFFERED" },
 			});
 			if (retired.count !== 1) throw new Error("Hunting claim changed");
@@ -477,6 +480,24 @@ async function retireNoSendClaim(
 	}
 }
 
+// Callers already hold the installation root. Never derive the original
+// claim's authority from the peer that happened to encounter it.
+async function readPreparationBinding(
+	tx: Prisma.TransactionClient,
+	ownerId: string,
+	instanceId: string,
+	destination: string,
+) {
+	const current = await readSonarrMissingConnection(tx, ownerId, instanceId);
+	if (!current) return null;
+	const binding = { ownerId, instanceId, connectionWitness: current.connectionWitness };
+	const ledger = await readSonarrControls(tx, { ...binding, destination });
+	if ("reason" in ledger || ledger.row?.state !== "ACTIVE" || ledger.row.protocolVersion === 1)
+		return null;
+	const { incarnation, authorityEpoch, protocolVersion } = ledger.row;
+	return { protocolVersion, identity: { ...binding, incarnation, authorityEpoch } };
+}
+
 // A season can disappear from Wanted before the next run. The connection
 // writer already holds the root and service locks in its Restore-admitted
 // transaction. Settle only exact, expired preparations with no receipt.
@@ -490,23 +511,18 @@ export async function retireSonarrPreparationsForConnectionChange(
 	const runtime = await tx.restoreRuntimeControl.findUnique({ where: { id: 1 } });
 	if (runtime?.phase !== "running" || !runtime.destinationInstallationId || !runtime.runtimeEpoch)
 		return false;
-	const current = await readSonarrMissingConnection(tx, ownerId, instanceId);
-	if (!current) return false;
-	const binding = { ownerId, instanceId, connectionWitness: current.connectionWitness };
-	const ledger = await readSonarrControls(tx, {
-		...binding,
-		destination: runtime.destinationInstallationId,
-	});
-	if ("reason" in ledger || ledger.row?.state !== "ACTIVE" || ledger.row.protocolVersion === 1)
-		return false;
-	const { incarnation, authorityEpoch } = ledger.row;
+	const binding = await readPreparationBinding(
+		tx,
+		ownerId,
+		instanceId,
+		runtime.destinationInstallationId,
+	);
+	if (!binding) return false;
 	// A different epoch, a missing binding or any send evidence must stay
 	// held. The caller rechecks *all* unresolved rows before allowing commit.
 	const retired = await tx.huntDispatchClaim.updateMany({
 		where: {
-			...binding,
-			incarnation,
-			authorityEpoch,
+			...binding.identity,
 			provider: "SONARR",
 			reservedAtMs: { gt: 0n, lt: now - ABANDONED_PREPARATION_AGE_MS },
 			...preparedWithoutReceipt,
@@ -521,31 +537,36 @@ export async function retireAbandonedSonarrPreparation(
 	prisma: HuntAdmissionDatabase,
 	runtime: RestoreRuntime,
 	request: SonarrRunAuthority,
-	claim: Readonly<{ operationId: string; reservedAtMs: bigint }>,
+	claim: Readonly<{ operationId: string; instanceId: string; reservedAtMs: bigint }>,
 ) {
-	const nowMs = BigInt(Date.now());
-	if (claim.reservedAtMs <= 0n || claim.reservedAtMs + ABANDONED_PREPARATION_AGE_MS >= nowMs) {
-		return false;
-	}
+	const { operationId, instanceId, reservedAtMs } = claim;
+	const eligibleAfterMs = reservedAtMs + ABANDONED_PREPARATION_AGE_MS;
+	if (reservedAtMs <= 0n || eligibleAfterMs >= BigInt(Date.now())) return false;
 	// A surviving worker can advance PREPARED only under this parent lock.
 	// Exactly one of marking or retirement can win, even on a wall-clock step.
+	const exact = {
+		operationId,
+		reservedAtMs,
+		provider: "SONARR",
+		...preparedWithoutReceipt,
+	} as const;
+	const { ownerId, incarnation, authorityEpoch, connectionWitness } = request;
 	return await retireNoSendClaim(
 		prisma,
 		runtime,
 		request,
-		{
-			operationId: claim.operationId,
-			incarnation: request.incarnation,
-			authorityEpoch: request.authorityEpoch,
-			provider: "SONARR",
-			ownerId: request.ownerId,
-			instanceId: request.instanceId,
-			connectionWitness: request.connectionWitness,
-			reservedAtMs: claim.reservedAtMs,
-			...preparedWithoutReceipt,
+		async (tx) => {
+			if (instanceId === request.instanceId)
+				return { ...exact, ownerId, instanceId, incarnation, authorityEpoch, connectionWitness };
+			// A vanished season may never be nominated by its original slot again.
+			// Recheck the original slot without changing its binding or spend.
+			if (request.controlId === undefined) throw new Error("Missing multi-slot authority");
+			const original = await readPreparationBinding(tx, ownerId, instanceId, incarnation);
+			if (original?.protocolVersion !== 3) throw new Error("Missing original Sonarr authority");
+			return { ...exact, ...original.identity };
 		},
 		Math.min(entryDeadline(request), performance.now() + NO_SEND_CLEANUP_MS),
-		claim.reservedAtMs + ABANDONED_PREPARATION_AGE_MS,
+		eligibleAfterMs,
 	);
 }
 

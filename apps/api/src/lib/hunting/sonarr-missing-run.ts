@@ -456,7 +456,7 @@ export async function executeScopedSonarrMissing(
 						authority,
 						candidate.episodeIds,
 					),
-					select: { operationId: true, phase: true, reservedAtMs: true },
+					select: { operationId: true, instanceId: true, phase: true, reservedAtMs: true },
 				});
 				if (
 					claim &&

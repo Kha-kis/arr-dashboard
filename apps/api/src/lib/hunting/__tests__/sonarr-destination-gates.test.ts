@@ -53,6 +53,7 @@ describe("Sonarr Missing destination authority", () => {
 	let request: ReturnType<typeof createInjectAuthenticated>;
 	let posts: string[];
 	let reads: string[];
+	let emptyWanted: boolean;
 	let loseReply: boolean;
 	let collide: boolean;
 	let seriesType: "standard" | "anime";
@@ -121,6 +122,8 @@ describe("Sonarr Missing destination authority", () => {
 					version: statusReads === changeVersionAt ? "5.0.0.3119" : version,
 				});
 			case "/api/v5/wanted/missing":
+				if (emptyWanted)
+					return Response.json({ page: 1, pageSize: 500, totalRecords: 0, records: [] });
 				if (malformed === "wanted")
 					return Response.json({ page: 1, pageSize: 500, totalRecords: 2, records: [episode] });
 				return Response.json({ page: 1, pageSize: 500, totalRecords: 1, records: [episode] });
@@ -189,6 +192,7 @@ describe("Sonarr Missing destination authority", () => {
 		await scheduler.initialize(app);
 		posts = [];
 		reads = [];
+		emptyWanted = false;
 		loseReply = false;
 		collide = false;
 		seriesType = "standard";
@@ -351,39 +355,140 @@ describe("Sonarr Missing destination authority", () => {
 		expect(posts).toEqual([]);
 	});
 
+	async function reservePreparation(instanceId: string) {
+		await db.restoreRuntimeControl.create({
+			data: {
+				id: 1,
+				phase: "running",
+				runtimeEpoch: "fixture",
+				destinationInstallationId: "installation",
+			},
+		});
+		await enrollBoth();
+		for (const id of ["tv", "anime"]) expect(await prepare(id)).toEqual({ used: 0 });
+
+		const expected = await db.serviceInstance.findUniqueOrThrow({ where: { id: instanceId } });
+		const witness = await readSonarrMissingDispatchWitness(db, owner, instanceId);
+		const peer = (await getControls()).find((row) => row.boundInstanceId === instanceId);
+		if (!witness || !peer) throw new Error("Missing peer authority");
+		const authority = {
+			controlId: peer.id,
+			incarnation: peer.incarnation,
+			authorityEpoch: peer.authorityEpoch,
+			ownerId: owner,
+			instanceId,
+			origin: "manual" as const,
+			connectionWitness: witness.connectionWitness,
+			policyWitness: witness.policyWitness,
+			operationDeadline: performance.now() + 15_000,
+		};
+		const seriesId = instanceId === "anime" ? 2 : 1;
+		const reservation = await reserveSonarrMissingOffer(db, {
+			...authority,
+			target: { seriesId, seasonNumber: 1, episodeIds: [seriesId * 10] },
+		});
+
+		return { expected, reservation };
+	}
+
+	it.each(["anime", "tv"])(
+		"rechecks the original %s preparation when its series vanishes and a peer can run",
+		async (instanceId) => {
+			const { reservation } = await reservePreparation(instanceId);
+			const original = await db.huntDispatchClaim.findFirstOrThrow();
+			const peer = instanceId === "anime" ? "tv" : "anime";
+			// The peer's current epoch cannot authorize retirement of the original claim.
+			await db.huntDispatchControl.updateMany({
+				where: { boundInstanceId: peer },
+				data: { authorityEpoch: { increment: 1n } },
+			});
+			const run = (id: string) => executeScopedSonarrMissing(app, { id, userId: owner }, "manual");
+			// Age only the wall clock. The original worker must still lose the
+			// PREPARED transition even while its monotonic deadline is open.
+			vi.setSystemTime(Date.now() + 60_000);
+			expect((await run(peer)).message).toContain("remain held");
+			expect(posts).toEqual([]);
+			expect(await db.huntDispatchClaim.findMany()).toEqual([original]);
+			vi.advanceTimersByTime(1);
+			emptyWanted = true;
+			expect((await run(instanceId)).message).toContain("No Sonarr Missing series");
+			emptyWanted = false;
+			const charged = (await getControls()).find((row) => row.boundInstanceId === instanceId);
+			expect(charged).toMatchObject({ reservedReads: 5, reservedOffers: 1 });
+			expect(posts).toEqual([]);
+			await run(peer);
+			expect(posts).toEqual([peer]);
+			expect((await getControls()).find((row) => row.boundInstanceId === peer)).toMatchObject({
+				authorityEpoch: original.authorityEpoch + 1n,
+				reservedReads: 32,
+				reservedOffers: 1,
+			});
+			await expect(markSonarrMissingOffer(db, reservation, app.restoreRuntime)).rejects.toThrow(
+				"reservation changed",
+			);
+			expect((await getControls()).find((row) => row.boundInstanceId === instanceId)).toEqual(
+				charged,
+			);
+			expect(await db.huntDispatchClaim.findMany({ where: { instanceId } })).toEqual([
+				{ ...original, phase: "PROVEN_NOT_OFFERED" },
+			]);
+			expect(await db.huntDispatchClaim.findMany({ where: { instanceId: peer } })).toMatchObject([
+				{ phase: "ACKNOWLEDGED" },
+			]);
+		},
+	);
+
+	it.each([
+		"deleted",
+		"retargeted",
+		"epoch",
+		"incarnation",
+		"partial receipt",
+		"marked",
+		"owner",
+		"inactive",
+		"disabled",
+		"Restore",
+	] as const)("does not borrow authority to clear a peer's %s preparation", async (state) => {
+		const instanceId = "anime";
+		const { reservation } = await reservePreparation(instanceId);
+		const where = { operationId: reservation.operationId };
+		if (state === "deleted") await db.serviceInstance.delete({ where: { id: instanceId } });
+		if (state === "retargeted")
+			await db.serviceInstance.update({
+				where: { id: instanceId },
+				data: { baseUrl: "https://replacement.invalid" },
+			});
+		if (state === "epoch")
+			await db.huntDispatchClaim.update({ where, data: { authorityEpoch: { increment: 1n } } });
+		if (state === "incarnation")
+			await db.huntDispatchClaim.update({ where, data: { incarnation: "other" } });
+		if (state === "partial receipt")
+			await db.huntDispatchClaim.update({ where, data: { providerCommandId: 42 } });
+		if (state === "marked") await markSonarrMissingOffer(db, reservation, app.restoreRuntime);
+		if (state === "owner") await db.huntDispatchClaim.update({ where, data: { ownerId: "other" } });
+		if (state === "disabled")
+			await db.serviceInstance.update({ where: { id: instanceId }, data: { enabled: false } });
+		if (state === "inactive")
+			await db.huntDispatchControl.update({ where: { id: 2 }, data: { state: "HELD" } });
+		if (state === "Restore")
+			await db.$transaction((tx) => writeHuntRestoreHold(tx, "installation", "restore"));
+		const before = await db.huntDispatchClaim.findMany();
+		const charged = (await getControls())[1];
+		vi.advanceTimersByTime(60_001);
+		const peer = await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+		if (state !== "Restore") expect(peer.message).toContain("remain held");
+		else expect(reads).toEqual([]);
+		expect(posts).toEqual([]);
+		expect(await db.huntDispatchClaim.findMany()).toEqual(before);
+		expect((await getControls())[1]).toEqual(charged);
+	});
+
 	it.each(["delete", "retarget", "marked", "partial receipt", "Restore", "mixed"] as const)(
 		"settles only an abandoned preparation on a connection move (%s)",
 		async (action) => {
-			await db.restoreRuntimeControl.create({
-				data: {
-					id: 1,
-					phase: "running",
-					runtimeEpoch: "fixture",
-					destinationInstallationId: "installation",
-				},
-			});
-			await enrollBoth();
-			for (const id of ["tv", "anime"]) expect(await prepare(id)).toEqual({ used: 0 });
 			const instanceId = "anime";
-			const expected = await db.serviceInstance.findUniqueOrThrow({ where: { id: instanceId } });
-			const witness = await readSonarrMissingDispatchWitness(db, owner, instanceId);
-			const peer = (await getControls())[1];
-			if (!witness || !peer) throw new Error("Missing peer authority");
-			const authority = {
-				controlId: peer.id,
-				incarnation: peer.incarnation,
-				authorityEpoch: peer.authorityEpoch,
-				ownerId: owner,
-				instanceId,
-				origin: "manual" as const,
-				connectionWitness: witness.connectionWitness,
-				policyWitness: witness.policyWitness,
-				operationDeadline: performance.now() + 15_000,
-			};
-			const reservation = await reserveSonarrMissingOffer(db, {
-				...authority,
-				target: { seriesId: 2, seasonNumber: 1, episodeIds: [20] },
-			});
+			const { expected, reservation } = await reservePreparation(instanceId);
 			if (action === "marked") await markSonarrMissingOffer(db, reservation, app.restoreRuntime);
 			if (action === "Restore")
 				await db.$transaction((tx) => writeHuntRestoreHold(tx, "installation", "restore"));

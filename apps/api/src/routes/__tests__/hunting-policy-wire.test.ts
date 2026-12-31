@@ -300,7 +300,7 @@ describe("Hunting policy-to-wire ordering", () => {
 						origin: "manual",
 						operationDeadline: performance.now() + 8000,
 					},
-					{ operationId: old.operationId, reservedAtMs },
+					{ operationId: old.operationId, instanceId: fixtureInstance, reservedAtMs },
 				);
 
 			if (order === "retire-first") {
