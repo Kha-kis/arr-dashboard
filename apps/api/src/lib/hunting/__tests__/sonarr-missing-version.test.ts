@@ -46,7 +46,11 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 
 	it.each([
 		...[
-			"4.0.19.2979",
+			"4.1.19.2979",
+			"4.0.021.3014",
+			"4.0.20.3014-rc",
+			"4.0.20.0",
+			"4.0.20.2147483648",
 			"5.0.0.3040",
 			"5.1.0.3250",
 			"6.0.0.3250",
@@ -58,7 +62,7 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 			name: `an unsupported build ${version}`,
 			response: () => Response.json({ appName: "Sonarr", version }),
 			message:
-				"Sonarr Missing requires a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
+				"Sonarr Missing requires Sonarr 4.0 or a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
 			reads: 1,
 		})),
 		{

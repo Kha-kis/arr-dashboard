@@ -62,6 +62,35 @@ function reader(
 }
 
 describe("bounded authoritative Sonarr season inventory", () => {
+	it("uses repeated v3 inventory with verified files on stable Sonarr 4", async () => {
+		const records = [
+			episode(101, 1, 1),
+			episode(102, 1, 2),
+			episode(201, 2, 1),
+			episode(202, 2, 2),
+		].map((row) => ({ ...row, episodeFileId: 0 }));
+		const fixture = reader(series, records, "4.0.20.3014");
+		expect(
+			await readSonarrSeasonInventory(fixture.request, 42, performance.now() + 5000, "4.0.20.3014"),
+		).toHaveLength(2);
+		expect(fixture.paths).toEqual([
+			"/api/v3/system/status",
+			"/api/v3/series/42",
+			"/api/v3/episode?seriesId=42",
+			"/api/v3/series/42",
+			"/api/v3/episode?seriesId=42",
+		]);
+		const missing = reader(series, undefined, "4.0.20.3014");
+		await expect(
+			readSonarrSeasonInventory(missing.request, 42, performance.now() + 5000),
+		).rejects.toThrow("Unproven");
+		const wrong = reader(series, records, "4.0.20.3014");
+		await expect(
+			readSonarrSeasonInventory(wrong.request, 42, performance.now() + 5000, "5.0.0.3190"),
+		).rejects.toThrow("Unsupported");
+		expect(wrong.paths).toHaveLength(1);
+	});
+
 	it("reads complete repeated inventory on Sonarr 5.0.0.3119", async () => {
 		const fixture = reader(undefined, undefined, "5.0.0.3119");
 		const seasons = await readSonarrSeasonInventory(fixture.request, 42, performance.now() + 5000);

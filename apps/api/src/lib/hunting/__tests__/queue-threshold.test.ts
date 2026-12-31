@@ -306,6 +306,7 @@ function queueEpisode(id: number, seriesId: number, seasonNumber: number, episod
 		seriesId,
 		seasonNumber,
 		episodeId,
+		status: "downloading",
 		downloadId: `synthetic-download-${id}`,
 		episode: { id: episodeId, seriesId, seasonNumber },
 	};
@@ -636,14 +637,24 @@ describe("scoped Sonarr Missing Wanted coverage and final queue witness", () => 
 		expect(f.claimTransitions).toEqual([]);
 	});
 
+	it.each([undefined, "unknown"])(
+		"withholds tracked work without a classified status (%s)",
+		async (status) => {
+			const f = await makeScopedSonarr({
+				overlapQueue: () => overlapQueueResponse([{ ...queueEpisode(101, 2, 1, 101), status }]),
+			});
+			expect((await f.run()).message).toContain("complete Sonarr queue");
+			expect(f.wire()).toEqual(reads([...fullPreflightReads, queuePath, queuePath]));
+		},
+	);
+
 	it("counts all four active statuses and sends once when only the excluded entries exceed the threshold", async () => {
+		const providerStatuses = [
+			...ACTIVE_STATUSES,
+			...Array.from({ length: 30 }, (_, index) => (index % 2 === 0 ? "failed" : "completed")),
+		];
 		const f = await makeScopedSonarr({
 			queue: (query) => {
-				const active = ["queued", "downloading", "paused", "delay"];
-				const providerStatuses = [
-					...active,
-					...Array.from({ length: 30 }, (_, index) => (index % 2 === 0 ? "failed" : "completed")),
-				];
 				const filters = query.getAll("status");
 				return queueResponse(
 					filters.length
@@ -653,7 +664,11 @@ describe("scoped Sonarr Missing Wanted coverage and final queue witness", () => 
 			},
 			overlapQueue: () =>
 				overlapQueueResponse(
-					Array.from({ length: 34 }, (_, index) => queueEpisode(100 + index, 2, 1, 100 + index)),
+					providerStatuses.map((status, index) => ({
+						...queueEpisode(100 + index, 2, 1, 100 + index),
+						status,
+						...(status === "delay" ? { downloadId: undefined } : {}),
+					})),
 				),
 		});
 		const result = await f.run();
