@@ -55,7 +55,9 @@ export function huntSonarrOverlap(input: NormalizedTarget): Prisma.HuntDispatchC
 		provider: "SONARR",
 		OR: [
 			{ target: "SERIES", seriesId },
-			{ target: "SEASON", seriesId, seasonNumber },
+			// Season receipts have no member IDs. An episode may have moved
+			// since the offer, so only the original cooldown can clear it.
+			{ target: "SEASON", seriesId },
 			// An already offered episode remains the same target if regrouped.
 			{ target: "EPISODE", episodeId },
 		],
@@ -109,7 +111,8 @@ export function huntSonarrBlockingClaims(
 				}
 			: scope;
 	const scoped = { AND: [overlap, { OR: [unresolved, acknowledged] }] };
-	if (input.target !== "SEASON") return scoped;
+	if (input.target === "SERIES") return scoped;
+	// Apply the same unresolved-work guard to episode and season submissions.
 	// Sonarr may replace episode rows as metadata moves between seasons. An
 	// unsettled earlier command leaves no durable membership proof for siblings.
 	return {

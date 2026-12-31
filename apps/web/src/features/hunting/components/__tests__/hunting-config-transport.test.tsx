@@ -209,6 +209,61 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
+	it.each(["active", "held", "paused", "global", "absent"])(
+		"shows the guarded Sonarr search scope only with applicable status (%s)",
+		async (state) => {
+			const config = { ...baseConfig, service: "sonarr" as const };
+			const status = {
+				...config,
+				upgradePauseReason: "Upgrade is paused",
+				missingPauseReason: state === "paused" ? "Missing is paused" : undefined,
+				missingHoldReason: state === "held" ? "Waiting for allowance" : undefined,
+				nextMissingEligibleAt: state === "held" ? "2099-01-01T00:00:00Z" : undefined,
+			};
+			const previous = respond;
+			respond = async (request) => {
+				if (request.method === "GET" && request.url === "/api/hunting/status")
+					return json({
+						schedulerRunning: true,
+						instances: state === "absent" ? [] : [status],
+						searchPauseReason: state === "global" ? "Hunting is paused" : undefined,
+						recentActivityCount: 0,
+					});
+				if (request.method === "GET" && request.url === "/api/hunting/configs")
+					return json({
+						configs: [config],
+						instances: [{ id: config.instanceId, label: config.instanceName, service: "sonarr" }],
+					});
+				return previous(request);
+			};
+			const { client } = show(<HuntingConfig />);
+			const manual = await screen.findByRole("button", { name: "Run Missing Hunt" });
+			await waitFor(() => expect(client.getQueryState(huntingKeys.status)?.status).toBe("success"));
+			if (state === "active" || state === "held") {
+				const help = screen.getByText(/one verified missing episode/i);
+				expect(help).toBeVisible();
+				expect(help).toHaveTextContent(/at most one search per hunt/i);
+				expect(help).toHaveTextContent(/standard seasons.*whole/i);
+				expect(help).toHaveTextContent(/anime.*partly filed/i);
+				expect(screen.queryByText("Prefer Season Packs")).not.toBeInTheDocument();
+				// Only the separate Upgrade section retains its batch control.
+				expect(screen.getAllByText("Items Per Hunt")).toHaveLength(1);
+			} else {
+				expect(screen.queryByText(/one verified missing episode/i)).not.toBeInTheDocument();
+				expect(screen.getByText("Prefer Season Packs")).toBeVisible();
+				expect(screen.getAllByText("Items Per Hunt")).toHaveLength(2);
+			}
+			if (state === "active") expect(manual).toBeEnabled();
+			if (state === "held" || state === "paused" || state === "global") {
+				expect(manual).toBeDisabled();
+				fireEvent.click(manual);
+			}
+			if (state !== "absent")
+				expect(screen.getByRole("button", { name: "Run Upgrade Hunt" })).toBeDisabled();
+			expect(writes()).toEqual([]);
+		},
+	);
+
 	it("explains that zero disables only the numeric limit and preserves Sonarr overlap checks", async () => {
 		configs = [structuredClone(baseConfig)];
 		show(<HuntingConfig />);
