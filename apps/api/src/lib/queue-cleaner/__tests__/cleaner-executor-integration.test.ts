@@ -1246,8 +1246,28 @@ describe("executeQueueCleaner — integration", () => {
 		const app = makeApp({ get, del });
 		const result = await executeQueueCleaner(app, makeInstance(), makeConfig());
 		expect(result.itemsCleaned).toBe(0);
-		expect(result.skippedItems[0]?.reason).toContain("identity changed");
+		expect(result.skippedItems[0]?.reason).toBe(
+			"Queue target identity changed or is unavailable (at queue-observation: missing); action deferred.",
+		);
 		expect(del).not.toHaveBeenCalled();
+
+		const radarrDel = vi.fn();
+		const radarrGet = vi
+			.fn()
+			.mockResolvedValueOnce({ records: [STALLED_ITEM] })
+			.mockResolvedValueOnce({ records: [STALLED_ITEM] })
+			.mockResolvedValueOnce({ records: [STALLED_ITEM] })
+			.mockResolvedValueOnce({ records: [STALLED_ITEM] })
+			.mockResolvedValue({ records: [{ ...STALLED_ITEM, downloadId: "replacement" }] });
+		const radarrApp = makeApp({ get: radarrGet, del: radarrDel });
+		const radarrInstance = makeInstance({ service: "RADARR" });
+		vi.mocked(radarrApp.prisma.serviceInstance.findUnique).mockResolvedValue(radarrInstance);
+		const radarrResult = await executeQueueCleaner(radarrApp, radarrInstance, makeConfig());
+		expect(radarrResult.itemsCleaned).toBe(0);
+		expect(radarrResult.skippedItems[0]?.reason).toBe(
+			"Queue target identity changed or is unavailable (at queue-observation: fingerprint-mismatch); action deferred.",
+		);
+		expect(radarrDel).not.toHaveBeenCalled();
 	});
 
 	it("fails closed when the last-seed dependency unexpectedly throws in every mode", async () => {
@@ -1340,9 +1360,26 @@ describe("executeQueueCleaner — integration", () => {
 		},
 	);
 
-	it.each(["absent", "truncated", "duplicate", "changed"] as const)(
+	it.each([
+		[
+			"absent",
+			"Queue target identity changed or is unavailable (at queue-observation: missing); action deferred.",
+		],
+		[
+			"truncated",
+			"Queue target identity or safety evidence is unavailable (at queue-observation: pagination-invalid); action deferred.",
+		],
+		[
+			"duplicate",
+			"Queue target identity or safety evidence is unavailable (at queue-observation: pagination-invalid); action deferred.",
+		],
+		[
+			"changed",
+			"Queue target identity or safety evidence is unavailable (at queue-observation: queue-changed); action deferred.",
+		],
+	] as const)(
 		"defers Sonarr when the current target observation is %s",
-		async (scenario) => {
+		async (scenario, expectedReason) => {
 			const present = { records: [STALLED_ITEM] };
 			const get = vi.fn().mockResolvedValueOnce(present).mockResolvedValueOnce(present);
 			if (scenario === "absent") get.mockResolvedValue({ records: [] });
@@ -1359,6 +1396,7 @@ describe("executeQueueCleaner — integration", () => {
 				makeConfig({ strikeSystemEnabled: true, maxStrikes: 1 }),
 			);
 			expect(result).toMatchObject({ status: "partial", itemsCleaned: 0 });
+			expect(result.skippedItems[0]?.reason).toBe(expectedReason);
 			expect(del).not.toHaveBeenCalled();
 			expect(app.prisma.queueCleanerStrike.create).not.toHaveBeenCalled();
 			expect(app.prisma.queueCleanerStrike.update).not.toHaveBeenCalled();
@@ -1420,7 +1458,7 @@ describe("executeQueueCleaner — integration", () => {
 					result.skippedItems.every(
 						(item) =>
 							item.reason ===
-							"Queue target identity or safety evidence is unavailable; action deferred.",
+							`Queue target identity or safety evidence is unavailable (at ${stage}: ${category}); action deferred.`,
 					),
 				).toBe(true);
 				expect(del).not.toHaveBeenCalled();
