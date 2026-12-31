@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import { isSupportedSonarrMissingVersion } from "./sonarr-missing-version.js";
+import {
+	isSupportedSonarrMissingVersion,
+	type SupportedSonarrMissingVersion,
+} from "./sonarr-missing-version.js";
 
 const MAX_OPERATION_MS = 8_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -153,6 +156,7 @@ export async function readSonarrSeasonInventory(
 	request: ReadResponse,
 	requestedSeriesId: number,
 	operationDeadline: number,
+	expectedVersion?: SupportedSonarrMissingVersion,
 ): Promise<readonly SonarrSeasonCandidate[]> {
 	if (!seriesIdSchema.safeParse(requestedSeriesId).success || !Number.isFinite(operationDeadline)) {
 		throw new Error("Invalid Sonarr inventory scope");
@@ -200,7 +204,10 @@ export async function readSonarrSeasonInventory(
 	};
 
 	const version = versionSchema.parse(await readJson("/api/v3/system/status"));
-	if (!isSupportedSonarrMissingVersion(version.version))
+	if (
+		!isSupportedSonarrMissingVersion(version.version) ||
+		(expectedVersion !== undefined && expectedVersion !== version.version)
+	)
 		throw new Error("Unsupported Sonarr inventory version");
 
 	const seriesPath = `/api/v5/series/${requestedSeriesId}`;

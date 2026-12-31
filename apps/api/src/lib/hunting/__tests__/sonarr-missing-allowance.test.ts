@@ -22,17 +22,21 @@ function configure(reservedReads: number, budgetResetAtMs = BigInt(NOW + HOUR)) 
 	return {
 		prisma: {
 			huntDispatchControl: {
-				findUnique: vi.fn(async () => ({
-					protocolVersion: 2,
-					incarnation: "destination",
-					boundInstanceId: "sonarr",
-					boundConnectionWitness: "connection",
-					state: "ACTIVE",
-					budgetResetAtMs,
-					lastRestoreId: null,
-					reservedReads,
-					reservedOffers: 0,
-				})),
+				findMany: vi.fn(async () => [
+					{
+						id: 1,
+						authorityEpoch: 1n,
+						protocolVersion: 2,
+						incarnation: "destination",
+						boundInstanceId: "sonarr",
+						boundConnectionWitness: "connection",
+						state: "ACTIVE",
+						budgetResetAtMs,
+						lastRestoreId: null,
+						reservedReads,
+						reservedOffers: 0,
+					},
+				]),
 			},
 		},
 		restoreRuntime: { runIndependentOperation: (fn: () => unknown) => fn() },

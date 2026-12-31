@@ -45,11 +45,27 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 	});
 
 	it.each([
-		{
-			name: "an unsupported reported version",
-			response: () => Response.json({ appName: "Sonarr", version: "5.0.0.3042" }),
+		...[
+			"4.0.19.2979",
+			"5.0.0.3040",
+			"5.1.0.3250",
+			"6.0.0.3250",
+			"5.0.0",
+			"5.0.0.03250",
+			"5.0.0.3250-beta",
+			"5.0.0.2147483648",
+		].map((version) => ({
+			name: `an unsupported build ${version}`,
+			response: () => Response.json({ appName: "Sonarr", version }),
 			message:
-				"Sonarr Missing supports Sonarr 5.0.0.3041 or 5.0.0.3119 only. This provider version is unsupported.",
+				"Sonarr Missing requires a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
+			reads: 1,
+		})),
+		{
+			name: "an incomplete status",
+			response: () => Response.json({ appName: "Sonarr" }),
+			message: "Sonarr Missing scope could not be confirmed.",
+			reads: 1,
 		},
 		{
 			name: "a valid 5.0.0.3041 status and unavailable discovery",
@@ -64,11 +80,18 @@ describe("Sonarr version verification at the ordinary Missing runner", () => {
 			reads: 2,
 		},
 		{
+			name: "a valid 5.0.0.3190 status and unavailable discovery",
+			response: () => Response.json({ appName: "Sonarr", version: "5.0.0.3190" }),
+			message: "Sonarr Missing scope could not be confirmed.",
+			reads: 2,
+		},
+		{
 			name: "an unavailable status read",
 			response: () => new Response(null, { status: 503 }),
 			message: "Sonarr Missing scope could not be confirmed.",
+			reads: 1,
 		},
-	])("bounds version handling after $name", async ({ response, message, reads = 1 }) => {
+	])("bounds version handling after $name", async ({ response, message, reads }) => {
 		vi.spyOn(Date, "now").mockReturnValue(now);
 		const resetAt = BigInt(now + 30 * 60_000);
 		const control = {

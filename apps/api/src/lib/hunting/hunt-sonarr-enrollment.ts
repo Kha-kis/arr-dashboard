@@ -1,9 +1,12 @@
+import type { Encryptor } from "../auth/encryption.js";
 import { Prisma, type PrismaClient } from "../prisma.js";
 import { huntQuietWindowEndMs } from "./hunt-anchored-window.js";
-import { readSonarrMissingConnection } from "./hunt-sonarr-witness.js";
+import { validHuntControlLayout } from "./hunt-control-layout.js";
+import { readSavedSonarrConnection, readSonarrMissingConnection } from "./hunt-sonarr-witness.js";
 
 type Database = Pick<PrismaClient, "$transaction">;
 type EnrollmentInput = Readonly<{
+	encryptor?: Pick<Encryptor, "decrypt">;
 	destination: string;
 	ownerId: string;
 	instanceId: string;
@@ -13,6 +16,7 @@ type EnrollmentInput = Readonly<{
 export type SonarrMissingAllowance =
 	| Readonly<{
 			kind: "active";
+			controlId?: number;
 			incarnation: string;
 			authorityEpoch: bigint;
 			budgetResetAtMs: bigint;
@@ -67,7 +71,7 @@ function validReset(value: bigint | null): value is bigint {
 
 function validControl(row: Control): boolean {
 	return (
-		row.id === 1 &&
+		(row.state === "ACTIVE" || row.state === "HELD") &&
 		row.authorityEpoch >= 0n &&
 		row.authorityEpoch < MAX_AUTHORITY_EPOCH &&
 		validCounter(row.reservedReads) &&
@@ -76,40 +80,84 @@ function validControl(row: Control): boolean {
 }
 
 export const SONARR_INITIAL_SELECTION_HOLD =
-	"Sonarr Missing requires one saved Sonarr connection for initial enrollment.";
+	"Sonarr Missing could not verify separate saved connections. Check for aliases or changed connections.";
 
-export async function isSoleSavedSonarrConnection(
-	client: Pick<Prisma.TransactionClient, "serviceInstance">,
-	instanceId: string,
+type Ledger = Pick<Prisma.TransactionClient, "huntDispatchControl">;
+
+export async function readSonarrControls(client: Ledger, input: EnrollmentInput) {
+	const rows = await client.huntDispatchControl.findMany({
+		orderBy: { id: "asc" },
+		select: controlSelection,
+	});
+	const root = rows[0];
+	if (!validHuntControlLayout(rows) || !rows.every(validControl))
+		return { reason: "Sonarr Missing authority history requires review." } as const;
+	if (root && root.lastRestoreId !== null)
+		return {
+			reason: "Sonarr Missing is held after Restore and requires recovery review.",
+		} as const;
+	if (root && root.incarnation !== input.destination)
+		return { reason: "Sonarr Missing destination authority requires review." } as const;
+	const row = rows.find((current) => current.boundInstanceId === input.instanceId);
+	if (row && row.boundConnectionWitness !== input.connectionWitness)
+		return { reason: "Sonarr connection retarget requires review." } as const;
+	if (
+		!row &&
+		root &&
+		(root.protocolVersion === 1 || !root.boundInstanceId || !root.boundConnectionWitness)
+	)
+		return { reason: "Sonarr Missing is bound to a different saved connection." } as const;
+	return { rows, row } as const;
+}
+
+// Reject known endpoint and API-key aliases, including independently encrypted
+// keys and different HTTP-auth wrappers. Neither inequality proves two servers:
+// overlapping commands must still contend in the shared Sonarr claim domain.
+export async function distinctSonarrEnrollment(
+	client: Pick<Prisma.TransactionClient, "serviceInstance" | "huntConfig">,
+	input: EnrollmentInput,
+	rows: readonly Control[],
 ): Promise<boolean> {
-	// Disabled and other users' records may still refer to the same library.
 	const saved = await client.serviceInstance.findMany({
 		where: { service: "SONARR" },
 		select: { id: true },
-		take: 2,
 	});
-	return saved.length === 1 && saved[0]?.id === instanceId;
-}
-
-export function sonarrBindingHold(
-	row: Pick<
-		Control,
-		"incarnation" | "boundInstanceId" | "boundConnectionWitness" | "lastRestoreId"
-	>,
-	input: EnrollmentInput,
-): string | undefined {
-	if (row.lastRestoreId !== null)
-		return "Sonarr Missing is held after Restore and requires recovery review.";
-	if (row.incarnation !== input.destination)
-		return "Sonarr Missing destination authority requires review.";
-	if (row.boundInstanceId !== input.instanceId)
-		return "Sonarr Missing is bound to a different saved connection.";
-	if (row.boundConnectionWitness !== input.connectionWitness)
-		return "Sonarr connection retarget requires review.";
+	const ids = new Set(saved.map(({ id }) => id));
+	if (
+		!ids.has(input.instanceId) ||
+		rows.some((row) => !row.boundInstanceId || !ids.has(row.boundInstanceId))
+	)
+		return false;
+	if (ids.size === 1) return true;
+	if (!input.encryptor) return false;
+	const endpoints = new Set<string>();
+	const keys = new Set<string>();
+	for (const { id } of saved) {
+		const connection = await readSavedSonarrConnection(client, input.ownerId, id);
+		if (!connection || (id === input.instanceId && !connection.instance.enabled)) return false;
+		const previous = rows.find((row) => row.boundInstanceId === id);
+		if (previous && previous.boundConnectionWitness !== connection.connectionWitness) return false;
+		const { baseUrl, encryptedApiKey, encryptionIv } = connection.instance;
+		try {
+			const url = new URL(baseUrl);
+			url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+			const key = input.encryptor
+				.decrypt({ value: encryptedApiKey, iv: encryptionIv })
+				.trim()
+				.toLowerCase();
+			if (!key || endpoints.has(url.href) || keys.has(key)) return false;
+			endpoints.add(url.href);
+			keys.add(key);
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 function witnessKey(row: Control): string {
 	return JSON.stringify([
+		row.id,
 		row.incarnation,
 		row.authorityEpoch.toString(),
 		row.boundInstanceId,
@@ -122,6 +170,7 @@ function active(row: Control): SonarrMissingAllowance {
 		return { kind: "held", reason: "Sonarr allowance has no anchored reset" };
 	return {
 		kind: "active" as const,
+		...(row.protocolVersion === 3 ? { controlId: row.id } : {}),
 		incarnation: row.incarnation,
 		authorityEpoch: row.authorityEpoch,
 		budgetResetAtMs: row.budgetResetAtMs,
@@ -211,16 +260,41 @@ export async function prepareSonarrMissingAllowance(
 			});
 			if (lock.count !== 0 && lock.count !== 1) return held("Sonarr local authority is ambiguous");
 
-			const row = await tx.huntDispatchControl.findUnique({
-				where: { id: 1 },
-				select: controlSelection,
-			});
+			const ledger = await readSonarrControls(tx, input);
+			if (ledger.reason !== undefined) return held(ledger.reason);
+			const { rows, row } = ledger;
+			const root = rows[0];
+			if (lock.count !== (root ? 1 : 0)) return held("Sonarr local authority changed");
+			if (row?.protocolVersion !== 1 && row?.state === "ACTIVE") {
+				if (!validReset(row.budgetResetAtMs))
+					return held("Active Sonarr allowance lacks a valid anchored reset");
+				return active(row);
+			}
+			if (!(await distinctSonarrEnrollment(tx, input, rows))) {
+				// An observed alias during bootstrap must invalidate the quiet
+				// evidence even when the alias itself was the attempted spender.
+				for (const current of rows) {
+					if (current.state !== "HELD" || current.protocolVersion === 1) continue;
+					if (current.authorityEpoch + 1n >= MAX_AUTHORITY_EPOCH)
+						return held("Sonarr authority epoch is exhausted");
+					const invalidated = await tx.huntDispatchControl.updateMany({
+						where: whereExact(current),
+						data: {
+							authorityEpoch: { increment: 1n },
+							budgetResetAtMs: newQuietEnd(nowMs, current.budgetResetAtMs),
+						},
+					});
+					quietWitnesses.delete(witnessKey(current));
+					if (invalidated.count !== 1) throw new Error("Sonarr enrollment changed during hold");
+				}
+				if (!row && root?.state === "ACTIVE")
+					return held("Sonarr Missing is bound to a different saved connection.");
+				return held(SONARR_INITIAL_SELECTION_HOLD);
+			}
 
 			if (!row) {
-				// When no singleton exists, its no-op update above cannot serialize
-				// first enrollment against a concurrent connection edit. Take the
-				// same owner-scoped ServiceInstance row lock used by connection
-				// mutation, then recompute the canonical witness from that row.
+				// Lock the connection as well: the very first enrollment has no
+				// root row yet. The primary key serializes competing first inserts.
 				const lockedConnection = await tx.$executeRaw(Prisma.sql`
 					UPDATE "ServiceInstance" SET "id" = "id"
 					WHERE "id" = ${input.instanceId} AND "userId" = ${input.ownerId}
@@ -234,31 +308,23 @@ export async function prepareSonarrMissingAllowance(
 				);
 				if (!currentConnection || currentConnection.connectionWitness !== input.connectionWitness)
 					return held("The saved Sonarr connection changed before initial enrollment");
-				if (!(await isSoleSavedSonarrConnection(tx, input.instanceId)))
-					return held(SONARR_INITIAL_SELECTION_HOLD);
-				if (await hasClaims(tx)) return held("Historical Hunting claims prevent fresh enrollment");
+				if (!root && (await hasClaims(tx)))
+					return held("Historical Hunting claims prevent fresh enrollment");
+				if (root && (await hasUncertainClaims(tx)))
+					return held("Uncertain Hunting claims keep Sonarr authority held");
+				// Fence singleton writers in the same commit that first makes a
+				// peer visible. Keep the original spend, binding and quiet window.
+				if (root?.protocolVersion === 2) {
+					const promoted = await tx.huntDispatchControl.updateMany({
+						where: whereExact(root),
+						data: { protocolVersion: 3 },
+					});
+					if (promoted.count !== 1) throw new Error("Sonarr enrollment changed");
+				}
 				const resetAtMs = huntQuietWindowEndMs(nowMs);
-				const created = await tx.huntDispatchControl.create({
-					data: {
-						id: 1,
-						protocolVersion: 2,
-						incarnation: input.destination,
-						state: "HELD",
-						authorityEpoch: 1n,
-						boundInstanceId: input.instanceId,
-						boundConnectionWitness: input.connectionWitness,
-						lastRestoreId: null,
-						budgetResetAtMs: resetAtMs,
-						reservedReads: 0,
-						reservedOffers: 0,
-					},
-					select: { id: true },
-				});
-				if (created.id !== 1)
-					return held("Fresh Sonarr authority could not be recorded", resetAtMs);
 				const createdRow = {
-					id: 1,
-					protocolVersion: 2,
+					id: rows.length + 1,
+					protocolVersion: root ? 3 : 2,
 					incarnation: input.destination,
 					state: "HELD" as const,
 					authorityEpoch: 1n,
@@ -269,53 +335,15 @@ export async function prepareSonarrMissingAllowance(
 					reservedReads: 0,
 					reservedOffers: 0,
 				};
+				const created = await tx.huntDispatchControl.create({
+					data: createdRow,
+					select: { id: true },
+				});
+				if (created.id !== createdRow.id) throw new Error("Sonarr enrollment changed");
 				startQuietAfterCommit = { key: witnessKey(createdRow) };
 				return held("Fresh Sonarr enrollment requires a verified quiet window", resetAtMs);
 			}
 
-			if (!validControl(row)) return held("Sonarr Missing authority history requires review.");
-			if (
-				row.protocolVersion === 2 &&
-				row.state === "HELD" &&
-				row.lastRestoreId === null &&
-				row.incarnation === input.destination &&
-				row.boundInstanceId !== null &&
-				!(await isSoleSavedSonarrConnection(tx, row.boundInstanceId))
-			) {
-				// Invalidate witnesses in every process. A new witness can start only
-				// after the bound connection is observed as the sole saved connection again.
-				if (row.authorityEpoch + 1n >= MAX_AUTHORITY_EPOCH)
-					return held("Sonarr authority epoch is exhausted");
-				const invalidated = await tx.huntDispatchControl.updateMany({
-					where: whereExact(row),
-					data: {
-						authorityEpoch: { increment: 1n },
-						budgetResetAtMs: newQuietEnd(nowMs, row.budgetResetAtMs),
-					},
-				});
-				quietWitnesses.delete(witnessKey(row));
-				if (invalidated.count !== 1)
-					return held("Sonarr enrollment changed while withholding ambiguous authority");
-				return held(SONARR_INITIAL_SELECTION_HOLD);
-			}
-			const bindingHold = sonarrBindingHold(row, input);
-			if (bindingHold) return held(bindingHold);
-
-			if (row.protocolVersion === 2 && row.state === "ACTIVE") {
-				if (!validReset(row.budgetResetAtMs))
-					return held("Active Sonarr allowance lacks a valid anchored reset");
-				return active(row); // Existing spend is returned verbatim; renewal is separate.
-			}
-
-			if (
-				(row.protocolVersion === 1 && row.state !== "HELD" && row.state !== "ACTIVE") ||
-				(row.protocolVersion === 2 && row.state !== "HELD") ||
-				(row.protocolVersion !== 1 && row.protocolVersion !== 2)
-			) {
-				return held("Sonarr authority protocol is unsupported");
-			}
-			if (row.protocolVersion === 1 && !(await isSoleSavedSonarrConnection(tx, input.instanceId)))
-				return held(SONARR_INITIAL_SELECTION_HOLD);
 			if (await hasUncertainClaims(tx))
 				return held("Uncertain Hunting claims keep Sonarr authority held");
 
@@ -330,7 +358,7 @@ export async function prepareSonarrMissingAllowance(
 				const updated = await tx.huntDispatchControl.updateMany({
 					where: whereExact(row),
 					data: {
-						protocolVersion: 2,
+						protocolVersion: row.protocolVersion === 1 ? 2 : row.protocolVersion,
 						state: "HELD",
 						authorityEpoch: { increment: 1n },
 						budgetResetAtMs: quietEnd,
@@ -340,7 +368,7 @@ export async function prepareSonarrMissingAllowance(
 					return held("Legacy allowance changed during enrollment", quietEnd);
 				heldRow = {
 					...row,
-					protocolVersion: 2,
+					protocolVersion: row.protocolVersion === 1 ? 2 : row.protocolVersion,
 					state: "HELD",
 					authorityEpoch: row.authorityEpoch + 1n,
 					budgetResetAtMs: quietEnd,
@@ -393,6 +421,7 @@ export async function prepareSonarrMissingAllowance(
 			if (activated.count !== 1) return held("Sonarr allowance changed before activation");
 			return {
 				kind: "active" as const,
+				...(heldRow.protocolVersion === 3 ? { controlId: heldRow.id } : {}),
 				incarnation: heldRow.incarnation,
 				authorityEpoch: heldRow.authorityEpoch + 1n,
 				budgetResetAtMs: freshReset,

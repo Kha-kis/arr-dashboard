@@ -57,7 +57,7 @@ function fixture(
 ) {
 	let row = initial ? { ...initial } : null;
 	const lock = vi.fn();
-	const findUnique = vi.fn().mockImplementation(async () => (row ? { ...row } : null));
+	const findControls = vi.fn().mockImplementation(async () => (row ? [{ ...row }] : []));
 	const create = vi.fn().mockImplementation(async ({ data }: { data: Control }) => {
 		if (row) throw new Error("unique control already exists");
 		row = { ...data };
@@ -116,7 +116,7 @@ function fixture(
 	const tx = {
 		$executeRaw: lockConnection,
 		serviceInstance: { findMany: findConnections, findUnique: findConnectionByOwner },
-		huntDispatchControl: { updateMany, findUnique, create },
+		huntDispatchControl: { updateMany, findMany: findControls, create },
 		huntDispatchClaim: { findMany: findClaims },
 	};
 	const db = {
@@ -125,7 +125,7 @@ function fixture(
 	return {
 		db,
 		lock,
-		findUnique,
+		findControls,
 		create,
 		updateMany,
 		findClaims,
@@ -173,13 +173,13 @@ describe("destination-local Sonarr allowance enrollment", () => {
 			reservedReads: 8,
 			reservedOffers: 2,
 		});
-		expect(f.lock).toHaveBeenCalledBefore(f.findUnique);
+		expect(f.lock).toHaveBeenCalledBefore(f.findControls);
 		expect(f.updateMany).toHaveBeenCalledTimes(1); // parent lock only
 		expect(f.findClaims).not.toHaveBeenCalled();
 		expect(f.findConnections).not.toHaveBeenCalled();
 	});
 
-	it("holds simultaneous first use with two saved Sonarr connections without creating authority", async () => {
+	it("holds simultaneous first use when two saved connections cannot be distinguished", async () => {
 		const first = binding("first");
 		const second = { ...binding("second"), destination: first.destination };
 		const f = fixture(null, [], [first.instanceId, second.instanceId]);
@@ -188,14 +188,14 @@ describe("destination-local Sonarr allowance enrollment", () => {
 			prepareSonarrMissingAllowance(f.db, second),
 		]);
 		expect(results).toEqual([
-			{ kind: "held", reason: expect.stringContaining("one saved Sonarr connection") },
-			{ kind: "held", reason: expect.stringContaining("one saved Sonarr connection") },
+			{ kind: "held", reason: expect.stringContaining("separate saved connections") },
+			{ kind: "held", reason: expect.stringContaining("separate saved connections") },
 		]);
 		expect(f.create).not.toHaveBeenCalled();
 		expect(f.row).toBeNull();
 	});
 
-	it("holds initial activation if a second connection is added during the quiet window", async () => {
+	it("holds activation if a second connection cannot be verified during the quiet window", async () => {
 		const first = binding("quiet-with-alias");
 		const saved = [first.instanceId];
 		const f = fixture(null, [], saved);
@@ -209,7 +209,7 @@ describe("destination-local Sonarr allowance enrollment", () => {
 		monotonic.mockReturnValue(100 + 2 * HOUR);
 		await expect(prepareSonarrMissingAllowance(f.db, first)).resolves.toMatchObject({
 			kind: "held",
-			reason: expect.stringContaining("one saved Sonarr connection"),
+			reason: expect.stringContaining("separate saved connections"),
 		});
 		expect(f.row).toEqual({
 			...previouslyHeld,
