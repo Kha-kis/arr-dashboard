@@ -47,6 +47,7 @@ import {
 	type RawQueueItem,
 } from "./queue-item-utils.js";
 import {
+	QueueObservationError,
 	queueItemFingerprint,
 	readCompleteQueue,
 	readCurrentQueueItem,
@@ -95,6 +96,7 @@ type RevalidationStage =
 function revalidationFailureCategory(error: unknown) {
 	try {
 		if (error instanceof RestoreRuntimeAdmissionError) return "restore-admission-unavailable";
+		if (error instanceof QueueObservationError) return error.category;
 		if (isNotFoundError(error)) return "provider-not-found";
 		if (isArrError(error)) return "provider-unavailable";
 	} catch {
@@ -977,15 +979,23 @@ async function executeQueueCleanerWithGuard(
 			const current = sonarrOptions
 				? currentSourceObservation?.target
 				: await readCurrentQueueItem(client, instance.service, candidate.id);
+			const observedFingerprint = observed ? queueItemFingerprint(observed) : null;
+			const currentFingerprint = current ? queueItemFingerprint(current) : null;
 			if (
 				!observed ||
 				!current ||
-				!queueItemFingerprint(observed) ||
-				queueItemFingerprint(observed) !== queueItemFingerprint(current)
+				!observedFingerprint ||
+				observedFingerprint !== currentFingerprint
 			) {
+				const detail =
+					!observed || !current
+						? "missing"
+						: !observedFingerprint || !currentFingerprint
+							? "identity-unavailable"
+							: "fingerprint-mismatch";
 				skipped.push({
 					...candidate,
-					reason: "Queue target identity changed or is unavailable; action deferred.",
+					reason: `Queue target identity changed or is unavailable (at ${stage}: ${detail}); action deferred.`,
 				});
 				return defer();
 			}
@@ -1087,10 +1097,11 @@ async function executeQueueCleanerWithGuard(
 			}
 			return current;
 		} catch (error) {
+			const category = revalidationFailureCategory(error);
 			reportRevalidationFailure(stage, error);
 			skipped.push({
 				...candidate,
-				reason: "Queue target identity or safety evidence is unavailable; action deferred.",
+				reason: `Queue target identity or safety evidence is unavailable (at ${stage}: ${category}); action deferred.`,
 			});
 			return defer();
 		}
