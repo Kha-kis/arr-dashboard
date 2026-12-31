@@ -173,16 +173,16 @@ describe.skipIf(!connectionString)("native PostgreSQL runtime schema catalog", (
 		await database.query("BEGIN");
 		const empty = await readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		const prepared = prepareRuntimeSchemaExecution(registry, empty.catalog, empty.missingEnums);
-		expect(prepared.statementCount).toBe(463);
+		expect(prepared.statementCount).toBe(469);
 		await prepared.execute(async (sql) => {
 			await database.query(sql);
 		});
 		const result = await readPostgresRuntimeSchemaCatalog(database, tables, enums, indexes);
 		expect(result.namespace).toBe(namespace);
 		expect(result.missingEnums).toEqual([]);
-		expect(result.catalog.tables).toHaveLength(105);
+		expect(result.catalog.tables).toHaveLength(107);
 		expect(result.catalog.tables.reduce((count, table) => count + table.columns.length, 0)).toBe(
-			1391,
+			1421,
 		);
 		expect(
 			result.catalog.tables.reduce((count, table) => count + table.foreignKeys.length, 0),

@@ -98,3 +98,11 @@ export const HuntDispatchPhase = {
 } as const
 
 export type HuntDispatchPhase = (typeof HuntDispatchPhase)[keyof typeof HuntDispatchPhase]
+
+
+export const HuntSearchMode = {
+  MISSING: 'MISSING',
+  UPGRADE: 'UPGRADE'
+} as const
+
+export type HuntSearchMode = (typeof HuntSearchMode)[keyof typeof HuntSearchMode]

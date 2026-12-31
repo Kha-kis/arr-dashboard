@@ -1139,9 +1139,17 @@ describe("complete packaged application schema", () => {
 		"loads the entire %s application and native receipt target",
 		(provider) => {
 			const registry = loadRuntimeSchemaRegistry(provider);
-			expect(registry.tables).toHaveLength(provider === "sqlite" ? 106 : 105);
+			expect(registry.tables).toHaveLength(provider === "sqlite" ? 108 : 107);
 			for (const name of ["HuntDispatchControl", "HuntDispatchCursor", "HuntDispatchClaim"]) {
 				expect(registry.tables.find((table) => table.target.name === name)).toBeDefined();
+			}
+			for (const [name, primaryKey] of [
+				["HuntMovieDispatchClaim", ["operationId"]],
+				["HuntModeCursor", ["instanceId", "provider", "mode", "scope", "scopeId"]],
+			] as const) {
+				const target = registry.tables.find((table) => table.target.name === name)?.target;
+				expect(target?.primaryKey).toEqual(primaryKey);
+				expect(target?.foreignKeys).toEqual([]);
 			}
 			for (const [name, primaryKey] of [
 				["qui_observation_publications", ["userId"]],
@@ -1160,7 +1168,7 @@ describe("complete packaged application schema", () => {
 			}
 			expect(
 				registry.tables.reduce((count, definition) => count + definition.target.columns.length, 0),
-			).toBe(provider === "sqlite" ? 1396 : 1391);
+			).toBe(provider === "sqlite" ? 1426 : 1421);
 			expect(
 				registry.tables.reduce(
 					(count, definition) => count + definition.target.foreignKeys.length,
@@ -1169,7 +1177,7 @@ describe("complete packaged application schema", () => {
 			).toBe(112);
 			expect(
 				registry.tables.reduce((count, definition) => count + definition.target.indexes.length, 0),
-			).toBe(237);
+			).toBe(240);
 		},
 	);
 	it("applies the complete SQLite target without any copy/drop/rebuild and reaches a ready catalog", async () => {
@@ -1183,13 +1191,13 @@ describe("complete packaged application schema", () => {
 				registry,
 				readSqliteRuntimeSchemaCatalog(database, names),
 			);
-			expect(prepared.statementCount).toBe(343);
+			expect(prepared.statementCount).toBe(348);
 			await prepared.execute((sql) => {
 				database.exec(sql);
 			});
 			const observed = readSqliteRuntimeSchemaCatalog(database, names);
 			expect(planRuntimeSchema(observed, registry).atomIds).toEqual([]);
-			expect(observed.tables).toHaveLength(106);
+			expect(observed.tables).toHaveLength(108);
 			expect(database.pragma("foreign_keys", { simple: true })).toBe(1);
 			expect(database.pragma("foreign_key_check")).toEqual([]);
 			database.exec("ROLLBACK");

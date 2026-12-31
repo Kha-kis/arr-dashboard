@@ -500,7 +500,9 @@ export const ModelName = {
   QuiEventLog: 'QuiEventLog',
   HuntDispatchControl: 'HuntDispatchControl',
   HuntDispatchCursor: 'HuntDispatchCursor',
-  HuntDispatchClaim: 'HuntDispatchClaim'
+  HuntDispatchClaim: 'HuntDispatchClaim',
+  HuntMovieDispatchClaim: 'HuntMovieDispatchClaim',
+  HuntModeCursor: 'HuntModeCursor'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -516,7 +518,7 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
     omit: GlobalOmitOptions
   }
   meta: {
-    modelProps: "restoreRuntimeControl" | "sqliteRestoreStorageBinding" | "user" | "session" | "serviceTag" | "serviceInstance" | "historyObservation" | "historySourceStatus" | "historyCollectionLease" | "inodeIndexCache" | "serviceInstanceTag" | "oIDCProvider" | "oIDCAccount" | "webAuthnCredential" | "backupSettings" | "systemSettings" | "trashCache" | "trashTemplate" | "trashSyncHistory" | "trashBackup" | "trashSyncSchedule" | "trashSettings" | "templateQualityProfileMapping" | "instanceQualityProfileOverride" | "templateDeploymentHistory" | "standaloneCFDeployment" | "qualitySizeMapping" | "huntConfig" | "huntLog" | "huntSearchHistory" | "libraryCache" | "episodeFileCache" | "librarySyncStatus" | "dashboardStatisticsSnapshot" | "userCustomFormat" | "queueCleanerConfig" | "queueCleanerLog" | "queueCleanerStrike" | "queueCleanerImportReceipt" | "arrImportOperation" | "arrImportFileProof" | "arrImportSourceClaim" | "libraryCleanupConfig" | "libraryCleanupRule" | "libraryCleanupApproval" | "libraryCleanupMediaServerScan" | "libraryCleanupMediaServerScanLease" | "libraryCleanupLog" | "libraryCleanupAuditEvent" | "notificationChannel" | "notificationSubscription" | "notificationLog" | "notificationOutboxEvent" | "notificationOutboxDelivery" | "vapidKeys" | "notificationRule" | "notificationAggregationConfig" | "plexCache" | "plexGenerationTarget" | "plexEpisodeCache" | "jellyfinCache" | "jellyfinEpisodeCache" | "jellyfinEpisodeGenerationRow" | "jellyfinEpisodeGenerationShowReceipt" | "jellyfinEpisodePreparation" | "jellyfinNativeWatchPublication" | "jellyfinNativeWatchScopeReceipt" | "jellyfinNativeWatchRow" | "jellyfinPositiveWatchRow" | "tautulliCache" | "cacheRefreshStatus" | "providerObservationRun" | "providerNativeInventoryRun" | "providerNativeInventoryPass" | "providerNativeInventoryPageReceipt" | "providerNativeInventorySeenItem" | "providerNativeInventoryStageItem" | "providerNativeInventorySnapshot" | "providerNativeInventoryItem" | "providerObservationUnit" | "plexEpisodeObservationStage" | "jellyfinEpisodeObservationStage" | "jellyfinEpisodeObservationExclusion" | "sessionSnapshot" | "namingConfig" | "namingDeployHistory" | "seerrActionLog" | "labelSyncRule" | "labelSyncMutationAttempt" | "autoTagRule" | "tmdbListCache" | "traktListCache" | "listCacheRefreshStatus" | "quiObservationPublication" | "quiTorrentObservation" | "quiActivityLog" | "searchGrabAttempt" | "searchGrabClaim" | "quiActionLog" | "quiActionClaim" | "quiEventLog" | "huntDispatchControl" | "huntDispatchCursor" | "huntDispatchClaim"
+    modelProps: "restoreRuntimeControl" | "sqliteRestoreStorageBinding" | "user" | "session" | "serviceTag" | "serviceInstance" | "historyObservation" | "historySourceStatus" | "historyCollectionLease" | "inodeIndexCache" | "serviceInstanceTag" | "oIDCProvider" | "oIDCAccount" | "webAuthnCredential" | "backupSettings" | "systemSettings" | "trashCache" | "trashTemplate" | "trashSyncHistory" | "trashBackup" | "trashSyncSchedule" | "trashSettings" | "templateQualityProfileMapping" | "instanceQualityProfileOverride" | "templateDeploymentHistory" | "standaloneCFDeployment" | "qualitySizeMapping" | "huntConfig" | "huntLog" | "huntSearchHistory" | "libraryCache" | "episodeFileCache" | "librarySyncStatus" | "dashboardStatisticsSnapshot" | "userCustomFormat" | "queueCleanerConfig" | "queueCleanerLog" | "queueCleanerStrike" | "queueCleanerImportReceipt" | "arrImportOperation" | "arrImportFileProof" | "arrImportSourceClaim" | "libraryCleanupConfig" | "libraryCleanupRule" | "libraryCleanupApproval" | "libraryCleanupMediaServerScan" | "libraryCleanupMediaServerScanLease" | "libraryCleanupLog" | "libraryCleanupAuditEvent" | "notificationChannel" | "notificationSubscription" | "notificationLog" | "notificationOutboxEvent" | "notificationOutboxDelivery" | "vapidKeys" | "notificationRule" | "notificationAggregationConfig" | "plexCache" | "plexGenerationTarget" | "plexEpisodeCache" | "jellyfinCache" | "jellyfinEpisodeCache" | "jellyfinEpisodeGenerationRow" | "jellyfinEpisodeGenerationShowReceipt" | "jellyfinEpisodePreparation" | "jellyfinNativeWatchPublication" | "jellyfinNativeWatchScopeReceipt" | "jellyfinNativeWatchRow" | "jellyfinPositiveWatchRow" | "tautulliCache" | "cacheRefreshStatus" | "providerObservationRun" | "providerNativeInventoryRun" | "providerNativeInventoryPass" | "providerNativeInventoryPageReceipt" | "providerNativeInventorySeenItem" | "providerNativeInventoryStageItem" | "providerNativeInventorySnapshot" | "providerNativeInventoryItem" | "providerObservationUnit" | "plexEpisodeObservationStage" | "jellyfinEpisodeObservationStage" | "jellyfinEpisodeObservationExclusion" | "sessionSnapshot" | "namingConfig" | "namingDeployHistory" | "seerrActionLog" | "labelSyncRule" | "labelSyncMutationAttempt" | "autoTagRule" | "tmdbListCache" | "traktListCache" | "listCacheRefreshStatus" | "quiObservationPublication" | "quiTorrentObservation" | "quiActivityLog" | "searchGrabAttempt" | "searchGrabClaim" | "quiActionLog" | "quiActionClaim" | "quiEventLog" | "huntDispatchControl" | "huntDispatchCursor" | "huntDispatchClaim" | "huntMovieDispatchClaim" | "huntModeCursor"
     txIsolationLevel: TransactionIsolationLevel
   }
   model: {
@@ -8216,6 +8218,154 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
         }
       }
     }
+    HuntMovieDispatchClaim: {
+      payload: Prisma.$HuntMovieDispatchClaimPayload<ExtArgs>
+      fields: Prisma.HuntMovieDispatchClaimFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.HuntMovieDispatchClaimFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.HuntMovieDispatchClaimFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        findFirst: {
+          args: Prisma.HuntMovieDispatchClaimFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.HuntMovieDispatchClaimFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        findMany: {
+          args: Prisma.HuntMovieDispatchClaimFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>[]
+        }
+        create: {
+          args: Prisma.HuntMovieDispatchClaimCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        createMany: {
+          args: Prisma.HuntMovieDispatchClaimCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.HuntMovieDispatchClaimCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>[]
+        }
+        delete: {
+          args: Prisma.HuntMovieDispatchClaimDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        update: {
+          args: Prisma.HuntMovieDispatchClaimUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        deleteMany: {
+          args: Prisma.HuntMovieDispatchClaimDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.HuntMovieDispatchClaimUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.HuntMovieDispatchClaimUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>[]
+        }
+        upsert: {
+          args: Prisma.HuntMovieDispatchClaimUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntMovieDispatchClaimPayload>
+        }
+        aggregate: {
+          args: Prisma.HuntMovieDispatchClaimAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateHuntMovieDispatchClaim>
+        }
+        groupBy: {
+          args: Prisma.HuntMovieDispatchClaimGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntMovieDispatchClaimGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.HuntMovieDispatchClaimCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntMovieDispatchClaimCountAggregateOutputType> | number
+        }
+      }
+    }
+    HuntModeCursor: {
+      payload: Prisma.$HuntModeCursorPayload<ExtArgs>
+      fields: Prisma.HuntModeCursorFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.HuntModeCursorFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.HuntModeCursorFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        findFirst: {
+          args: Prisma.HuntModeCursorFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.HuntModeCursorFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        findMany: {
+          args: Prisma.HuntModeCursorFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>[]
+        }
+        create: {
+          args: Prisma.HuntModeCursorCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        createMany: {
+          args: Prisma.HuntModeCursorCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.HuntModeCursorCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>[]
+        }
+        delete: {
+          args: Prisma.HuntModeCursorDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        update: {
+          args: Prisma.HuntModeCursorUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        deleteMany: {
+          args: Prisma.HuntModeCursorDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.HuntModeCursorUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.HuntModeCursorUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>[]
+        }
+        upsert: {
+          args: Prisma.HuntModeCursorUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$HuntModeCursorPayload>
+        }
+        aggregate: {
+          args: Prisma.HuntModeCursorAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateHuntModeCursor>
+        }
+        groupBy: {
+          args: Prisma.HuntModeCursorGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntModeCursorGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.HuntModeCursorCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.HuntModeCursorCountAggregateOutputType> | number
+        }
+      }
+    }
   }
 } & {
   other: {
@@ -10260,6 +10410,48 @@ export const HuntDispatchClaimScalarFieldEnum = {
 export type HuntDispatchClaimScalarFieldEnum = (typeof HuntDispatchClaimScalarFieldEnum)[keyof typeof HuntDispatchClaimScalarFieldEnum]
 
 
+export const HuntMovieDispatchClaimScalarFieldEnum = {
+  operationId: 'operationId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  provider: 'provider',
+  mode: 'mode',
+  ownerId: 'ownerId',
+  instanceId: 'instanceId',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  movieId: 'movieId',
+  tmdbId: 'tmdbId',
+  movieFileId: 'movieFileId',
+  phase: 'phase',
+  reservedAtMs: 'reservedAtMs',
+  markedAtMs: 'markedAtMs',
+  acknowledgedAtMs: 'acknowledgedAtMs',
+  providerCommandId: 'providerCommandId',
+  providerStatus: 'providerStatus'
+} as const
+
+export type HuntMovieDispatchClaimScalarFieldEnum = (typeof HuntMovieDispatchClaimScalarFieldEnum)[keyof typeof HuntMovieDispatchClaimScalarFieldEnum]
+
+
+export const HuntModeCursorScalarFieldEnum = {
+  instanceId: 'instanceId',
+  provider: 'provider',
+  mode: 'mode',
+  scope: 'scope',
+  scopeId: 'scopeId',
+  ownerId: 'ownerId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  afterId: 'afterId',
+  throughId: 'throughId'
+} as const
+
+export type HuntModeCursorScalarFieldEnum = (typeof HuntModeCursorScalarFieldEnum)[keyof typeof HuntModeCursorScalarFieldEnum]
+
+
 export const SortOrder = {
   asc: 'asc',
   desc: 'desc'
@@ -10437,6 +10629,13 @@ export type EnumHuntDispatchTargetFieldRefInput<$PrismaModel> = FieldRefInputTyp
  * Reference to a field of type 'HuntDispatchPhase'
  */
 export type EnumHuntDispatchPhaseFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntDispatchPhase'>
+    
+
+
+/**
+ * Reference to a field of type 'HuntSearchMode'
+ */
+export type EnumHuntSearchModeFieldRefInput<$PrismaModel> = FieldRefInputType<$PrismaModel, 'HuntSearchMode'>
     
 
 /**
@@ -10694,6 +10893,8 @@ export type GlobalOmitConfig = {
   huntDispatchControl?: Prisma.HuntDispatchControlOmit
   huntDispatchCursor?: Prisma.HuntDispatchCursorOmit
   huntDispatchClaim?: Prisma.HuntDispatchClaimOmit
+  huntMovieDispatchClaim?: Prisma.HuntMovieDispatchClaimOmit
+  huntModeCursor?: Prisma.HuntModeCursorOmit
 }
 
 /* Types for Logging */

@@ -1475,7 +1475,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 				stdout: '{"apiPort":null,"webPort":null,"listenAddress":null}\n',
 				stderr: "",
 			});
-			expect(await countTables()).toBe(105);
+			expect(await countTables()).toBe(107);
 			expect(await receipts()).toHaveLength(1);
 			const ownerPid = (await journal())[0].ownerBackendPid;
 			expect(
@@ -1510,7 +1510,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 	);
 	it("commits the entire fresh target, starting journal and positive receipt before returning closed", async () => {
 		expect(await synchronize()).toEqual({ apiPort: null, webPort: null, listenAddress: null });
-		expect(await countTables()).toBe(105);
+		expect(await countTables()).toBe(107);
 		const rows = await journal();
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({
@@ -1659,7 +1659,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 		await fullTarget();
 		await database.query('DROP TABLE "RestoreRuntimeControl"');
 		await refuse();
-		expect(await countTables()).toBe(104);
+		expect(await countTables()).toBe(106);
 		expect(await receipts()).toEqual([]);
 	});
 	it("refuses a wrong known schema before the first unrelated table is created", async () => {
@@ -1692,7 +1692,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 			('first','duplicate',CURRENT_TIMESTAMP),('second','duplicate',CURRENT_TIMESTAMP)`);
 		const before = await journal();
 		await refuse();
-		expect(await countTables()).toBe(104);
+		expect(await countTables()).toBe(106);
 		expect(await journal()).toEqual(before);
 		expect((await database.query('SELECT id FROM "User" ORDER BY id')).rows).toEqual([
 			{ id: "first" },
@@ -1834,7 +1834,7 @@ describe.skipIf(!connectionString)("native PostgreSQL schema startup writer", ()
 			category: "commit-unknown",
 		});
 		expect(transport.dropped()).toBe(1);
-		expect(await countTables()).toBe(105);
+		expect(await countTables()).toBe(107);
 		const before = await receipts();
 		expect(before).toHaveLength(1);
 		const record = (await journal())[0];
