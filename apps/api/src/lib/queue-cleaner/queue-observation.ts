@@ -40,6 +40,73 @@ export type SonarrSourceQueueObservation = {
 	siblings: ObservedQueueItem[];
 };
 
+export type QueueObservationSnapshot = {
+	byId: ReadonlyMap<number, ObservedQueueItem>;
+	byDownloadKey: ReadonlyMap<string, readonly ObservedQueueItem[]>;
+};
+
+export function usesListQueueObservation(service: string, queueOptions?: ArrQueueOptions): boolean {
+	return Boolean(
+		(queueOptions && isArrParentService(service)) ||
+			service === "LIDARR" ||
+			service === "SONARR" ||
+			service === "RADARR",
+	);
+}
+
+/** Index a witnessed queue pass by item ID and normalized download key for read-only batch lookups. */
+export function buildQueueSnapshot(
+	records: readonly ObservedQueueItem[],
+): QueueObservationSnapshot {
+	const byId = new Map<number, ObservedQueueItem>();
+	const byDownloadKey = new Map<string, ObservedQueueItem[]>();
+	for (const item of records) {
+		if (!Number.isSafeInteger(item.id) || item.id <= 0) {
+			throw new QueueObservationError(
+				"item-identity-invalid",
+				"Queue observation has an invalid item identity; cleanup deferred.",
+			);
+		}
+		if (byId.has(item.id)) {
+			throw new QueueObservationError(
+				"pagination-invalid",
+				"Queue pages overlap; cleanup deferred.",
+			);
+		}
+		byId.set(item.id, item);
+		const key = queueDownloadKey(item);
+		if (key) {
+			const group = byDownloadKey.get(key);
+			if (group) group.push(item);
+			else byDownloadKey.set(key, [item]);
+		}
+	}
+	for (const group of byDownloadKey.values()) {
+		group.sort((left, right) => left.id - right.id);
+	}
+	return { byId, byDownloadKey };
+}
+
+/** Resolve one candidate's target row and sorted shared-download siblings from a witnessed snapshot. */
+export function resolveArrSourceFromSnapshot(
+	snapshot: QueueObservationSnapshot,
+	service: ArrParentService,
+	targetId: number,
+	targetDownloadKey: string | null,
+): SonarrSourceQueueObservation | undefined {
+	if (!Number.isSafeInteger(targetId) || targetId <= 0 || !targetDownloadKey) {
+		throw new QueueObservationError(
+			"source-identity-unavailable",
+			`${arrServiceLabel(service)} source identity is unavailable; cleanup deferred.`,
+		);
+	}
+	const target = snapshot.byId.get(targetId);
+	if (!target || queueDownloadKey(target) !== targetDownloadKey) return undefined;
+	const siblings = snapshot.byDownloadKey.get(targetDownloadKey);
+	if (!siblings || !siblings.some((item) => item.id === targetId)) return undefined;
+	return { target, siblings: [...siblings] };
+}
+
 function parseItem(value: unknown): ObservedQueueItem {
 	const parsed = rawQueueItemSchema.safeParse(value);
 	if (!parsed.success || !Number.isSafeInteger(parsed.data.id) || Number(parsed.data.id) <= 0) {
