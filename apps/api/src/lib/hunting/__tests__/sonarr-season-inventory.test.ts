@@ -78,6 +78,16 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		]);
 	});
 
+	it("reads complete repeated inventory on Sonarr 5.0.0.3190", async () => {
+		const fixture = reader(undefined, undefined, "5.0.0.3190");
+		const seasons = await readSonarrSeasonInventory(fixture.request, 42, performance.now() + 5000);
+		expect(seasons.map((season) => season.episodeIds)).toEqual([
+			[101, 102],
+			[201, 202],
+		]);
+		expect(fixture.paths).toHaveLength(5);
+	});
+
 	it("reads exact pinned series and complete episode resources twice, retaining filed and unmonitored members", async () => {
 		const rows = [
 			episode(102, 1, 2, { monitored: false, hasFile: true }),
@@ -256,7 +266,7 @@ describe("bounded authoritative Sonarr season inventory", () => {
 		const wrongVersion = reader();
 		wrongVersion.request = vi.fn(async (path, _remainingMs) =>
 			path === "/api/v3/system/status"
-				? json({ appName: "Sonarr", version: "5.0.0.3042" })
+				? json({ appName: "Sonarr", version: "5.0.0.3040" })
 				: json([]),
 		);
 		await expect(

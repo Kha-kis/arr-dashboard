@@ -24,6 +24,7 @@ import { isWantedDiscoveryCursor, type WantedCatalogCursor } from "./wanted-cove
 export type HuntAdmissionDatabase = Pick<PrismaClient, "$transaction">;
 
 export type SonarrRunAuthority = Readonly<{
+	controlId?: number;
 	incarnation: string;
 	authorityEpoch: bigint;
 	ownerId: string;
@@ -133,8 +134,8 @@ function transactionOptions(deadline: number) {
 
 function controlIdentity(request: SonarrRunAuthority) {
 	return {
-		id: 1,
-		protocolVersion: 2,
+		id: request.controlId ?? 1,
+		protocolVersion: (request.controlId ?? 1) === 1 ? 2 : 3,
 		incarnation: request.incarnation,
 		authorityEpoch: request.authorityEpoch,
 		state: "ACTIVE",
@@ -172,8 +173,15 @@ async function lockSonarrHuntParent(
 	deadline = request.operationDeadline,
 ) {
 	remainingMs(deadline);
-	// Take the current singleton's write lock before reading any application rows
-	// in this transaction. Advancing the authority epoch would invalidate peers.
+	// Serialize every destination with legacy claims, connection edits, settings
+	// and Restore before taking the exact spender lock. Never split the ledger.
+	if ((request.controlId ?? 1) !== 1) {
+		const parent = await tx.huntDispatchControl.updateMany({
+			where: { id: 1, protocolVersion: 2, incarnation: request.incarnation, lastRestoreId: null },
+			data: { authorityEpoch: { increment: 0n } },
+		});
+		if (parent.count !== 1) throw new Error("Hunting installation authority unavailable");
+	}
 	const locked = await tx.huntDispatchControl.updateMany({
 		where: controlIdentity(request),
 		data: { authorityEpoch: { increment: 0n } },
@@ -351,7 +359,7 @@ export async function reserveSonarrMissingOffer(
 			} = await acquireSonarrHuntParent(tx, request);
 			const nowMs = BigInt(Date.now());
 			const current = await tx.huntDispatchControl.findUnique({
-				where: { id: 1 },
+				where: controlIdentity(request),
 				select: { budgetResetAtMs: true, reservedReads: true, reservedOffers: true },
 			});
 			if (
@@ -371,13 +379,13 @@ export async function reserveSonarrMissingOffer(
 			}
 
 			const overlap = await tx.huntDispatchClaim.findFirst({
-				where: huntSonarrBlockingClaims(target, nowMs, researchAfterDays, seasonMembers),
+				where: huntSonarrBlockingClaims(target, nowMs, researchAfterDays, request, seasonMembers),
 				select: { operationId: true },
 			});
 			if (overlap) throw new Error("Hunting search already held");
 
 			const counted = await tx.huntDispatchControl.updateMany({
-				where: { id: 1, ...current },
+				where: { ...controlIdentity(request), ...current },
 				data: { reservedReads: { increment: finalReads }, reservedOffers: { increment: 1 } },
 			});
 			if (counted.count !== 1) throw new Error("Hunting allowance changed");
@@ -520,7 +528,7 @@ export async function markSonarrMissingOffer(
 				await acquireSonarrHuntParent(tx, request);
 				const nowMs = BigInt(Date.now());
 				const control = await tx.huntDispatchControl.findUnique({
-					where: { id: 1 },
+					where: controlIdentity(request),
 					select: { budgetResetAtMs: true },
 				});
 				if (

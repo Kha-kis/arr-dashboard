@@ -1,4 +1,4 @@
-import type { Prisma } from "../prisma.js";
+import type { HuntDispatchClaim, Prisma } from "../prisma.js";
 import { MAX_RESEARCH_AFTER_DAYS } from "./constants.js";
 
 type SonarrTarget =
@@ -67,6 +67,7 @@ export function huntSonarrBlockingClaims(
 	input: NormalizedTarget,
 	nowMs: bigint,
 	researchAfterDays: number,
+	binding: Pick<HuntDispatchClaim, "ownerId" | "instanceId" | "connectionWitness" | "incarnation">,
 	seasonMembers?: readonly number[],
 ): Prisma.HuntDispatchClaimWhereInput {
 	if (
@@ -81,10 +82,15 @@ export function huntSonarrBlockingClaims(
 	const unresolved = {
 		phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
 	} satisfies Prisma.HuntDispatchClaimWhereInput;
+	const { ownerId, instanceId, connectionWitness, incarnation } = binding;
+	const peer = { NOT: { ownerId, instanceId, connectionWitness, incarnation } };
 	const acknowledged: Prisma.HuntDispatchClaimWhereInput = { phase: "ACKNOWLEDGED" };
 	if (researchAfterDays > 0) {
 		const cutoff = nowMs - BigInt(researchAfterDays) * 86400000n;
+		// A local cooldown can expire only this binding's own receipt. Distinct
+		// saved connections do not establish distinct upstream servers.
 		acknowledged.OR = [
+			peer,
 			{ providerCommandId: null },
 			{ providerCommandId: { lte: 0 } },
 			{ acknowledgedAtMs: null },
@@ -107,6 +113,12 @@ export function huntSonarrBlockingClaims(
 	// Sonarr may replace episode rows as metadata moves between seasons. An
 	// unsettled earlier command leaves no durable membership proof for siblings.
 	return {
-		OR: [{ provider: "SONARR", seriesId: input.seriesId, ...unresolved }, scoped],
+		OR: [
+			{ provider: "SONARR", seriesId: input.seriesId, ...unresolved },
+			// A different local series number on a peer cannot resolve an
+			// uncertain send. Only its original binding can retire a preparation.
+			{ provider: "SONARR", ...peer, ...unresolved },
+			scoped,
+		],
 	};
 }

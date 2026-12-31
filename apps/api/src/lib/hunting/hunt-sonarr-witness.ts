@@ -45,8 +45,8 @@ function digest(fields: readonly unknown[]): string {
 	return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
-/** Observe the bound connection without treating policy drift as connection drift. */
-export async function readSonarrMissingConnection(
+/** Disabled peers are relevant to alias checks, but cannot authorize a hunt. */
+export async function readSavedSonarrConnection(
 	client: HuntWitnessClient,
 	ownerId: string,
 	instanceId: string,
@@ -59,7 +59,6 @@ export async function readSonarrMissingConnection(
 	});
 	if (
 		current?.service !== "SONARR" ||
-		!current.enabled ||
 		current.id !== instanceId ||
 		current.userId !== ownerId ||
 		!Number.isSafeInteger(current.connectionGeneration) ||
@@ -79,6 +78,15 @@ export async function readSonarrMissingConnection(
 		instance: current,
 		connectionWitness: digest([fingerprint, current.connectionGeneration]),
 	};
+}
+
+export async function readSonarrMissingConnection(
+	client: HuntWitnessClient,
+	ownerId: string,
+	instanceId: string,
+) {
+	const saved = await readSavedSonarrConnection(client, ownerId, instanceId);
+	return saved?.instance.enabled ? saved : null;
 }
 
 export function isScheduledSonarrMissingDue(lastMissingHunt: Date | null, intervalMins: number) {

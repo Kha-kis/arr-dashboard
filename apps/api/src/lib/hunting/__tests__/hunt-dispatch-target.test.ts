@@ -81,9 +81,15 @@ describe("Hunting claim cooldown", () => {
 		episodeId: 47,
 	});
 	const now = 1_800_000_000_000n;
+	const binding = {
+		ownerId: "owner",
+		instanceId: "tv",
+		connectionWitness: "connection",
+		incarnation: "installation",
+	};
 
 	it("treats zero as never re-search and leaves all uncertain phases held", () => {
-		const where = huntSonarrBlockingClaims(target, now, 0);
+		const where = huntSonarrBlockingClaims(target, now, 0, binding);
 		expect(where).toEqual({
 			AND: [
 				huntSonarrOverlap(target),
@@ -95,7 +101,7 @@ describe("Hunting claim cooldown", () => {
 	});
 
 	it("expires only a previously acknowledged and dated claim after the full configured period", () => {
-		const where = huntSonarrBlockingClaims(target, now, 3);
+		const where = huntSonarrBlockingClaims(target, now, 3, binding);
 		expect(where).toEqual({
 			AND: [
 				huntSonarrOverlap(target),
@@ -105,6 +111,7 @@ describe("Hunting claim cooldown", () => {
 						{
 							phase: "ACKNOWLEDGED",
 							OR: [
+								{ NOT: binding },
 								{ providerCommandId: null },
 								{ providerCommandId: { lte: 0 } },
 								{ acknowledgedAtMs: null },
@@ -119,26 +126,27 @@ describe("Hunting claim cooldown", () => {
 	});
 
 	it("declines an invalid configured cooldown or time input", () => {
-		expect(() => huntSonarrBlockingClaims(target, now, -1)).toThrow(
+		expect(() => huntSonarrBlockingClaims(target, now, -1, binding)).toThrow(
 			"Invalid Hunting claim cooldown",
 		);
-		expect(() => huntSonarrBlockingClaims(target, now, 1.5)).toThrow(
+		expect(() => huntSonarrBlockingClaims(target, now, 1.5, binding)).toThrow(
 			"Invalid Hunting claim cooldown",
 		);
-		expect(() => huntSonarrBlockingClaims(target, -1n, 1)).toThrow(
+		expect(() => huntSonarrBlockingClaims(target, -1n, 1, binding)).toThrow(
 			"Invalid Hunting claim cooldown",
 		);
 	});
 
 	it("keeps a new season out of the same series while a previous season send is unsettled", () => {
 		const season = normalizeHuntSonarrTarget({ kind: "season", seriesId: 3, seasonNumber: 2 });
-		expect(huntSonarrBlockingClaims(season, now, 3, [47, 48])).toMatchObject({
+		expect(huntSonarrBlockingClaims(season, now, 3, binding, [47, 48])).toMatchObject({
 			OR: [
 				{
 					provider: "SONARR",
 					seriesId: 3,
 					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
 				},
+				{ provider: "SONARR", NOT: binding, phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
 				{
 					AND: [
 						{

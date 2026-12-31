@@ -25,20 +25,17 @@ import {
 	type SonarrRunAuthority,
 } from "./hunt-sonarr-admission.js";
 import {
-	isSoleSavedSonarrConnection,
+	distinctSonarrEnrollment,
 	prepareSonarrMissingAllowance,
+	readSonarrControls,
 	SONARR_INITIAL_SELECTION_HOLD,
-	sonarrBindingHold,
 } from "./hunt-sonarr-enrollment.js";
 import {
 	isScheduledSonarrMissingDue,
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
 import { isWhollyWantedSonarrSeason } from "./sonarr-missing-selection.js";
-import {
-	SUPPORTED_SONARR_MISSING_VERSIONS,
-	type SupportedSonarrMissingVersion,
-} from "./sonarr-missing-version.js";
+import type { SupportedSonarrMissingVersion } from "./sonarr-missing-version.js";
 import {
 	readSonarrSeasonInventory,
 	type SonarrSeasonCandidate,
@@ -137,6 +134,7 @@ export async function getSonarrMissingAvailability(
 			const destination = await requireRestoreRuntimeDestination(app.restoreRuntime);
 			const { connectionWitness, hourlyApiCap } = context.witnesses;
 			const binding = {
+				encryptor: app.encryptor,
 				destination,
 				ownerId: instance.userId,
 				instanceId: instance.id,
@@ -148,30 +146,15 @@ export async function getSonarrMissingAvailability(
 					return { used: null, reason: result.reason, nextEligibleAt: result.nextEligibleAt };
 				}
 			}
-			const local = await app.prisma.huntDispatchControl.findUnique({
-				where: { id: 1 },
-				select: {
-					protocolVersion: true,
-					incarnation: true,
-					boundInstanceId: true,
-					boundConnectionWitness: true,
-					state: true,
-					budgetResetAtMs: true,
-					lastRestoreId: true,
-					reservedReads: true,
-					reservedOffers: true,
-				},
-			});
-			if (local) {
-				const bindingHold = sonarrBindingHold(local, binding);
-				if (bindingHold) return { used: null, reason: bindingHold };
-			}
-			if (local?.state !== "ACTIVE" || local.protocolVersion !== 2) {
-				if (!(await isSoleSavedSonarrConnection(app.prisma, instance.id))) {
+			const ledger = await readSonarrControls(app.prisma, binding);
+			if ("reason" in ledger) return { used: null, reason: ledger.reason };
+			const local = ledger.row;
+			if (local?.state !== "ACTIVE" || local.protocolVersion === 1) {
+				if (!(await distinctSonarrEnrollment(app.prisma, binding, ledger.rows))) {
 					return { used: null, reason: SONARR_INITIAL_SELECTION_HOLD };
 				}
 			}
-			if (local?.protocolVersion !== 2 || !local.budgetResetAtMs) {
+			if (!local || local.protocolVersion === 1 || !local.budgetResetAtMs) {
 				return { used: null, reason: allowanceHeldMessage };
 			}
 			const nowMs = BigInt(Date.now());
@@ -278,6 +261,7 @@ export async function executeScopedSonarrMissing(
 			}
 			const destination = await requireRestoreRuntimeDestination(restoreRuntime);
 			const current = await prepareSonarrMissingAllowance(prisma, {
+				encryptor: app.encryptor,
 				destination,
 				ownerId: instance.userId,
 				instanceId: instance.id,
@@ -289,6 +273,7 @@ export async function executeScopedSonarrMissing(
 			const observedAtMonotonic = performance.now();
 			const observedAtMs = BigInt(Date.now());
 			const baseAuthority = {
+				controlId: current.controlId,
 				incarnation: current.incarnation,
 				authorityEpoch: current.authorityEpoch,
 				ownerId: instance.userId,
@@ -391,7 +376,7 @@ export async function executeScopedSonarrMissing(
 				switch (coverage.reason) {
 					case "unsupported-version":
 						return result(
-							`Sonarr Missing supports Sonarr ${SUPPORTED_SONARR_MISSING_VERSIONS.join(" or ")} only. This provider version is unsupported.`,
+							"Sonarr Missing requires a compatible Sonarr 5.0.0 build (3041 or later). This provider version is unsupported.",
 						);
 					case "discovery-empty":
 						return result("No Sonarr Missing series was nominated by the observed Wanted page.");
@@ -420,6 +405,7 @@ export async function executeScopedSonarrMissing(
 				readProvider,
 				coverage.seriesId,
 				entryDeadline,
+				coverage.providerVersion,
 			);
 			const filters = parseFilters(policy, "sonarr", app.log);
 			const seasons: EligibleSeason[] = [];
@@ -467,6 +453,7 @@ export async function executeScopedSonarrMissing(
 						huntTarget,
 						BigInt(Date.now()),
 						witnesses.researchAfterDays,
+						authority,
 						candidate.episodeIds,
 					),
 					select: { operationId: true, phase: true, reservedAtMs: true },
@@ -479,13 +466,17 @@ export async function executeScopedSonarrMissing(
 					continue;
 				}
 
-				// Legacy history may withhold a scope. Its absence cannot clear a durable claim.
+				// Legacy history has no connection witness. Only the recording config
+				// can expire its own row. Absence can never clear a durable claim.
 				const cutoff = new Date();
 				cutoff.setDate(cutoff.getDate() - witnesses.researchAfterDays);
 				const recent = await prisma.huntSearchHistory.findFirst({
 					where: {
-						configId: policy.id,
-						...(witnesses.researchAfterDays > 0 ? { searchedAt: { gte: cutoff } } : {}),
+						config: { instance: { userId: instance.userId, service: "SONARR" } },
+						AND:
+							witnesses.researchAfterDays > 0
+								? { OR: [{ configId: { not: policy.id } }, { searchedAt: { gte: cutoff } }] }
+								: {},
 						OR: [
 							{ mediaType: "episode", mediaId: { in: [...candidate.episodeIds] } },
 							{ mediaType: "series", mediaId: coverage.seriesId },
@@ -544,6 +535,7 @@ export async function executeScopedSonarrMissing(
 						readProvider,
 						coverage.seriesId,
 						entryDeadline,
+						coverage.providerVersion,
 					);
 					return current.some(
 						(candidate) =>
