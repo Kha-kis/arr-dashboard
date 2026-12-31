@@ -126,8 +126,8 @@ importers:
         specifier: ^0.45.0
         version: 0.45.0
       arr-sdk:
-        specifier: 0.8.1
-        version: 0.8.1
+        specifier: 0.9.0
+        version: 0.9.0
       better-sqlite3:
         specifier: ^12.11.1
         version: 12.11.1
@@ -2766,8 +2766,8 @@ packages:
     resolution: {integrity: sha512-COROpnaoap1E2F000S62r6A60uHZnmlvomhfyT2DlTcrY1OrBKn2UhH7qn5wTC9zMvD0AY7csdPSNwKP+7WiQw==}
     engines: {node: '>= 0.4'}
 
-  arr-sdk@0.8.1:
-    resolution: {integrity: sha512-cc858MUsCS8dt2395uNOqCbUWyswHB9lxiF0gvxuGeJouNrQiOtxeyuFf9AJC95t9Xb1Q6+mm4nrgZ4wGSMZIw==}
+  arr-sdk@0.9.0:
+    resolution: {integrity: sha512-bebOI0fXMigIyn8d2AXwACLNOoLVmWM02MImhFXpSN450bi3Zz1LtpjSWviIg2hwE0L+Jm2tlhMf4KNv7fVyJg==}
     engines: {node: '>=18.0.0'}
 
   array-buffer-byte-length@1.0.2:
@@ -7325,7 +7325,7 @@ snapshots:
 
   aria-query@5.3.2: {}
 
-  arr-sdk@0.8.1: {}
+  arr-sdk@0.9.0: {}
 
   array-buffer-byte-length@1.0.2:
     dependencies:
