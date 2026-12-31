@@ -2,6 +2,7 @@ import { z } from "zod";
 import { buildArrRawRequestUrl } from "../arr/client-factory.js";
 import { createArrServiceFingerprint } from "../arr/service-fingerprint.js";
 import { ConflictError } from "../errors.js";
+import { retireSonarrPreparationsForConnectionChange } from "../hunting/hunt-sonarr-admission.js";
 import type { Prisma, PrismaClientInstance, ServiceInstance } from "../prisma.js";
 import { lockSearchGrabConnectionRow } from "./grab-repository.js";
 
@@ -97,9 +98,9 @@ export async function assertSearchGrabConnectionMutation(
 		expected.service === "SONARR" &&
 		(options.deleting || SONARR_BINDING_FIELDS.some((field) => field in (changes ?? {})));
 	if (changesSonarrBinding) {
-		// Use the same first write as Hunting offer marking. A mutation that wins
-		// is visible to the mark's witness check. A mark that wins fences mutation
-		// through settlement without retaining a transaction during provider I/O.
+		// Use the same root-first order as Hunting reservation and marking.
+		// A prepared claim still needs its original binding to prove no send.
+		// A marked claim may already have taken effect upstream.
 		await tx.huntDispatchControl.updateMany({
 			where: { id: 1 },
 			data: { authorityEpoch: { increment: 0n } },
@@ -123,16 +124,23 @@ export async function assertSearchGrabConnectionMutation(
 				changes.baseUrl !== current.baseUrl &&
 				!sameSonarrCommandEndpoint(current, changes.baseUrl));
 		if (movesBinding) {
-			const mark = await tx.huntDispatchClaim.findFirst({
-				where: {
-					provider: "SONARR",
-					ownerId: userId,
-					instanceId: expected.id,
-					phase: "DISPATCH_MARKED",
-				},
-				select: { operationId: true },
-			});
-			if (mark)
+			const unsettled = () =>
+				tx.huntDispatchClaim.findFirst({
+					where: {
+						provider: "SONARR",
+						ownerId: userId,
+						instanceId: expected.id,
+						phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
+					},
+					select: { phase: true },
+				});
+			const pending = await unsettled();
+			if (
+				pending &&
+				(pending.phase !== "PREPARED" ||
+					!(await retireSonarrPreparationsForConnectionChange(tx, userId, expected.id)) ||
+					(await unsettled()))
+			)
 				throw new ConflictError(
 					"This Sonarr connection has an unconfirmed Hunting submission. Its identity cannot change until that submission is settled.",
 					{ code: "HUNTING_CONNECTION_HELD" },

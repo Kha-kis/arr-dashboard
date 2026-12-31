@@ -200,7 +200,7 @@ describe("registered connection mutation versus native durable Grab", () => {
 		expect(await fixture.attempts()).toEqual([]);
 		expect(fixture.posts).toEqual([]);
 	});
-	it("orders a native Hunting mark against identity edits and preserves the possible send", async () => {
+	it("holds identity edits from Hunting preparation through a possible send", async () => {
 		const ownerId = fixture.user.id;
 		const prisma = fixture.native.prisma;
 		const sonarr = await fixture.run(async () => {
@@ -251,24 +251,36 @@ describe("registered connection mutation versus native durable Grab", () => {
 				target: { seriesId: 21, seasonNumber: 3, episodeIds: [31, 32] },
 			});
 		});
-		await fixture.run(() => markSonarrMissingOffer(prisma, first, fixture.runtime));
-		const before = await readConnection();
-		const changed = await update({ apiKey: "synthetic-sonarr-replacement-key" });
-		expect(changed.statusCode).toBe(409);
-		expect(changed.body).toContain("unconfirmed Hunting submission");
-		const deleted = await fixture.app.inject({ method: "DELETE", url });
-		expect(deleted.statusCode, deleted.body).toBe(409);
-		expect(deleted.body).toContain("unconfirmed Hunting submission");
-		expect(await readConnection()).toEqual(before);
-		expect((await update({ label: "Renamed synthetic Sonarr" })).statusCode).toBe(200);
-		await fixture.run(async () => {
-			const claim = await prisma.huntDispatchClaim.findUniqueOrThrow({
-				where: { operationId: first.operationId },
+		for (const phase of ["PREPARED", "DISPATCH_MARKED"] as const) {
+			if (phase === "DISPATCH_MARKED")
+				await fixture.run(() => markSonarrMissingOffer(prisma, first, fixture.runtime));
+			const before = await readConnection();
+			for (const change of [
+				{ baseUrl: "http://127.0.0.1:1" },
+				{ enabled: false },
+				{ apiKey: "synthetic-sonarr-replacement-key" },
+			]) {
+				const changed = await update(change);
+				expect(changed.statusCode).toBe(409);
+				expect(changed.body).toContain("unconfirmed Hunting submission");
+			}
+			const deleted = await fixture.app.inject({ method: "DELETE", url });
+			expect(deleted.statusCode, deleted.body).toBe(409);
+			expect(deleted.body).toContain("unconfirmed Hunting submission");
+			expect(await readConnection()).toEqual(before);
+			expect((await update({ label: "Renamed synthetic Sonarr" })).statusCode).toBe(200);
+			const equivalent = phase === "PREPARED" ? `${sonarr.baseUrl}/` : sonarr.baseUrl;
+			expect((await update({ baseUrl: equivalent })).statusCode).toBe(200);
+			expect((await readConnection()).connectionGeneration).toBe(before.connectionGeneration);
+			await fixture.run(async () => {
+				const claim = await prisma.huntDispatchClaim.findUniqueOrThrow({
+					where: { operationId: first.operationId },
+				});
+				expect(claim).toMatchObject({ phase, instanceId: sonarr.id });
+				const control = await prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } });
+				expect(control).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
 			});
-			expect(claim).toMatchObject({ phase: "DISPATCH_MARKED", instanceId: sonarr.id });
-			const control = await prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 1 } });
-			expect(control).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
-		});
+		}
 		expect(fixture.posts).toEqual([]);
 	});
 	it("does not borrow another owner's connection or held state", async () => {

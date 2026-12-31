@@ -15,13 +15,15 @@ export function validHuntControlLayout(
 ) {
 	const first = rows[0];
 	if (!first) return true;
-	if (first.id !== 1 || (first.protocolVersion !== 1 && first.protocolVersion !== 2)) return false;
-	if (rows.length === 1) return true;
+	if (rows.length === 1)
+		return first.id === 1 && (first.protocolVersion === 1 || first.protocolVersion === 2);
+	// Singleton readers only inspect row 1. A peer is safe only if the root
+	// itself also fences those readers, including their in-flight reservations.
 	const seen = new Set<string>();
 	for (const [index, row] of rows.entries()) {
 		if (
 			row.id !== index + 1 ||
-			row.protocolVersion !== (index === 0 ? 2 : 3) ||
+			row.protocolVersion !== 3 ||
 			row.incarnation !== first.incarnation ||
 			row.lastRestoreId !== first.lastRestoreId ||
 			!row.boundInstanceId ||

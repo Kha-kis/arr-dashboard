@@ -16,8 +16,20 @@ import {
 	prepareRuntimeSchemaExecution,
 } from "../../backup/runtime-schema-registry.js";
 import { passthroughTickWrapper } from "../../scheduler-registry/scheduler-registry.js";
+import {
+	assertSearchGrabConnectionMutation,
+	withSearchGrabConnectionTransaction,
+} from "../../search/grab-connection-guard.js";
 import { writeHuntRestoreHold } from "../hunt-restore-hold.js";
-import { readSonarrMissingConnection } from "../hunt-sonarr-witness.js";
+import {
+	markSonarrMissingOffer,
+	reserveSonarrMissingOffer,
+	reserveSonarrMissingRead,
+} from "../hunt-sonarr-admission.js";
+import {
+	readSonarrMissingConnection,
+	readSonarrMissingDispatchWitness,
+} from "../hunt-sonarr-witness.js";
 import { getHuntingScheduler } from "../scheduler.js";
 import { executeScopedSonarrMissing, getSonarrMissingAvailability } from "../sonarr-missing-run.js";
 
@@ -296,6 +308,151 @@ describe("Sonarr Missing destination authority", () => {
 		expect(reads).toEqual([]);
 	});
 
+	it("fences an entered singleton reader atomically with the first peer", async () => {
+		await save("tv");
+		await prepare("tv");
+		vi.advanceTimersByTime(hour + 1);
+		expect(await prepare("tv")).toEqual({ used: 0 });
+		const [root] = await getControls();
+		const witness = await readSonarrMissingDispatchWitness(db, owner, "tv");
+		if (!witness || !root?.budgetResetAtMs) throw new Error("Missing singleton authority");
+		const entered = {
+			incarnation: root.incarnation,
+			authorityEpoch: root.authorityEpoch,
+			ownerId: owner,
+			instanceId: "tv",
+			origin: "manual" as const,
+			connectionWitness: witness.connectionWitness,
+			policyWitness: witness.policyWitness,
+			operationDeadline: performance.now() + 15_000,
+		};
+		await reserveSonarrMissingRead(db, entered, root.budgetResetAtMs);
+		const [spent] = await getControls();
+		expect(spent).toEqual({ ...root, reservedReads: 1 });
+		await save("anime");
+		expect(await prepare("anime")).toMatchObject({
+			reason: expect.stringContaining("quiet window"),
+		});
+		const promoted = await getControls();
+		expect(promoted.map((row) => row.protocolVersion)).toEqual([3, 3]);
+		expect(promoted[0]).toEqual({ ...spent, protocolVersion: 3 });
+		await expect(reserveSonarrMissingRead(db, entered, root.budgetResetAtMs)).rejects.toThrow(
+			"Hunting local authority unavailable",
+		);
+		expect(await getControls()).toEqual(promoted);
+		expect(await prepare("tv")).toEqual({ used: 1 });
+		await save("third");
+		expect(await prepare("third")).toMatchObject({
+			reason: expect.stringContaining("quiet window"),
+		});
+		const expanded = await getControls();
+		expect(expanded.slice(0, 2)).toEqual(promoted);
+		expect(expanded[2]).toMatchObject({ id: 3, protocolVersion: 3, state: "HELD" });
+		expect(posts).toEqual([]);
+	});
+
+	it.each(["delete", "retarget", "marked", "partial receipt", "Restore", "mixed"] as const)(
+		"settles only an abandoned preparation on a connection move (%s)",
+		async (action) => {
+			await db.restoreRuntimeControl.create({
+				data: {
+					id: 1,
+					phase: "running",
+					runtimeEpoch: "fixture",
+					destinationInstallationId: "installation",
+				},
+			});
+			await enrollBoth();
+			for (const id of ["tv", "anime"]) expect(await prepare(id)).toEqual({ used: 0 });
+			const instanceId = "anime";
+			const expected = await db.serviceInstance.findUniqueOrThrow({ where: { id: instanceId } });
+			const witness = await readSonarrMissingDispatchWitness(db, owner, instanceId);
+			const peer = (await getControls())[1];
+			if (!witness || !peer) throw new Error("Missing peer authority");
+			const authority = {
+				controlId: peer.id,
+				incarnation: peer.incarnation,
+				authorityEpoch: peer.authorityEpoch,
+				ownerId: owner,
+				instanceId,
+				origin: "manual" as const,
+				connectionWitness: witness.connectionWitness,
+				policyWitness: witness.policyWitness,
+				operationDeadline: performance.now() + 15_000,
+			};
+			const reservation = await reserveSonarrMissingOffer(db, {
+				...authority,
+				target: { seriesId: 2, seasonNumber: 1, episodeIds: [20] },
+			});
+			if (action === "marked") await markSonarrMissingOffer(db, reservation, app.restoreRuntime);
+			if (action === "Restore")
+				await db.$transaction((tx) => writeHuntRestoreHold(tx, "installation", "restore"));
+			if (action === "partial receipt")
+				await db.huntDispatchClaim.update({
+					where: { operationId: reservation.operationId },
+					data: { providerCommandId: 42 },
+				});
+			const claim = await db.huntDispatchClaim.findFirstOrThrow();
+			if (action === "mixed")
+				await db.huntDispatchClaim.create({
+					data: {
+						...claim,
+						operationId: "different-epoch",
+						authorityEpoch: claim.authorityEpoch + 1n,
+					},
+				});
+			const originalClaims = await db.huntDispatchClaim.findMany({
+				orderBy: { operationId: "asc" },
+			});
+			const charged = (await getControls())[1];
+			expect(charged).toMatchObject({ reservedReads: 2, reservedOffers: 1 });
+			const move = (rollback = false) =>
+				withSearchGrabConnectionTransaction(db, async (tx) => {
+					const where = { id: instanceId };
+					const changes = { baseUrl: "https://replacement.invalid" };
+					const deleting = action === "delete";
+					await assertSearchGrabConnectionMutation(tx, {
+						userId: owner,
+						expected,
+						...(deleting ? { deleting } : { changes }),
+					});
+					if (deleting) await tx.serviceInstance.delete({ where });
+					else await tx.serviceInstance.update({ where, data: changes });
+					if (rollback) throw new Error("rollback connection change");
+				});
+			await expect(move()).rejects.toThrow("unconfirmed Hunting submission");
+			// No future nomination can be assumed. The connection edit itself
+			// must safely settle a stale preparation or leave both records intact.
+			vi.advanceTimersByTime(60_001);
+			if (action !== "delete" && action !== "retarget") {
+				await expect(move()).rejects.toThrow("unconfirmed Hunting submission");
+				expect(await db.huntDispatchClaim.findMany({ orderBy: { operationId: "asc" } })).toEqual(
+					originalClaims,
+				);
+				expect(await db.serviceInstance.findUnique({ where: { id: instanceId } })).toEqual(
+					expected,
+				);
+				expect(posts).toEqual([]);
+				return;
+			}
+			await expect(move(true)).rejects.toThrow("rollback connection change");
+			expect(await db.huntDispatchClaim.findMany()).toEqual([claim]);
+			expect(await db.serviceInstance.findUnique({ where: { id: instanceId } })).toEqual(expected);
+			await move();
+			const after = await db.serviceInstance.findUnique({ where: { id: instanceId } });
+			expect(after?.baseUrl ?? null).toBe(
+				action === "delete" ? null : "https://replacement.invalid",
+			);
+			await expect(markSonarrMissingOffer(db, reservation, app.restoreRuntime)).rejects.toThrow();
+			expect(await db.huntDispatchClaim.findMany()).toEqual([
+				{ ...claim, phase: "PROVEN_NOT_OFFERED" },
+			]);
+			expect((await getControls())[1]).toEqual(charged);
+			await executeScopedSonarrMissing(app, { id: "tv", userId: owner }, "manual");
+			expect(posts).toEqual(["tv"]);
+		},
+	);
+
 	it("keeps prior spend and binding intact and fences every row on logical Restore", async () => {
 		await save("tv");
 		const witness = await readSonarrMissingConnection(db, owner, "tv");
@@ -317,7 +474,7 @@ describe("Sonarr Missing destination authority", () => {
 		expect(await prepare("second")).toMatchObject({
 			reason: expect.stringContaining("quiet window"),
 		});
-		expect((await getControls())[0]).toEqual(original);
+		expect((await getControls())[0]).toEqual({ ...original, protocolVersion: 3 });
 		expect(await prepare("tv")).toEqual({ used: 15 });
 		const before = await getControls();
 		await expect(

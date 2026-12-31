@@ -104,7 +104,7 @@ export async function readSonarrControls(client: Ledger, input: EnrollmentInput)
 	if (
 		!row &&
 		root &&
-		(root.protocolVersion !== 2 || !root.boundInstanceId || !root.boundConnectionWitness)
+		(root.protocolVersion === 1 || !root.boundInstanceId || !root.boundConnectionWitness)
 	)
 		return { reason: "Sonarr Missing is bound to a different saved connection." } as const;
 	return { rows, row } as const;
@@ -170,7 +170,7 @@ function active(row: Control): SonarrMissingAllowance {
 		return { kind: "held", reason: "Sonarr allowance has no anchored reset" };
 	return {
 		kind: "active" as const,
-		...(row.id === 1 ? {} : { controlId: row.id }),
+		...(row.protocolVersion === 3 ? { controlId: row.id } : {}),
 		incarnation: row.incarnation,
 		authorityEpoch: row.authorityEpoch,
 		budgetResetAtMs: row.budgetResetAtMs,
@@ -312,6 +312,15 @@ export async function prepareSonarrMissingAllowance(
 					return held("Historical Hunting claims prevent fresh enrollment");
 				if (root && (await hasUncertainClaims(tx)))
 					return held("Uncertain Hunting claims keep Sonarr authority held");
+				// Fence singleton writers in the same commit that first makes a
+				// peer visible. Keep the original spend, binding and quiet window.
+				if (root?.protocolVersion === 2) {
+					const promoted = await tx.huntDispatchControl.updateMany({
+						where: whereExact(root),
+						data: { protocolVersion: 3 },
+					});
+					if (promoted.count !== 1) throw new Error("Sonarr enrollment changed");
+				}
 				const resetAtMs = huntQuietWindowEndMs(nowMs);
 				const createdRow = {
 					id: rows.length + 1,
@@ -412,7 +421,7 @@ export async function prepareSonarrMissingAllowance(
 			if (activated.count !== 1) return held("Sonarr allowance changed before activation");
 			return {
 				kind: "active" as const,
-				...(heldRow.id === 1 ? {} : { controlId: heldRow.id }),
+				...(heldRow.protocolVersion === 3 ? { controlId: heldRow.id } : {}),
 				incarnation: heldRow.incarnation,
 				authorityEpoch: heldRow.authorityEpoch + 1n,
 				budgetResetAtMs: freshReset,

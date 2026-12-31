@@ -14,7 +14,7 @@ function sonarrConnectionFixture() {
 		httpAuthEncryptionIv: null,
 	};
 	const lockHuntingControl = vi.fn().mockResolvedValue({ count: 1 });
-	const findHuntClaim = vi.fn().mockResolvedValue({ operationId: "possible-send" });
+	const findHuntClaim = vi.fn().mockResolvedValue({ phase: "DISPATCH_MARKED" });
 	const lockService = vi.fn().mockResolvedValue(1);
 	const tx = {
 		$executeRaw: lockService,
@@ -26,7 +26,7 @@ function sonarrConnectionFixture() {
 	return { tx, current, lockHuntingControl, findHuntClaim, lockService };
 }
 
-describe("connection mutation with a Sonarr dispatch mark", () => {
+describe("connection mutation with an unsettled Sonarr claim", () => {
 	it.each([
 		{ changes: { baseUrl: "http://replacement.invalid:8989" } },
 		{ changes: { enabled: false } },
@@ -49,14 +49,14 @@ describe("connection mutation with a Sonarr dispatch mark", () => {
 					provider: "SONARR",
 					ownerId: "owner",
 					instanceId: f.current.id,
-					phase: "DISPATCH_MARKED",
+					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
 				},
-				select: { operationId: true },
+				select: { phase: true },
 			});
 		},
 	);
 
-	it("allows a no-op identity submission and an identity change with no marked offer", async () => {
+	it("allows a no-op identity submission and an identity change with no unsettled offer", async () => {
 		const f = sonarrConnectionFixture();
 		await assertSearchGrabConnectionMutation(f.tx, { userId: "owner", expected: f.current });
 		expect(f.lockHuntingControl).not.toHaveBeenCalled();

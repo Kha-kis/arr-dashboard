@@ -8,6 +8,7 @@ import {
 import type { HuntDispatchCursor, Prisma, PrismaClient } from "../prisma.js";
 import { huntQuietWindowEndMs, nextAnchoredHuntResetAtMs } from "./hunt-anchored-window.js";
 import { huntSonarrBlockingClaims, normalizeHuntSonarrTarget } from "./hunt-dispatch-target.js";
+import { readSonarrControls } from "./hunt-sonarr-enrollment.js";
 import {
 	isScheduledSonarrMissingDue,
 	readSonarrMissingConnection,
@@ -24,6 +25,8 @@ import { isWantedDiscoveryCursor, type WantedCatalogCursor } from "./wanted-cove
 export type HuntAdmissionDatabase = Pick<PrismaClient, "$transaction">;
 
 export type SonarrRunAuthority = Readonly<{
+	// Protocol 3 names every slot, including the root. An absent id is a
+	// singleton witness and must never authorize work after promotion.
 	controlId?: number;
 	incarnation: string;
 	authorityEpoch: bigint;
@@ -135,7 +138,7 @@ function transactionOptions(deadline: number) {
 function controlIdentity(request: SonarrRunAuthority) {
 	return {
 		id: request.controlId ?? 1,
-		protocolVersion: (request.controlId ?? 1) === 1 ? 2 : 3,
+		protocolVersion: request.controlId === undefined ? 2 : 3,
 		incarnation: request.incarnation,
 		authorityEpoch: request.authorityEpoch,
 		state: "ACTIVE",
@@ -177,7 +180,7 @@ async function lockSonarrHuntParent(
 	// and Restore before taking the exact spender lock. Never split the ledger.
 	if ((request.controlId ?? 1) !== 1) {
 		const parent = await tx.huntDispatchControl.updateMany({
-			where: { id: 1, protocolVersion: 2, incarnation: request.incarnation, lastRestoreId: null },
+			where: { id: 1, protocolVersion: 3, incarnation: request.incarnation, lastRestoreId: null },
 			data: { authorityEpoch: { increment: 0n } },
 		});
 		if (parent.count !== 1) throw new Error("Hunting installation authority unavailable");
@@ -472,6 +475,45 @@ async function retireNoSendClaim(
 	} finally {
 		open = false;
 	}
+}
+
+// A season can disappear from Wanted before the next run. The connection
+// writer already holds the root and service locks in its Restore-admitted
+// transaction. Settle only exact, expired preparations with no receipt.
+// A live marker must win the same root lock and PREPARED transition first.
+export async function retireSonarrPreparationsForConnectionChange(
+	tx: Prisma.TransactionClient,
+	ownerId: string,
+	instanceId: string,
+) {
+	const now = BigInt(Date.now());
+	const runtime = await tx.restoreRuntimeControl.findUnique({ where: { id: 1 } });
+	if (runtime?.phase !== "running" || !runtime.destinationInstallationId || !runtime.runtimeEpoch)
+		return false;
+	const current = await readSonarrMissingConnection(tx, ownerId, instanceId);
+	if (!current) return false;
+	const binding = { ownerId, instanceId, connectionWitness: current.connectionWitness };
+	const ledger = await readSonarrControls(tx, {
+		...binding,
+		destination: runtime.destinationInstallationId,
+	});
+	if ("reason" in ledger || ledger.row?.state !== "ACTIVE" || ledger.row.protocolVersion === 1)
+		return false;
+	const { incarnation, authorityEpoch } = ledger.row;
+	// A different epoch, a missing binding or any send evidence must stay
+	// held. The caller rechecks *all* unresolved rows before allowing commit.
+	const retired = await tx.huntDispatchClaim.updateMany({
+		where: {
+			...binding,
+			incarnation,
+			authorityEpoch,
+			provider: "SONARR",
+			reservedAtMs: { gt: 0n, lt: now - ABANDONED_PREPARATION_AGE_MS },
+			...preparedWithoutReceipt,
+		},
+		data: { phase: "PROVEN_NOT_OFFERED" },
+	});
+	return retired.count > 0;
 }
 
 /** Retire only an aged, exact PREPARED row before attempting an overlapping reservation. */

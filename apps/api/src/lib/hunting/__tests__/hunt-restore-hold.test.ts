@@ -84,7 +84,7 @@ describe("destination-local Hunting hold in replacement", () => {
 		{ lastRestoreId: "different-restore" },
 		{ incarnation: "different-installation" },
 	])("rejects a malformed secondary allowance before fencing any row: %o", async (change) => {
-		const root = { ...active, protocolVersion: 2, budgetResetAtMs: 1_800_000n };
+		const root = { ...active, protocolVersion: 3, budgetResetAtMs: 1_800_000n };
 		const secondary = {
 			...root,
 			id: 2,
@@ -101,6 +101,17 @@ describe("destination-local Hunting hold in replacement", () => {
 	it.each([
 		[{ ...active, incarnation: "other-destination" }],
 		[{ ...active, protocolVersion: 2 }],
+		[{ ...active, protocolVersion: 3, budgetResetAtMs: 1_800_000n }],
+		[
+			{ ...active, protocolVersion: 2, budgetResetAtMs: 1_800_000n },
+			{
+				...active,
+				id: 2,
+				protocolVersion: 3,
+				boundInstanceId: "peer",
+				budgetResetAtMs: 1_800_000n,
+			},
+		],
 		[{ ...active, authorityEpoch: -1n }],
 		[{ ...active, boundConnectionWitness: null }],
 		[{ ...active, lastRestoreId: restoreId }],
