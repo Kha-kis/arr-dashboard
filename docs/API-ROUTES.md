@@ -979,6 +979,8 @@ acknowledgement or positive rejection, a permitted connection deletion preserves
 recorded Grab outcome history. A concurrent connection conflict requires reviewing
 current state; it never authorizes an automatic provider retry.
 
+### Hunting
+
 When Hunting searches are paused, `GET /api/hunting/status` supplies
 `searchPauseReason`. A paused manual trigger returns HTTP 503. A fully paused
 build also refuses the scheduler toggle. Saved settings, search history and
@@ -988,11 +990,12 @@ Status also exposes per-instance `missingPauseReason`, `upgradePauseReason`,
 `missingHoldReason`, and `nextMissingEligibleAt`. In builds where
 Sonarr Missing is enabled, ARR can offer one native season search for a
 finished, wholly wanted standard season. The v2.25.4 release supports only
-Sonarr `5.0.0.3041` for this path. This source revision supports
-`5.0.0.3041` and `5.0.0.3119`. Any other reported version yields an
-unsupported-version hold after one charged system-status read. A failed or
-unreadable status response leaves the scope unverifiable. Neither outcome
-submits a command. ARR verifies the entire season under current filters and checks the
+Sonarr `5.0.0.3041` for this path. This source revision admits Sonarr
+`5.0.0` builds from `3041` onward to discovery. Other versions stop after
+one charged system-status read. A missing, malformed or changing version
+prevents submission. A connection named Anime can search a standard series,
+but anime and daily series stay out of season searches.
+ARR verifies the entire season under current filters and checks the
 active-count limit and overlapping download or import work separately. The
 queue threshold compares a complete active-count sample immediately before
 dispatch: a count equal to or above the configured limit pauses the search.
@@ -1009,11 +1012,25 @@ allowance and charge both reads and dispatch reservations. Insufficient
 remaining allowance returns HTTP 429 with `nextEligibleAt` when ARR can verify
 the reset time. A cap below the minimum for one verified season needs a
 configuration change. An unverified allowance is displayed as unknown.
-Initial enrollment requires one saved Sonarr connection. Once active, its
-unchanged binding can continue using the same allowance and claims when
-additional connections are saved. Those connections remain ineligible for
-Hunting. A credential or endpoint change on the bound connection and a Restore
-hold both require recovery review. When a Hunting submission remains
+Each saved Sonarr connection can enroll separately after a full hour of
+observed quiet. A restart during enrollment requires a new quiet hour.
+Use separate endpoints and API keys for each server. New enrollment waits
+if saved connections share an endpoint or key, belong to different owners,
+or cannot be verified. Disabled connections cannot hunt. Adding another
+connection preserves the existing allowance and search history.
+
+Matching series and season IDs can represent the same search through
+different connections. ARR withholds overlapping searches across connections
+even when the servers may be independent. Only the original binding can
+apply its re-search interval to its acknowledged search. Matching older
+history on another Sonarr connection blocks a search while retained.
+An unresolved submission holds searches on other connections even if
+their IDs differ. ARR does not compare titles or deduplicate the same
+media under different IDs across separate libraries. A changed or removed binding needs
+review before replacement. Restore holds all allowances for recovery review.
+Older builds that expect one allowance may refuse Restore after a second
+connection has enrolled. Preserve the local database and pending claims
+and use a compatible build for recovery. When a Hunting submission remains
 unconfirmed, an identity change or removal of that connection returns HTTP 409.
 The connection edit does not cancel the submission or permit it to be retried.
 
@@ -1032,7 +1049,7 @@ budget.
 Authenticated operators can inspect one verified Sonarr series with
 `GET /api/hunting/wanted-coverage/:instanceId?mode=missing` or `mode=cutoff`.
 In this source revision, the read-only `mode=missing` diagnostic supports
-Sonarr `5.0.0.3041` and `5.0.0.3119`. The `mode=cutoff` diagnostic
+the same Sonarr `5.0.0` builds from `3041` onward. The `mode=cutoff` diagnostic
 supports only `5.0.0.3041`.
 It returns an observed series count or an unavailable state and always marks
 global coverage incomplete. A response may include an `after` and `witness`

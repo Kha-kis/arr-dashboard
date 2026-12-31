@@ -313,7 +313,11 @@ describe("dormant Sonarr Missing admission", () => {
 describe("no-send recovery isolation", () => {
 	it("retires only the expired PREPARED row for the current runtime authority", async () => {
 		const f = fixture();
-		const abandoned = { operationId: "older-prepared", reservedAtMs: BigInt(Date.now()) - 90_000n };
+		const abandoned = {
+			operationId: "older-prepared",
+			instanceId: "sonarr",
+			reservedAtMs: BigInt(Date.now()) - 90_000n,
+		};
 		await expect(
 			retireAbandonedSonarrPreparation(f.db, runtime, request(), abandoned),
 		).resolves.toBe(true);
@@ -339,7 +343,11 @@ describe("no-send recovery isolation", () => {
 
 	it("does not retire a live preparation or one that lost a competing mark or Restore ticket", async () => {
 		const f = fixture();
-		const current = { operationId: "current-prepared", reservedAtMs: BigInt(Date.now()) };
+		const current = {
+			operationId: "current-prepared",
+			instanceId: "sonarr",
+			reservedAtMs: BigInt(Date.now()),
+		};
 		await expect(retireAbandonedSonarrPreparation(f.db, runtime, request(), current)).resolves.toBe(
 			false,
 		);

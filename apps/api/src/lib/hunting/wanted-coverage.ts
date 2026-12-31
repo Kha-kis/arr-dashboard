@@ -513,10 +513,12 @@ export async function readBoundedSonarrMissingSelection(
 	// Keep the prior budget: version, two discovery pages, two series details
 	// and two complete (at most six pages each) observations of the selected scope.
 	const read = makeBoundedReader(fetch, operationDeadline, MAX_READS + 2);
+	let providerVersion: SupportedSonarrMissingVersion;
 	try {
 		const version = versionSchema.parse(await readJson(read, "/api/v3/system/status"));
 		if (!isSupportedSonarrMissingVersion(version.version))
 			return { ...providerUnavailable, reason: "unsupported-version" } as const;
+		providerVersion = version.version;
 		if (observation) observation.providerVersion = version.version;
 	} catch {
 		return providerUnavailable;
@@ -565,7 +567,7 @@ export async function readBoundedSonarrMissingSelection(
 		for (const [id, memberSeries] of discovery.membership) {
 			if (memberSeries === seriesId && !scope.episodes.has(id)) return unavailable;
 		}
-		return { ...selected, status: "scoped", scope } as const;
+		return { ...selected, status: "scoped", scope, providerVersion } as const;
 	} catch {
 		return unavailable;
 	}

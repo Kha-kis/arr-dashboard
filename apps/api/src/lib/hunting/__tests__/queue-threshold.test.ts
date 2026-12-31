@@ -404,6 +404,7 @@ async function makeScopedSonarr(
 	const db = {
 		...lookup,
 		huntDispatchControl: {
+			findMany: vi.fn(async () => [{ ...control }]),
 			findUnique: vi.fn(async ({ where }: { where: { boundConnectionWitness?: string } }) => {
 				if (
 					where.boundConnectionWitness !== undefined &&
@@ -902,27 +903,30 @@ describe("sanitized Sonarr Missing refusal evidence", () => {
 		expect(f.warn.mock.calls).toEqual([[overlapEvent("invalid-identity"), reportMessage]]);
 	});
 
-	it("records an already verified version when discovery fails", async () => {
-		const f = await makeScopedSonarr({
-			status: () => Response.json({ appName: "Sonarr", version: "5.0.0.3119" }),
-			discovery: () => ({}),
-		});
-		expect(await f.run()).toMatchObject({ message: unavailableScope, status: "partial" });
-		expect(f.wire()).toEqual(reads(discoveryReads.slice(0, 2)));
-		expect(f.spend()).toEqual([2, 0]);
-		expect(f.claimTransitions).toEqual([]);
-		expect(f.warn.mock.calls).toEqual([
-			[
-				{
-					category: "sonarr-missing-refusal",
-					stage: "discovery",
-					reason: "read-unavailable",
-					providerVersion: "5.0.0.3119",
-				},
-				reportMessage,
-			],
-		]);
-	});
+	it.each(["5.0.0.3119", "5.0.0.3190"])(
+		"records a verified %s when discovery fails",
+		async (version) => {
+			const f = await makeScopedSonarr({
+				status: () => Response.json({ appName: "Sonarr", version }),
+				discovery: () => ({}),
+			});
+			expect(await f.run()).toMatchObject({ message: unavailableScope, status: "partial" });
+			expect(f.wire()).toEqual(reads(discoveryReads.slice(0, 2)));
+			expect(f.spend()).toEqual([2, 0]);
+			expect(f.claimTransitions).toEqual([]);
+			expect(f.warn.mock.calls).toEqual([
+				[
+					{
+						category: "sonarr-missing-refusal",
+						stage: "discovery",
+						reason: "read-unavailable",
+						providerVersion: version,
+					},
+					reportMessage,
+				],
+			]);
+		},
+	);
 
 	it.each([
 		{

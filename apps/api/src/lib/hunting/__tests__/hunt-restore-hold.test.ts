@@ -77,8 +77,41 @@ describe("destination-local Hunting hold in replacement", () => {
 	});
 
 	it.each([
+		{ id: 3 },
+		{ protocolVersion: 2 },
+		{ boundInstanceId: active.boundInstanceId },
+		{ boundConnectionWitness: null },
+		{ lastRestoreId: "different-restore" },
+		{ incarnation: "different-installation" },
+	])("rejects a malformed secondary allowance before fencing any row: %o", async (change) => {
+		const root = { ...active, protocolVersion: 3, budgetResetAtMs: 1_800_000n };
+		const secondary = {
+			...root,
+			id: 2,
+			protocolVersion: 3,
+			boundInstanceId: "second",
+			boundConnectionWitness: "second-connection",
+			...change,
+		};
+		const f = fixture([root, secondary]);
+		await expect(writeHuntRestoreHold(f.tx, destination, restoreId)).rejects.toThrow();
+		expect(f.updateMany).not.toHaveBeenCalled();
+	});
+
+	it.each([
 		[{ ...active, incarnation: "other-destination" }],
 		[{ ...active, protocolVersion: 2 }],
+		[{ ...active, protocolVersion: 3, budgetResetAtMs: 1_800_000n }],
+		[
+			{ ...active, protocolVersion: 2, budgetResetAtMs: 1_800_000n },
+			{
+				...active,
+				id: 2,
+				protocolVersion: 3,
+				boundInstanceId: "peer",
+				budgetResetAtMs: 1_800_000n,
+			},
+		],
 		[{ ...active, authorityEpoch: -1n }],
 		[{ ...active, boundConnectionWitness: null }],
 		[{ ...active, lastRestoreId: restoreId }],

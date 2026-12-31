@@ -1,4 +1,5 @@
 import type { Prisma } from "../prisma.js";
+import { validHuntControlLayout } from "./hunt-control-layout.js";
 
 export type HuntRestoreTransaction = Pick<
 	Prisma.TransactionClient,
@@ -39,7 +40,10 @@ export async function writeHuntRestoreHold(
 ): Promise<void> {
 	if (!destination || !restoreId) refuse();
 
-	const rows = await tx.huntDispatchControl.findMany({ select: controlSelection, take: 2 });
+	const rows = await tx.huntDispatchControl.findMany({
+		select: controlSelection,
+		orderBy: { id: "asc" },
+	});
 	const current = rows[0];
 	if (!current) {
 		const claims = await tx.huntDispatchClaim.findMany({ select: { operationId: true }, take: 1 });
@@ -59,26 +63,28 @@ export async function writeHuntRestoreHold(
 		return;
 	}
 
-	if (
-		rows.length !== 1 ||
-		current.id !== 1 ||
-		(current.protocolVersion !== 1 && current.protocolVersion !== 2) ||
-		current.incarnation !== destination ||
-		current.authorityEpoch < 0n ||
-		current.authorityEpoch >= maximumEpoch ||
-		current.lastRestoreId === restoreId ||
-		(current.state === "ACTIVE" &&
-			(!current.boundInstanceId ||
-				!current.boundConnectionWitness ||
-				(current.protocolVersion === 2 &&
-					(typeof current.budgetResetAtMs !== "bigint" || current.budgetResetAtMs <= 0n))))
-	) {
-		refuse();
+	// Every allowance is installation-local. Validate the entire set before
+	// fencing it in root-first order inside the replacement transaction.
+	if (!validHuntControlLayout(rows)) refuse();
+	for (const row of rows) {
+		if (
+			row.incarnation !== destination ||
+			row.authorityEpoch < 0n ||
+			row.authorityEpoch >= maximumEpoch ||
+			row.lastRestoreId === restoreId ||
+			(row.state === "ACTIVE" &&
+				(!row.boundInstanceId ||
+					!row.boundConnectionWitness ||
+					(row.protocolVersion !== 1 &&
+						(typeof row.budgetResetAtMs !== "bigint" || row.budgetResetAtMs <= 0n))))
+		)
+			refuse();
 	}
-
-	const result = await tx.huntDispatchControl.updateMany({
-		where: current,
-		data: { state: "HELD", authorityEpoch: { increment: 1n }, lastRestoreId: restoreId },
-	});
-	if (result.count !== 1) refuse();
+	for (const row of rows) {
+		const result = await tx.huntDispatchControl.updateMany({
+			where: row,
+			data: { state: "HELD", authorityEpoch: { increment: 1n }, lastRestoreId: restoreId },
+		});
+		if (result.count !== 1) refuse();
+	}
 }
