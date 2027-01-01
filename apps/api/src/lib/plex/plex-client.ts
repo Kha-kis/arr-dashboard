@@ -1788,7 +1788,17 @@ export class PlexClient {
 			throw new Error("Plex request timeout is invalid");
 		}
 		this.readContext?.signal.throwIfAborted();
-		this.readContext?.onRequest(readPhase(path));
+		const phase = readPhase(path);
+		this.readContext?.onRequest(phase);
+		// Metadata paths can contain a whole batch of watched episode IDs.
+		// Keep both operational errors and shared validation categories independent of the batch.
+		const pathname = path.split("?")[0] ?? path;
+		const category =
+			phase !== "metadata"
+				? pathname
+				: pathname.endsWith("/allLeaves")
+					? "/library/metadata/:id/allLeaves"
+					: "/library/metadata/:ids";
 		const url = new URL(`${this.baseUrl}${path}`);
 
 		const headers: Record<string, string> = {
@@ -1849,8 +1859,11 @@ export class PlexClient {
 		}
 
 		if (!response.ok) {
-			this.log.warn({ status: response.status, path }, "Plex API non-OK response");
-			throw new PlexResponseError(response.status, response.statusText);
+			this.log.warn({ status: response.status, phase }, "Plex API non-OK response");
+			throw new PlexResponseError(
+				response.status,
+				phase === "metadata" ? phase : response.statusText,
+			);
 		}
 
 		const contentType = response.headers.get("content-type") ?? "";
@@ -1868,20 +1881,21 @@ export class PlexClient {
 					throw new PlexReadInterruptedError("Plex response body interrupted");
 				}
 				throw new Error(
-					`Plex API: invalid JSON response (path: ${path}, status: ${response.status})`,
+					`Plex API: invalid JSON response (path: ${category}, status: ${response.status})`,
 				);
 			}
 			if (!options?.schema) {
-				throw new Error(`Plex API: schema required for JSON responses (path: ${path})`);
+				throw new Error(`Plex API: schema required for JSON responses (path: ${category})`);
 			}
-			const category = path.split("?")[0] ?? path;
 			reportReadPhase("validation");
 			return parseUpstreamOrThrow(raw, options.schema, { integration: "plex", category });
 		}
 
 		// Non-JSON responses (e.g., from POST /library/sections/{id}/refresh)
 		if (options?.schema) {
-			throw new Error(`Plex API: expected JSON response but got ${contentType} (path: ${path})`);
+			throw new Error(
+				`Plex API: expected JSON response (path: ${category}, status: ${response.status})`,
+			);
 		}
 		return undefined as T;
 	}
