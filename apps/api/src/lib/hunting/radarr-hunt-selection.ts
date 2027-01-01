@@ -47,6 +47,11 @@ const movieSchema = z.object({
 		})
 		.nullish(),
 });
+// A complete Wanted page can include rows that cannot themselves be nominated.
+const wantedMovieSchema = movieSchema.extend({
+	status: z.enum([...movieStatuses, "deleted"]),
+	releaseDate: date.nullish(),
+});
 const pageSchema = z.object({
 	page: positiveId,
 	pageSize: positiveId,
@@ -77,6 +82,7 @@ type NominationInput = Readonly<{
 
 type Target = Readonly<{ movieId: number; tmdbId: number }>;
 type Movie = z.infer<typeof movieSchema>;
+type WantedMovie = z.infer<typeof wantedMovieSchema>;
 
 const withheld = { kind: "withheld" } as const;
 
@@ -103,8 +109,8 @@ function readPage(read: Observation, page: number, size: number, budget: number)
 	return value;
 }
 
-function readMovie(raw: unknown) {
-	const result = movieSchema.safeParse(raw);
+function readMovie<T extends WantedMovie>(raw: unknown, schema: z.ZodType<T>) {
+	const result = schema.safeParse(raw);
 	if (!result.success) return;
 	const row = result.data;
 	if (
@@ -122,7 +128,7 @@ function readMovie(raw: unknown) {
 	return { ...row, tags: [...row.tags].sort((a, b) => a - b) };
 }
 
-function projection(row: Movie) {
+function projection(row: WantedMovie) {
 	const { movieFile: _file, qualityCutoffNotMet: _cutoff, ...metadata } = row;
 	return metadata;
 }
@@ -137,9 +143,9 @@ function readWanted(
 	if (!result) return;
 	const ids = new Set<number>();
 	const tmdbIds = new Set<number>();
-	const rows: Movie[] = [];
+	const rows: WantedMovie[] = [];
 	for (const record of result.records) {
-		const row = readMovie(record);
+		const row = readMovie(record, wantedMovieSchema);
 		if (!row || ids.has(row.id) || tmdbIds.has(row.tmdbId) || row.hasFile !== (kind === "cutoff"))
 			return;
 		ids.add(row.id);
@@ -200,10 +206,10 @@ export function readRadarrHuntNomination(input: NominationInput) {
 	const second = readWanted(input.wantedReads[1], kind, page);
 	if (!first || !second || JSON.stringify(first) !== JSON.stringify(second)) return withheld;
 	const nominated = first.rows.find((row) => row.id === movieId);
-	if (!nominated) return withheld;
+	if (nominated?.releaseDate == null || nominated.status === "deleted") return withheld;
 
-	const before = readMovie(bodyOf(input.movieReads[0], MAX_MOVIE_BYTES));
-	const after = readMovie(bodyOf(input.movieReads[1], MAX_MOVIE_BYTES));
+	const before = readMovie(bodyOf(input.movieReads[0], MAX_MOVIE_BYTES), movieSchema);
+	const after = readMovie(bodyOf(input.movieReads[1], MAX_MOVIE_BYTES), movieSchema);
 	if (
 		!before ||
 		!after ||

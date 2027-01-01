@@ -79,6 +79,84 @@ describe("Radarr Wanted evidence", () => {
 		},
 	);
 
+	describe.each(["missing", "upgrade"] as const)("%s Wanted page neighbors", (mode) => {
+		const input = proof(mode);
+		const nominee = mode === "missing" ? missing : cutoff;
+		const neighbor = {
+			...nominee,
+			id: 22,
+			tmdbId: 1022,
+			movieFileId: mode === "missing" ? 0 : 622,
+		};
+		const { releaseDate: _releaseDate, ...undated } = neighbor;
+		const read = (rows: unknown[]) => ({ ...page(rows), kind: input.wantedReads[0].kind });
+
+		it.each([
+			["null date", { ...neighbor, releaseDate: null }],
+			["omitted date", undated],
+			["deleted status", { ...neighbor, status: "deleted" }],
+		] as const)("keeps an eligible nominee beside a row with %s", (_, row) => {
+			const wanted = read([row, nominee]);
+			expect(readRadarrHuntNomination({ ...input, wantedReads: [wanted, wanted] })).toEqual({
+				kind: "observed",
+				mode,
+				movieId: nominee.id,
+				tmdbId: nominee.tmdbId,
+				movieFileId: nominee.movieFileId,
+			});
+		});
+
+		it.each([
+			["null date", { ...neighbor, releaseDate: null }],
+			["omitted date", undated],
+			["deleted status", { ...neighbor, status: "deleted" }],
+		] as const)("withholds a nominee with %s even when exact reads agree", (_, row) => {
+			const wanted = read([row, nominee]);
+			const exact = ok(
+				mode === "missing"
+					? row
+					: { ...row, movieFile: { ...movieFile, id: neighbor.movieFileId, movieId: neighbor.id } },
+			);
+			expect(
+				readRadarrHuntNomination({
+					...input,
+					movieId: neighbor.id,
+					wantedReads: [wanted, wanted],
+					movieReads: [exact, exact],
+				}),
+			).toEqual({ kind: "withheld" });
+		});
+
+		it.each([
+			["malformed date", { ...neighbor, releaseDate: "not-a-date" }],
+			["unknown status", { ...neighbor, status: "unknown" }],
+			["duplicate ID", { ...undated, id: nominee.id }],
+			["duplicate TMDB ID", { ...undated, tmdbId: nominee.tmdbId }],
+			["invalid identity", { ...neighbor, status: "deleted", id: 0 }],
+			[
+				"wrong file membership",
+				{ ...undated, hasFile: !nominee.hasFile, movieFileId: nominee.hasFile ? 0 : 9 },
+			],
+		] as const)("withholds the page for %s beside an eligible nominee", (_, row) => {
+			const wanted = read([row, nominee]);
+			expect(readRadarrHuntNomination({ ...input, wantedReads: [wanted, wanted] })).toEqual({
+				kind: "withheld",
+			});
+		});
+
+		it("withholds when a noneligible neighbor changes between reads", () => {
+			expect(
+				readRadarrHuntNomination({
+					...input,
+					wantedReads: [
+						read([{ ...neighbor, releaseDate: null }, nominee]),
+						read([{ ...neighbor, releaseDate: null, qualityProfileId: 4 }, nominee]),
+					],
+				}),
+			).toEqual({ kind: "withheld" });
+		});
+	});
+
 	it("can inspect one complete late page without inferring global membership", () => {
 		const late = { ...page([missing], 500, 685, 342001), kind: "missing" as const };
 		expect(
