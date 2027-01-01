@@ -23,6 +23,12 @@ export const envSchema = z
 		DATABASE_URL: z.string().optional(),
 		// Preserve existing SQLite databases unless an operator explicitly selects a mode.
 		SQLITE_JOURNAL_MODE: z.enum(["preserve", "wal", "delete"]).default("preserve"),
+		// Invalid operator input leaves Hunting recovery closed without blocking API startup.
+		HUNT_SONARR_RECOVERY_APPROVAL: z
+			.string()
+			.regex(/^v1\.\d{13}\.[a-f0-9]{64}$/)
+			.optional()
+			.catch(undefined),
 		// Optional - will be auto-generated if not provided
 		ENCRYPTION_KEY: z.string().min(32).optional(),
 		SESSION_COOKIE_SECRET: z.string().min(32).optional(),

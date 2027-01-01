@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerProtectedRoutes } from "../../bootstrap/protected-routes.js";
+import { envSchema } from "../../config/env.js";
 import { createTestPrismaClient } from "../../lib/__tests__/test-prisma.js";
 import { ArrClientFactory } from "../../lib/arr/client-factory.js";
 import { Encryptor } from "../../lib/auth/encryption.js";
@@ -159,8 +160,20 @@ describe("owner-confirmed Sonarr Hunting recovery", () => {
 		await schema.backup(file);
 		db = createTestPrismaClient(file);
 		await db.user.create({ data: { id: owner, username: "synthetic" } });
+		vi.useFakeTimers({ toFake: ["Date", "performance"] });
+		await boot();
+		await save("tv");
+		expect((await prepare("tv")).reason).toContain("quiet window");
+		vi.advanceTimersByTime(hour + 1);
+		expect(await prepare("tv")).toEqual({ used: 0 });
+	});
+	async function boot(approval?: string, userId = owner) {
 		app = Fastify();
-		setupAuthInjection(app);
+		app.decorate(
+			"config",
+			envSchema.parse({ NODE_ENV: "test", HUNT_SONARR_RECOVERY_APPROVAL: approval }),
+		);
+		setupAuthInjection(app, { id: userId, username: "admin" });
 		registerTestErrorHandler(app);
 		app.decorate("prisma", db);
 		app.decorate("encryptor", encryptor);
@@ -174,18 +187,270 @@ describe("owner-confirmed Sonarr Hunting recovery", () => {
 		registerProtectedRoutes(app);
 		await app.ready();
 		request = createInjectAuthenticated(app);
-		vi.useFakeTimers({ toFake: ["Date", "performance"] });
-		await save("tv");
-		expect((await prepare("tv")).reason).toContain("quiet window");
-		vi.advanceTimersByTime(hour + 1);
-		expect(await prepare("tv")).toEqual({ used: 0 });
-	});
+	}
+	async function restart(approval?: string, userId = owner) {
+		await app.close();
+		await db.$disconnect();
+		db = createTestPrismaClient(join(directory, "test.db"));
+		await boot(approval, userId);
+	}
 	afterEach(async () => {
 		vi.useRealTimers();
 		await app.close();
 		await db.$disconnect();
 		await rm(directory, { recursive: true, force: true });
 	});
+
+	async function approvalRequest() {
+		const result = await start("new");
+		expect(result.statusCode).toBe(409);
+		expect(result.headers["cache-control"]).toContain("no-store");
+		expect(result.json()).not.toHaveProperty("tag");
+		expect(result.json()).not.toHaveProperty("challengeId");
+		const { deploymentApproval, approvalExpiresAt } = result.json();
+		expect(deploymentApproval).toMatch(/^v1\.\d{13}\.[0-9a-f]{64}$/);
+		expect(approvalExpiresAt).toBe(new Date(Date.now() + 15 * 60_000).toISOString());
+		return deploymentApproval as string;
+	}
+
+	it("requires a scoped startup approval and independent live proof after a read-only legacy attempt", async () => {
+		const original = await readSonarrMissingDispatchWitness(db, owner, "tv");
+		const initial = await control();
+		await reserveSonarrMissingRead(
+			db,
+			{
+				incarnation: destination,
+				authorityEpoch: initial.authorityEpoch,
+				instanceId: "tv",
+				ownerId: owner,
+				connectionWitness: original!.connectionWitness,
+				policyWitness: original!.policyWitness,
+				origin: "manual",
+				operationDeadline: performance.now() + 15000,
+			},
+			initial.budgetResetAtMs!,
+		);
+		const before = await control();
+		expect(before).toMatchObject({ reservedReads: 1, reservedOffers: 0 });
+		await recreate();
+		const grant = await approvalRequest();
+		expect(await control()).toEqual(before);
+		expect(
+			(
+				await request("POST", `${endpoint}new`, {
+					body: { action: "challenge", deploymentApproval: grant },
+				})
+			).statusCode,
+		).toBe(400);
+		app.config.HUNT_SONARR_RECOVERY_APPROVAL = grant;
+		expect((await start("new")).statusCode).toBe(409);
+		expect(raw).not.toHaveBeenCalled();
+		await restart(grant);
+		const ticket = await challenge("new");
+		expect(await control()).toEqual(before);
+		expect(raw).not.toHaveBeenCalled();
+		const result = await Promise.all([confirm(ticket, "new"), confirm(ticket, "new")]);
+		expect(result.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+		expect(result.find((r) => r.statusCode === 200)?.json()).toEqual({
+			state: "HELD",
+			queued: false,
+			nextEligibleAt: new Date(Date.now() + hour).toISOString(),
+		});
+		const held = await control();
+		const current = await readSonarrMissingDispatchWitness(db, owner, "new");
+		expect(held).toEqual({
+			...before,
+			state: "HELD",
+			authorityEpoch: before.authorityEpoch + 1n,
+			protocolVersion: 4,
+			boundInstanceId: "new",
+			boundConnectionWitness: current!.connectionWitness,
+			budgetResetAtMs: BigInt(Date.now() + hour),
+		});
+		expect(await db.huntDispatchClaim.count()).toBe(0);
+		expect(await db.huntMovieDispatchClaim.count()).toBe(0);
+		expect(raw.mock.calls.map(([, path]) => path)).toEqual([
+			"/api/v3/system/status",
+			"/api/v3/tag",
+		]);
+		expect(JSON.stringify(raw.mock.calls)).not.toContain(grant);
+		await restart(grant);
+		expect((await start("new")).statusCode).toBe(409);
+		expect((await confirm(ticket, "new")).statusCode).toBe(409);
+		expect((await prepare("new")).used).toBeNull();
+		expect(await control()).toEqual(held);
+		expect(raw).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(["tampered", "too old", "future", "withdrawn", "monotonic expiry"] as const)(
+		"withholds a %s deployment approval before any read",
+		async (mode) => {
+			await recreate();
+			let approval = await approvalRequest();
+			if (mode === "tampered")
+				approval = approval.slice(0, -1) + (approval.endsWith("0") ? "1" : "0");
+			if (mode === "too old") vi.advanceTimersByTime(900_000);
+			if (mode === "future") vi.setSystemTime(Date.now() - 1);
+			await restart(mode === "withdrawn" ? undefined : approval);
+			if (mode === "monotonic expiry") {
+				const wall = Date.now();
+				vi.advanceTimersByTime(900_000);
+				vi.setSystemTime(wall);
+			}
+			if (mode === "future") vi.advanceTimersByTime(1);
+			const result = await start("new");
+			expect(result.statusCode).toBe(409);
+			expect(result.json()).not.toHaveProperty("tag");
+			expect(raw).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		"account",
+		"saved URL",
+		"policy",
+		"old binding",
+		"epoch",
+		"read count",
+		"installation",
+	] as const)("requires a new startup approval after a change to the %s", async (mode) => {
+		await recreate();
+		const approval = await approvalRequest();
+		if (mode === "account") {
+			await db.user.update({ where: { id: owner }, data: { id: "replacement" } });
+		}
+		if (mode === "saved URL")
+			await db.serviceInstance.update({
+				where: { id: "new" },
+				data: { baseUrl: "https://different.invalid" },
+			});
+		if (mode === "policy") {
+			const config = await db.huntConfig.findUniqueOrThrow({ where: { instanceId: "new" } });
+			await db.huntConfig.update({
+				where: { instanceId: "new" },
+				data: { hourlyApiCap: 150, updatedAt: config.updatedAt },
+			});
+		}
+		if (mode === "old binding")
+			await db.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { boundConnectionWitness: "f".repeat(64) },
+			});
+		if (mode === "epoch")
+			await db.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { authorityEpoch: { increment: 1n } },
+			});
+		if (mode === "read count")
+			await db.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { reservedReads: 1 },
+			});
+		if (mode === "installation") {
+			const replacement = randomUUID();
+			vi.mocked(requireRestoreRuntimeDestination).mockResolvedValue(replacement);
+			await db.huntDispatchControl.update({ where: { id: 1 }, data: { incarnation: replacement } });
+		}
+		const before = await control();
+		await restart(approval, mode === "account" ? "replacement" : owner);
+		const result = await start("new");
+		expect(result.statusCode).toBe(409);
+		expect(result.json().error).toContain("Deployment approval");
+		expect(result.json()).not.toHaveProperty("tag");
+		expect(raw).not.toHaveBeenCalled();
+		expect(await control()).toEqual(before);
+	});
+
+	it.each([
+		"locked",
+		"password change",
+		"spent offer",
+		"older receipt",
+		"other cursor",
+		"mixed cursor",
+		"Restore",
+		"alias",
+	] as const)("does not propose fresh host approval for %s", async (mode) => {
+		if (mode === "older receipt") {
+			await settled();
+			await db.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { authorityEpoch: { increment: 1n }, reservedOffers: 0 },
+			});
+		}
+		await recreate();
+		if (mode === "alias") await save("peer");
+		if (mode === "locked")
+			await db.user.update({
+				where: { id: owner },
+				data: { lockedUntil: new Date(Date.now() + hour) },
+			});
+		if (mode === "password change")
+			await db.user.update({ where: { id: owner }, data: { mustChangePassword: true } });
+		if (mode === "spent offer")
+			await db.huntDispatchControl.update({
+				where: { id: 1 },
+				data: { reservedReads: 3, reservedOffers: 1 },
+			});
+		if (mode === "Restore")
+			await db.$transaction((tx) => writeHuntRestoreHold(tx, destination, "restored"));
+		if (mode === "other cursor" || mode === "mixed cursor") {
+			const cursor = {
+				instanceId: "other",
+				incarnation: destination,
+				authorityEpoch: 1n,
+				connectionWitness: "e".repeat(64),
+				policyWitness: "b".repeat(64),
+				scope: "CATALOG" as const,
+				afterId: 1,
+				throughId: 2,
+			};
+			if (mode === "other cursor")
+				await db.huntDispatchCursor.create({ data: { ...cursor, seriesId: 0 } });
+			else
+				await db.huntModeCursor.create({
+					data: { ...cursor, provider: "RADARR", ownerId: owner, mode: "MISSING", scopeId: 0 },
+				});
+		}
+		const before = await control();
+		const result = await start("new");
+		expect(result.statusCode).toBe(409);
+		expect(result.json()).not.toHaveProperty("deploymentApproval");
+		expect(result.json()).not.toHaveProperty("tag");
+		expect(raw).not.toHaveBeenCalled();
+		expect(await control()).toEqual(before);
+	});
+
+	it.each(["expiry", "lost proof", "missing tag", "new claim", "account lock", "Restore"] as const)(
+		"blocks %s after deployment approval and preserves the intervening evidence",
+		async (mode) => {
+			await recreate();
+			const approval = await approvalRequest();
+			await restart(approval);
+			if (mode === "expiry") vi.advanceTimersByTime(899_999);
+			const ticket = await challenge("new");
+			if (mode === "lost proof") await restart(approval);
+			let before = await control();
+			tags = async () => {
+				if (mode === "expiry") vi.advanceTimersByTime(1);
+				if (mode === "new claim") await settled();
+				if (mode === "account lock")
+					await db.user.update({
+						where: { id: owner },
+						data: { lockedUntil: new Date(Date.now() + hour) },
+					});
+				if (mode === "Restore")
+					await db.$transaction((tx) => writeHuntRestoreHold(tx, destination, "restore"));
+				before = await control();
+				return Response.json(mode === "missing tag" ? [] : [{ id: 1, label: tag }]);
+			};
+			expect((await confirm(ticket, "new")).statusCode).toBe(409);
+			expect((await confirm(ticket, "new")).statusCode).toBe(409);
+			expect(raw).toHaveBeenCalledTimes(mode === "lost proof" ? 0 : 2);
+			expect(await db.huntDispatchClaim.count()).toBe(mode === "new claim" ? 1 : 0);
+			expect(await control()).toEqual(before);
+		},
+	);
 
 	it("keeps the healthy binding active but withholds a URL change and a recreated ID before any read", async () => {
 		const before = await control();

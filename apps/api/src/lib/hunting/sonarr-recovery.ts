@@ -29,6 +29,7 @@ export const recoveryRequest = z.discriminatedUnion("action", [
 ]);
 
 const lifetime = 5 * 60_000;
+const approvalLifetime = 15 * 60_000;
 const transaction = { isolationLevel: "Serializable", timeout: 5_000 } as const;
 const operationId = z.uuidv4();
 const witness = /^[0-9a-f]{64}$/;
@@ -119,7 +120,10 @@ async function snapshot(
 	);
 	const saved = await readSonarrMissingConnection(tx, ownerId, instanceId);
 	requireEvidence(saved && saved.connectionWitness !== row.boundConnectionWitness);
-	const users = await tx.user.findMany({ select: { id: true }, take: 2 });
+	const users = await tx.user.findMany({
+		select: { id: true, createdAt: true, mustChangePassword: true, lockedUntil: true },
+		take: 2,
+	});
 	const peers = await tx.serviceInstance.findMany({
 		where: { OR: [{ service: "SONARR" }, { id: row.boundInstanceId }] },
 		select: { id: true },
@@ -133,7 +137,6 @@ async function snapshot(
 	);
 	const policy = await tx.huntConfig.findUnique({
 		where: { instanceId, instance: { userId: ownerId } },
-		select: { id: true, updatedAt: true, huntMissingEnabled: true, huntUpgradesEnabled: true },
 	});
 	requireEvidence(
 		policy && !policy.huntMissingEnabled && !policy.huntUpgradesEnabled,
@@ -148,6 +151,7 @@ async function snapshot(
 	let identified = row.boundInstanceId === instanceId;
 	let offset: string | undefined;
 	let offers = 0;
+	let hasClaims = false;
 	for (;;) {
 		const claims = await tx.huntDispatchClaim.findMany({
 			where: offset ? { operationId: { gt: offset } } : {},
@@ -155,6 +159,7 @@ async function snapshot(
 			take: 256,
 		});
 		for (const claim of claims) {
+			hasClaims = true;
 			requireEvidence(
 				settled(claim, row, ownerId),
 				"Unresolved or inconsistent Hunting history prevents recovery.",
@@ -168,17 +173,63 @@ async function snapshot(
 		if (claims.length < 256) break;
 		offset = claims[claims.length - 1]!.operationId;
 	}
-	// A deleted connection has no owner field left on the control. Even a
-	// single current account could have replaced the original account.
-	requireEvidence(
-		identified,
-		"The deleted connection lacks surviving proof of ownership. Keep Hunting paused for review.",
-	);
 	requireEvidence(offers >= row.reservedOffers);
-	return { row, saved, fingerprint: digest.digest("hex") };
+	// A replacement account could be the only account. A deleted ID with no
+	// receipts needs separate host approval for a new enrollment, never an
+	// inference that this user owned the original connection.
+	if (!identified) {
+		const user = users[0];
+		requireEvidence(
+			!hasClaims &&
+				!user.mustChangePassword &&
+				(!user.lockedUntil || user.lockedUntil.getTime() <= Date.now()) &&
+				!(await tx.huntModeCursor.findFirst({ select: { instanceId: true } })) &&
+				!(await tx.huntDispatchCursor.findFirst({
+					where: {
+						OR: [
+							{ instanceId: { not: row.boundInstanceId } },
+							{ incarnation: { not: destination } },
+							{ connectionWitness: { not: row.boundConnectionWitness } },
+							{ authorityEpoch: { lte: 0n } },
+							{ authorityEpoch: { gt: row.authorityEpoch } },
+						],
+					},
+					select: { instanceId: true },
+				})),
+		);
+		include(user);
+	}
+	return { row, saved, fingerprint: digest.digest("hex"), needsApproval: !identified };
+}
+
+type DeploymentApproval = { value: string; boot: number; start: number };
+
+function approvalValue(fingerprint: string, issued: number) {
+	const digest = createHash("sha256")
+		.update(JSON.stringify(["arr-dashboard/sonarr/fresh-enrollment/v1", issued, fingerprint]))
+		.digest("hex");
+	return `v1.${issued}.${digest}`;
+}
+
+function approvalExpiry(approval: DeploymentApproval, fingerprint: string) {
+	const issued = Number(approval.value.split(".")[1]);
+	const elapsed = performance.now() - approval.start;
+	const now = Date.now();
+	const expires = issued + approvalLifetime;
+	requireEvidence(
+		issued <= approval.boot &&
+			now >= approval.boot &&
+			now < expires &&
+			elapsed >= 0 &&
+			approval.boot + elapsed < expires &&
+			approval.value === approvalValue(fingerprint, issued),
+		"Deployment approval expired or no longer matches. Remove it and restart before requesting a new one.",
+	);
+	return expires;
 }
 
 type Challenge = {
+	approval?: DeploymentApproval;
 	challengeId: string;
 	tag: string;
 	fingerprint: string;
@@ -187,6 +238,7 @@ type Challenge = {
 };
 
 function checkFresh(proof: Challenge) {
+	if (proof.approval) approvalExpiry(proof.approval, proof.fingerprint);
 	const wall = Date.now() - proof.issued;
 	const elapsed = performance.now() - proof.start;
 	requireEvidence(wall >= 0 && wall < lifetime && elapsed >= 0 && elapsed < lifetime, changed);
@@ -196,7 +248,10 @@ async function recover(app: FastifyInstance, binding: Binding, proof: Challenge)
 	const { prisma, restoreRuntime } = app;
 	const checkBinding = async (tx: Prisma.TransactionClient) => {
 		const current = await snapshot(tx, binding);
-		requireEvidence(current.fingerprint === proof.fingerprint, changed);
+		requireEvidence(
+			current.fingerprint === proof.fingerprint && current.needsApproval === !!proof.approval,
+			changed,
+		);
 		checkFresh(proof);
 		return current;
 	};
@@ -283,6 +338,9 @@ async function recover(app: FastifyInstance, binding: Binding, proof: Challenge)
 }
 
 export function createSonarrRecovery(app: FastifyInstance) {
+	// Capture only the deployment value supplied at boot. The request cannot set it.
+	const value = app.config?.HUNT_SONARR_RECOVERY_APPROVAL;
+	const startup = value ? { value, boot: Date.now(), start: performance.now() } : undefined;
 	// One outstanding challenge for the installation. Consumed before the
 	// first await. Restart, rejection or an uncertain commit never retries it.
 	let pending: Challenge | undefined;
@@ -300,21 +358,34 @@ export function createSonarrRecovery(app: FastifyInstance) {
 				const destination = await requireRestoreRuntimeDestination(app.restoreRuntime);
 				const binding = { ownerId, instanceId, destination };
 				if (input.action === "challenge") {
-					const { fingerprint } = await app.prisma.$transaction(
+					const { fingerprint, needsApproval } = await app.prisma.$transaction(
 						(tx) => snapshot(tx, binding),
 						transaction,
 					);
+					const issued = Date.now();
+					const approval = needsApproval ? startup : undefined;
+					if (needsApproval && !approval) {
+						return {
+							error: "The deployment administrator must approve a fresh enrollment at startup.",
+							deploymentApproval: approvalValue(fingerprint, issued),
+							approvalExpiresAt: new Date(issued + approvalLifetime).toISOString(),
+						};
+					}
+					const expires = approval
+						? Math.min(issued + lifetime, approvalExpiry(approval, fingerprint))
+						: issued + lifetime;
 					pending = {
 						fingerprint,
+						approval,
 						challengeId: randomBytes(16).toString("hex"),
 						tag: `arr-hunt-${randomBytes(16).toString("hex")}`,
-						issued: Date.now(),
+						issued,
 						start: performance.now(),
 					};
 					return {
 						challengeId: pending.challengeId,
 						tag: pending.tag,
-						expiresAt: new Date(pending.issued + lifetime).toISOString(),
+						expiresAt: new Date(expires).toISOString(),
 					};
 				}
 				requireEvidence(proof, changed);
