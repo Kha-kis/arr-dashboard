@@ -1158,6 +1158,9 @@ transaction refuses the newer allowance.
    address independently of Dashboard and keep any configured URL base when
    appending `/api/v3/tag`. Send the Sonarr API key in the `X-Api-Key`
    header and keep it private.
+   Prefer HTTPS. Plain HTTP can expose the API key on untrusted networks.
+   If you use HTTP, send these requests only over a trusted local network
+   or through a protected tunnel. Do not follow redirects with the key attached.
    - Use `GET /api/v3/tag` to check that the label is absent. If it already
      exists, leave it alone and request a fresh challenge.
    - Send `POST /api/v3/tag` with `Content-Type: application/json` and
