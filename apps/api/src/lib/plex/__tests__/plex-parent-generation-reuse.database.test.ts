@@ -123,7 +123,21 @@ async function fixture(positiveOnly = false, itemCount = 1) {
 			rawObserved: items.length,
 			reason: null,
 		})),
-		getHistory: vi.fn(async () => []),
+		// Complete parents need one attributable event per reported play.
+		getHistory: vi.fn(async () =>
+			items.flatMap(({ ratingKey, viewCount }) =>
+				Array.from({ length: viewCount ?? 0 }, (_, index) => ({
+					historyKey: `event-${ratingKey}-${index}`,
+					type: "episode",
+					ratingKey: `episode-${ratingKey}`,
+					grandparentRatingKey: ratingKey,
+					librarySectionID: "shows",
+					accountID: 1,
+					title: "Test episode",
+					viewedAt: 1_732_000_000 - index,
+				})),
+			),
+		),
 		verifyHistorySnapshot: vi.fn(async () => undefined),
 		getOnDeck: vi.fn(async () => []),
 	} as unknown as PlexClient;
@@ -889,6 +903,30 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 		},
 	);
 
+	it("does not reuse complete attribution when reported plays lose their history", async () => {
+		const f = await fixture();
+		expect(await f.refresh()).toMatchObject({ kind: "authoritative-snapshot" });
+		const complete = await f.status();
+
+		vi.mocked(f.client.getHistory).mockResolvedValue([]);
+		expect(await f.refresh()).toMatchObject({ kind: "positive-observation" });
+		const partial = await f.status();
+		expect(partial.generationId).not.toBe(complete.generationId);
+		expect(JSON.parse(partial.generationMetadata!).coverageReceipt.domains).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ domain: "watch-count", evidence: "complete" }),
+				expect.objectContaining({ domain: "watch-attribution", evidence: "unknown" }),
+			]),
+		);
+		expect(
+			await prisma.plexCache.findFirstOrThrow({ where: { instanceId: f.instance.id } }),
+		).toMatchObject({ watchCount: 2, lastWatchedAt: null, watchedByUsers: "[]" });
+
+		vi.mocked(f.client.getHistory).mockReset();
+		expect(await f.refresh()).toMatchObject({ kind: "authoritative-snapshot" });
+		expect((await f.status()).generationId).not.toBe(partial.generationId);
+	});
+
 	it.each([
 		["title", "Renamed show"],
 		["viewCount", 3],
@@ -906,6 +944,10 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 		Object.assign(f.items[0]!, { [field]: value });
 		expect(await f.refresh()).toMatchObject({ kind: "authoritative-snapshot" });
 		expect((await f.status()).generationId).not.toBe(before.generationId);
+		if (field === "viewCount")
+			expect(
+				await prisma.plexCache.findFirstOrThrow({ where: { instanceId: f.instance.id } }),
+			).toMatchObject({ watchCount: value, lastWatchedAt: new Date(1_732_000_000_000) });
 	});
 
 	it("retains equivalence across reordered rows and detects a persisted difference beyond row 500", async () => {
@@ -1005,6 +1047,7 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 		"missing ledger",
 		"corrupt ledger",
 		"count mismatch",
+		"persisted watch count mismatch",
 		"old row binding",
 	])("repairs %s through the ordinary new-generation publication", async (problem) => {
 		const f = await fixture();
@@ -1036,6 +1079,13 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 			});
 		if (problem === "count mismatch")
 			await prisma.cacheRefreshStatus.update({ where: { id: before.id }, data: { itemCount: 2 } });
+		if (problem === "persisted watch count mismatch")
+			expect(
+				await prisma.plexCache.updateMany({
+					where: { instanceId: f.instance.id, watchCount: 2 },
+					data: { watchCount: 0 },
+				}),
+			).toEqual({ count: 1 });
 		if (problem === "old row binding")
 			await prisma.plexCache.updateMany({
 				where: { instanceId: f.instance.id },
@@ -1050,6 +1100,10 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 			lastAttemptResult: "success",
 		});
 		expect(JSON.parse(after.generationMetadata!).version).toBe(6);
+		if (problem === "persisted watch count mismatch")
+			expect(
+				await prisma.plexCache.findFirstOrThrow({ where: { instanceId: f.instance.id } }),
+			).toMatchObject({ watchCount: 2 });
 	});
 
 	it("keeps distinct owners and instances isolated and rejects a crossed owner snapshot", async () => {
@@ -1132,7 +1186,7 @@ describe("Plex identical parent publication on disposable SQLite", () => {
 
 	it("separates collection membership and exact watch facts from unknown evidence in Cleanup preview", async () => {
 		const f = await fixture(false, 2);
-		Object.assign(f.items[0]!, { Collection: [{ tag: "Keep" }] });
+		Object.assign(f.items[0]!, { viewCount: 1, Collection: [{ tag: "Keep" }] });
 		f.items[1]!.viewCount = 0;
 		const seen = {
 			historyKey: "event-a",
