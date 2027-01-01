@@ -154,7 +154,9 @@ export const ModelName = {
   QuiEventLog: 'QuiEventLog',
   HuntDispatchControl: 'HuntDispatchControl',
   HuntDispatchCursor: 'HuntDispatchCursor',
-  HuntDispatchClaim: 'HuntDispatchClaim'
+  HuntDispatchClaim: 'HuntDispatchClaim',
+  HuntMovieDispatchClaim: 'HuntMovieDispatchClaim',
+  HuntModeCursor: 'HuntModeCursor'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -2176,6 +2178,48 @@ export const HuntDispatchClaimScalarFieldEnum = {
 } as const
 
 export type HuntDispatchClaimScalarFieldEnum = (typeof HuntDispatchClaimScalarFieldEnum)[keyof typeof HuntDispatchClaimScalarFieldEnum]
+
+
+export const HuntMovieDispatchClaimScalarFieldEnum = {
+  operationId: 'operationId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  provider: 'provider',
+  mode: 'mode',
+  ownerId: 'ownerId',
+  instanceId: 'instanceId',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  movieId: 'movieId',
+  tmdbId: 'tmdbId',
+  movieFileId: 'movieFileId',
+  phase: 'phase',
+  reservedAtMs: 'reservedAtMs',
+  markedAtMs: 'markedAtMs',
+  acknowledgedAtMs: 'acknowledgedAtMs',
+  providerCommandId: 'providerCommandId',
+  providerStatus: 'providerStatus'
+} as const
+
+export type HuntMovieDispatchClaimScalarFieldEnum = (typeof HuntMovieDispatchClaimScalarFieldEnum)[keyof typeof HuntMovieDispatchClaimScalarFieldEnum]
+
+
+export const HuntModeCursorScalarFieldEnum = {
+  instanceId: 'instanceId',
+  provider: 'provider',
+  mode: 'mode',
+  scope: 'scope',
+  scopeId: 'scopeId',
+  ownerId: 'ownerId',
+  incarnation: 'incarnation',
+  authorityEpoch: 'authorityEpoch',
+  connectionWitness: 'connectionWitness',
+  policyWitness: 'policyWitness',
+  afterId: 'afterId',
+  throughId: 'throughId'
+} as const
+
+export type HuntModeCursorScalarFieldEnum = (typeof HuntModeCursorScalarFieldEnum)[keyof typeof HuntModeCursorScalarFieldEnum]
 
 
 export const SortOrder = {

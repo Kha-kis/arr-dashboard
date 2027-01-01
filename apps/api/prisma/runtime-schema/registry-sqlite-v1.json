@@ -1,11 +1,11 @@
 {
 	"formatVersion": 1,
-	"schemaSourceSha256": "ef5f7289d44998efdc3f33598654afc7942c0ecc06702545d25b1ecb81c6861a",
-	"applicationModelCount": 104,
+	"schemaSourceSha256": "a4b230a4491d6333519108d23efbc346f568566bf66ea2379488997e366468a7",
+	"applicationModelCount": 106,
 	"registry": {
 		"provider": "sqlite",
 		"version": 1,
-		"targetDigest": "de1f82946d10dc11b8834afccb961c4dc2a2f8e122481a4e4efc9fe06e400761",
+		"targetDigest": "65eab311195cc09cd80169b1ba62713b061d52afadc1380c9f0a45ee09fd6fac",
 		"tables": [
 			{
 				"target": {
@@ -249,6 +249,138 @@
 					"throughId": "column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5"
 				},
 				"addIndexAtoms": {},
+				"addForeignKeyAtoms": {}
+			},
+			{
+				"target": {
+					"name": "HuntModeCursor",
+					"columns": [
+						{ "name": "instanceId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "provider", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "mode", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "scope", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "scopeId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "ownerId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "incarnation", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "authorityEpoch", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{
+							"name": "connectionWitness",
+							"type": "TEXT",
+							"nullable": false,
+							"defaultValue": null
+						},
+						{ "name": "policyWitness", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "afterId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "throughId", "type": "INTEGER", "nullable": false, "defaultValue": null }
+					],
+					"primaryKey": ["instanceId", "provider", "mode", "scope", "scopeId"],
+					"indexes": [],
+					"foreignKeys": [],
+					"rowCount": 0
+				},
+				"createAtom": "table:e88fcc4f1c64b4e73995263cabb6498a5d087c04af02bff4c5152f10eca54f70",
+				"addColumnAtoms": {
+					"ownerId": "column:3bc6e37937332a484b45a7c4c484944202a59b15f0fd15e59b6b082a8a969080",
+					"incarnation": "column:4c595744b1923da72f68bf8facfe81489e9616a7a91d50cbf934142ca87a86ef",
+					"authorityEpoch": "column:cc69495b337fcf7345ffc7a05cee7babd7efe018a43ba18e98145b43c2ae9bf8",
+					"connectionWitness": "column:642a96bbe39f36e6b0adcb1c67e509d2de8cf6796a304ba46dfbb32608692240",
+					"policyWitness": "column:0dd1d450bee2660484c205ea2f71b8719dc65a1de4dd3dddb9d749ad1b51727f",
+					"afterId": "column:2a8bcb0438a25a8846acef4197a613848039bcb2947fc0563fe17892c9a97444",
+					"throughId": "column:f1238c310faae590ea20ed48f31486e5ad09d3d758f086b7481d9cdb3b02d962"
+				},
+				"addIndexAtoms": {},
+				"addForeignKeyAtoms": {}
+			},
+			{
+				"target": {
+					"name": "HuntMovieDispatchClaim",
+					"columns": [
+						{ "name": "operationId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "incarnation", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "authorityEpoch", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{ "name": "provider", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "mode", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "ownerId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "instanceId", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{
+							"name": "connectionWitness",
+							"type": "TEXT",
+							"nullable": false,
+							"defaultValue": null
+						},
+						{ "name": "policyWitness", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "movieId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "tmdbId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "movieFileId", "type": "INTEGER", "nullable": false, "defaultValue": null },
+						{ "name": "phase", "type": "TEXT", "nullable": false, "defaultValue": null },
+						{ "name": "reservedAtMs", "type": "BIGINT", "nullable": false, "defaultValue": null },
+						{ "name": "markedAtMs", "type": "BIGINT", "nullable": true, "defaultValue": null },
+						{
+							"name": "acknowledgedAtMs",
+							"type": "BIGINT",
+							"nullable": true,
+							"defaultValue": null
+						},
+						{
+							"name": "providerCommandId",
+							"type": "INTEGER",
+							"nullable": true,
+							"defaultValue": null
+						},
+						{ "name": "providerStatus", "type": "TEXT", "nullable": true, "defaultValue": null }
+					],
+					"primaryKey": ["operationId"],
+					"indexes": [
+						{
+							"name": "HuntMovieDispatchClaim_provider_movieId_idx",
+							"unique": false,
+							"columns": ["provider", "movieId"],
+							"predicate": null,
+							"valid": true
+						},
+						{
+							"name": "HuntMovieDispatchClaim_provider_phase_idx",
+							"unique": false,
+							"columns": ["provider", "phase"],
+							"predicate": null,
+							"valid": true
+						},
+						{
+							"name": "HuntMovieDispatchClaim_provider_tmdbId_idx",
+							"unique": false,
+							"columns": ["provider", "tmdbId"],
+							"predicate": null,
+							"valid": true
+						}
+					],
+					"foreignKeys": [],
+					"rowCount": 0
+				},
+				"createAtom": "table:064975c149a951e796fcaa0e889c4e399c91e43c155195c8abee1b90fdf1d5da",
+				"addColumnAtoms": {
+					"incarnation": "column:8cac53241510a7bcf06119a4a6e3d5e4d2dff053d980aab0cc13be2375ee81b2",
+					"authorityEpoch": "column:2140aacf0f87242b6b7b4c8fa430bdf0fcf04e92998526f0db95469b7dbd39b5",
+					"provider": "column:889b31ad834a587a3c322abe55672796905ffaf61752ba4791f2d82d8cf446e8",
+					"mode": "column:77499044513ff694295b31353bbd7bedb7e33fcf51f4db8c0a53f022f6d9325f",
+					"ownerId": "column:49d286794846a29fff8b7c293322dc2d93439e1fc64617d5642b4e8b2bac5258",
+					"instanceId": "column:aa31b17587bd81c121f64812798ca2485c34c4975f92dcca1d10ce4e631ce5ed",
+					"connectionWitness": "column:c0f754cda152d34d7863ca04f37f92aaa2c7ef7872a41e85ffe3d43022e60fd6",
+					"policyWitness": "column:32d5d06432041daaceac0cbcf96edc760619375dc4b45e3159ccc8a58f9d8925",
+					"movieId": "column:266e1a643b81ff7234c09d36f798dae1b4523b417677eb5aa9cc5c1452456c8c",
+					"tmdbId": "column:6c492197f88a681597923a05739949ab41d1d0ac3102cb7f22680d31f194c386",
+					"movieFileId": "column:a8599943dcc5bfb1e3f8daed95b6c0ee3191afa5b1fb8061bf14011a36da24fc",
+					"phase": "column:bcf90d3064001a40590ca145e246ba7960f2827eaec5174058f015acfb8cca52",
+					"reservedAtMs": "column:1e8c6bd81ef99947571b199aba56c401fd5ed1b354b3f888e4633676f9e5470d",
+					"markedAtMs": "column:a946bf7884967bade7cfc6e47c44befd8afac324b6e5f10fb79b21374e6aec1c",
+					"acknowledgedAtMs": "column:5fa64968060d8d936f42a809070fe3a246004f3ba1724db380214dc9924d9613",
+					"providerCommandId": "column:666b1fab3a786cd842d2db8d4089842e0b3b1c761084cd8e5cc82b174c7ab829",
+					"providerStatus": "column:21a15586b39b347cffbcb1a6327f4ad3838cdc78acc831818d6868531a219472"
+				},
+				"addIndexAtoms": {
+					"HuntMovieDispatchClaim_provider_movieId_idx": "index:7e75e69df6c5f0ab3b654227018669bd20936953b8a6abbd1bfd7f117ea6ab63",
+					"HuntMovieDispatchClaim_provider_phase_idx": "index:6385895372edaf89aa3d0b4cbc22c3785f282cb4e44595e8a9f5874fd23bd9cd",
+					"HuntMovieDispatchClaim_provider_tmdbId_idx": "index:df1ebdf8d8b2a9a29a213c2cdefc99f1f1d1dd0c2da274ac4775fc4e3240abc6"
+				},
 				"addForeignKeyAtoms": {}
 			},
 			{
@@ -9054,6 +9186,8 @@
 			"table:b6286164707993754a7ad1ea903e1803d809bd3f41e43b5f3bded8defdc1aa61",
 			"table:8f0ebfd73b922ae8c8a8c4871fe709542553a2cd34b5164cf89c02b13d198fd2",
 			"table:085011defc89c748638ca244ea46aaa8715c6c538ae59fcf417e491994b6163c",
+			"table:e88fcc4f1c64b4e73995263cabb6498a5d087c04af02bff4c5152f10eca54f70",
+			"table:064975c149a951e796fcaa0e889c4e399c91e43c155195c8abee1b90fdf1d5da",
 			"table:f3a101e1e0d1cb7cefd2611ab0399bebf446b6fc9bc56a0b0eee2c4f0d7fd670",
 			"table:876fb817c572bd71b39f8a74affbcb0e3177ad02ae7cce7e243e008f1385d618",
 			"table:464c19fd7bd64143665eab95a9f4a3d4dd9fb2ab2a97c77dce22c0fcfe8bece9",
@@ -9189,6 +9323,30 @@
 			"column:b4615b0d7cdf3249c3f141ce438eca16de5d42f0d34f57bbd64913804bee4949",
 			"column:7f9fdaee5d90ac4662f0d62588628a1253aa59dc35ef3f49c99fdcd985efcf36",
 			"column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5",
+			"column:3bc6e37937332a484b45a7c4c484944202a59b15f0fd15e59b6b082a8a969080",
+			"column:4c595744b1923da72f68bf8facfe81489e9616a7a91d50cbf934142ca87a86ef",
+			"column:cc69495b337fcf7345ffc7a05cee7babd7efe018a43ba18e98145b43c2ae9bf8",
+			"column:642a96bbe39f36e6b0adcb1c67e509d2de8cf6796a304ba46dfbb32608692240",
+			"column:0dd1d450bee2660484c205ea2f71b8719dc65a1de4dd3dddb9d749ad1b51727f",
+			"column:2a8bcb0438a25a8846acef4197a613848039bcb2947fc0563fe17892c9a97444",
+			"column:f1238c310faae590ea20ed48f31486e5ad09d3d758f086b7481d9cdb3b02d962",
+			"column:8cac53241510a7bcf06119a4a6e3d5e4d2dff053d980aab0cc13be2375ee81b2",
+			"column:2140aacf0f87242b6b7b4c8fa430bdf0fcf04e92998526f0db95469b7dbd39b5",
+			"column:889b31ad834a587a3c322abe55672796905ffaf61752ba4791f2d82d8cf446e8",
+			"column:77499044513ff694295b31353bbd7bedb7e33fcf51f4db8c0a53f022f6d9325f",
+			"column:49d286794846a29fff8b7c293322dc2d93439e1fc64617d5642b4e8b2bac5258",
+			"column:aa31b17587bd81c121f64812798ca2485c34c4975f92dcca1d10ce4e631ce5ed",
+			"column:c0f754cda152d34d7863ca04f37f92aaa2c7ef7872a41e85ffe3d43022e60fd6",
+			"column:32d5d06432041daaceac0cbcf96edc760619375dc4b45e3159ccc8a58f9d8925",
+			"column:266e1a643b81ff7234c09d36f798dae1b4523b417677eb5aa9cc5c1452456c8c",
+			"column:6c492197f88a681597923a05739949ab41d1d0ac3102cb7f22680d31f194c386",
+			"column:a8599943dcc5bfb1e3f8daed95b6c0ee3191afa5b1fb8061bf14011a36da24fc",
+			"column:bcf90d3064001a40590ca145e246ba7960f2827eaec5174058f015acfb8cca52",
+			"column:1e8c6bd81ef99947571b199aba56c401fd5ed1b354b3f888e4633676f9e5470d",
+			"column:a946bf7884967bade7cfc6e47c44befd8afac324b6e5f10fb79b21374e6aec1c",
+			"column:5fa64968060d8d936f42a809070fe3a246004f3ba1724db380214dc9924d9613",
+			"column:666b1fab3a786cd842d2db8d4089842e0b3b1c761084cd8e5cc82b174c7ab829",
+			"column:21a15586b39b347cffbcb1a6327f4ad3838cdc78acc831818d6868531a219472",
 			"column:cffec041e6a4ae0ba0641de011e9db972d6436c5c09266d8075ca0de17a1604c",
 			"column:038d9c411389025b7eabb9e3217084fdc647b5e77d3b92e74317536309d72b95",
 			"column:35b2618489fd3a0d69d67c2c04ded65cd33389f05b3328ccef69120d57986e84",
@@ -10343,6 +10501,9 @@
 			"index:9440f6d054c45ac954d378c3749fbb93b9a609b9eec7bb63abbbc1ac1d90143e",
 			"index:7248b5530d584848e37f78bcc0de3128ba6a031c640fb05e07d810dde7b0b743",
 			"index:8c0282a3ec8fb056905e30d0192bdeff2eb082dd56099650e0cc854b73498313",
+			"index:7e75e69df6c5f0ab3b654227018669bd20936953b8a6abbd1bfd7f117ea6ab63",
+			"index:6385895372edaf89aa3d0b4cbc22c3785f282cb4e44595e8a9f5874fd23bd9cd",
+			"index:df1ebdf8d8b2a9a29a213c2cdefc99f1f1d1dd0c2da274ac4775fc4e3240abc6",
 			"index:72ce2da256dd5c1de12165caedad188aba723edb256e37caca876ea403da8e16",
 			"index:facefdaee2d370045ad4ed2927089f9f79563c8bf742ac03abcee338c93a9912",
 			"index:a798b7cada94c5550a277b5d256d877b11122f4dc4d934db59b5c08444214a28",
@@ -10648,6 +10809,22 @@
 			"objectName": "HuntDispatchCursor",
 			"sql": "CREATE TABLE \"HuntDispatchCursor\" (\n    \"instanceId\" TEXT NOT NULL,\n    \"scope\" TEXT NOT NULL,\n    \"seriesId\" INTEGER NOT NULL,\n    \"incarnation\" TEXT NOT NULL,\n    \"authorityEpoch\" BIGINT NOT NULL,\n    \"connectionWitness\" TEXT NOT NULL,\n    \"policyWitness\" TEXT NOT NULL,\n    \"afterId\" INTEGER NOT NULL,\n    \"throughId\" INTEGER NOT NULL,\n\n    PRIMARY KEY (\"instanceId\", \"scope\", \"seriesId\")\n);",
 			"sha256": "e7757bd08862b5b9e5862dfe2fd813b7209ec1ce9d9e8712e0e1852a1e06d77f"
+		},
+		{
+			"id": "table:e88fcc4f1c64b4e73995263cabb6498a5d087c04af02bff4c5152f10eca54f70",
+			"kind": "table",
+			"tableName": "HuntModeCursor",
+			"objectName": "HuntModeCursor",
+			"sql": "CREATE TABLE \"HuntModeCursor\" (\n    \"instanceId\" TEXT NOT NULL,\n    \"provider\" TEXT NOT NULL,\n    \"mode\" TEXT NOT NULL,\n    \"scope\" TEXT NOT NULL,\n    \"scopeId\" INTEGER NOT NULL,\n    \"ownerId\" TEXT NOT NULL,\n    \"incarnation\" TEXT NOT NULL,\n    \"authorityEpoch\" BIGINT NOT NULL,\n    \"connectionWitness\" TEXT NOT NULL,\n    \"policyWitness\" TEXT NOT NULL,\n    \"afterId\" INTEGER NOT NULL,\n    \"throughId\" INTEGER NOT NULL,\n\n    PRIMARY KEY (\"instanceId\", \"provider\", \"mode\", \"scope\", \"scopeId\")\n);",
+			"sha256": "77b2d67415c8b22d22610a91b9a8bd713cc858603872d356ce282f96a4b17884"
+		},
+		{
+			"id": "table:064975c149a951e796fcaa0e889c4e399c91e43c155195c8abee1b90fdf1d5da",
+			"kind": "table",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "HuntMovieDispatchClaim",
+			"sql": "CREATE TABLE \"HuntMovieDispatchClaim\" (\n    \"operationId\" TEXT NOT NULL PRIMARY KEY,\n    \"incarnation\" TEXT NOT NULL,\n    \"authorityEpoch\" BIGINT NOT NULL,\n    \"provider\" TEXT NOT NULL,\n    \"mode\" TEXT NOT NULL,\n    \"ownerId\" TEXT NOT NULL,\n    \"instanceId\" TEXT NOT NULL,\n    \"connectionWitness\" TEXT NOT NULL,\n    \"policyWitness\" TEXT NOT NULL,\n    \"movieId\" INTEGER NOT NULL,\n    \"tmdbId\" INTEGER NOT NULL,\n    \"movieFileId\" INTEGER NOT NULL,\n    \"phase\" TEXT NOT NULL,\n    \"reservedAtMs\" BIGINT NOT NULL,\n    \"markedAtMs\" BIGINT,\n    \"acknowledgedAtMs\" BIGINT,\n    \"providerCommandId\" INTEGER,\n    \"providerStatus\" TEXT\n);",
+			"sha256": "8838a35799517d38d019699e7602c9cc706abacae5cae843b12fa4c1ba66eb24"
 		},
 		{
 			"id": "table:f3a101e1e0d1cb7cefd2611ab0399bebf446b6fc9bc56a0b0eee2c4f0d7fd670",
@@ -11728,6 +11905,198 @@
 			"objectName": "throughId",
 			"sql": "ALTER TABLE \"HuntDispatchCursor\" ADD COLUMN \"throughId\" INTEGER NOT NULL;",
 			"sha256": "e078630a74da7007c5fca8388c60a4bb816dbc220a9744a7bdf5d9ccd12d3182"
+		},
+		{
+			"id": "column:3bc6e37937332a484b45a7c4c484944202a59b15f0fd15e59b6b082a8a969080",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "ownerId",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"ownerId\" TEXT NOT NULL;",
+			"sha256": "89e3450b44b711d8890b0bd8d883bf38e35daa86891759a8fe57450814303332"
+		},
+		{
+			"id": "column:4c595744b1923da72f68bf8facfe81489e9616a7a91d50cbf934142ca87a86ef",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "incarnation",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"incarnation\" TEXT NOT NULL;",
+			"sha256": "d05e0fef9ec38e0e3c7e7e1689793db1498f7c0ddd8071b38eef86f63a4fb2a4"
+		},
+		{
+			"id": "column:cc69495b337fcf7345ffc7a05cee7babd7efe018a43ba18e98145b43c2ae9bf8",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "authorityEpoch",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"authorityEpoch\" BIGINT NOT NULL;",
+			"sha256": "c4dda60f00cab940789cf44e330f75b00bbc368c78948a6c237e4baa973d1739"
+		},
+		{
+			"id": "column:642a96bbe39f36e6b0adcb1c67e509d2de8cf6796a304ba46dfbb32608692240",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "connectionWitness",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"connectionWitness\" TEXT NOT NULL;",
+			"sha256": "839f43b1e774e7fd6774319c1f8c2ec3f4299a9f32f9b10d0e245ceeed1ef74d"
+		},
+		{
+			"id": "column:0dd1d450bee2660484c205ea2f71b8719dc65a1de4dd3dddb9d749ad1b51727f",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "policyWitness",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"policyWitness\" TEXT NOT NULL;",
+			"sha256": "de2a953e7a6f0a006c9837a28e713ee928b041a0b8b1557ffea58924ea375345"
+		},
+		{
+			"id": "column:2a8bcb0438a25a8846acef4197a613848039bcb2947fc0563fe17892c9a97444",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "afterId",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"afterId\" INTEGER NOT NULL;",
+			"sha256": "1c60b9b46184c5ecd8c967f8e9f0b46c2aceb6afcf8b6261adebaffc65bb442a"
+		},
+		{
+			"id": "column:f1238c310faae590ea20ed48f31486e5ad09d3d758f086b7481d9cdb3b02d962",
+			"kind": "column",
+			"tableName": "HuntModeCursor",
+			"objectName": "throughId",
+			"sql": "ALTER TABLE \"HuntModeCursor\" ADD COLUMN \"throughId\" INTEGER NOT NULL;",
+			"sha256": "8ad541f5e43c350b84c1e7b4077ba1775a07d4c45770fe193b00fb90f2de728e"
+		},
+		{
+			"id": "column:8cac53241510a7bcf06119a4a6e3d5e4d2dff053d980aab0cc13be2375ee81b2",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "incarnation",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"incarnation\" TEXT NOT NULL;",
+			"sha256": "8f3e20f3be98d4aa5a31317482942dde73b81a9677b95b0d0ccf906da3ab26b4"
+		},
+		{
+			"id": "column:2140aacf0f87242b6b7b4c8fa430bdf0fcf04e92998526f0db95469b7dbd39b5",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "authorityEpoch",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"authorityEpoch\" BIGINT NOT NULL;",
+			"sha256": "a67d354af8f4c3878e541ff735a614764fd9450c09d4b00903981e2853673ce1"
+		},
+		{
+			"id": "column:889b31ad834a587a3c322abe55672796905ffaf61752ba4791f2d82d8cf446e8",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "provider",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"provider\" TEXT NOT NULL;",
+			"sha256": "1d02ae8a7e37b9c7a6363dc89cbc7dbed984245f021bca890afa10f16272bcb0"
+		},
+		{
+			"id": "column:77499044513ff694295b31353bbd7bedb7e33fcf51f4db8c0a53f022f6d9325f",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "mode",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"mode\" TEXT NOT NULL;",
+			"sha256": "fd77e09f597f519e66c03bc542504eb23a9916eb383d3b2ed31f1b69a9437378"
+		},
+		{
+			"id": "column:49d286794846a29fff8b7c293322dc2d93439e1fc64617d5642b4e8b2bac5258",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "ownerId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"ownerId\" TEXT NOT NULL;",
+			"sha256": "6fe8d6778f17b774ad1764b52bfaa96e806382a91d3d6c3dff766f39e42c24bb"
+		},
+		{
+			"id": "column:aa31b17587bd81c121f64812798ca2485c34c4975f92dcca1d10ce4e631ce5ed",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "instanceId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"instanceId\" TEXT NOT NULL;",
+			"sha256": "a5ad0840f76a81dd806d33770a17e40acac411e839366bb96f5248e3d53feb9c"
+		},
+		{
+			"id": "column:c0f754cda152d34d7863ca04f37f92aaa2c7ef7872a41e85ffe3d43022e60fd6",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "connectionWitness",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"connectionWitness\" TEXT NOT NULL;",
+			"sha256": "cd9fe0a18302e9b67ab283a327ad9292fc2290f422b20047d2b641e68d876e0b"
+		},
+		{
+			"id": "column:32d5d06432041daaceac0cbcf96edc760619375dc4b45e3159ccc8a58f9d8925",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "policyWitness",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"policyWitness\" TEXT NOT NULL;",
+			"sha256": "8e6c2a47f598e84ca1a45c3198ef4168c9fa850e491f4a63720a89a4da4d673b"
+		},
+		{
+			"id": "column:266e1a643b81ff7234c09d36f798dae1b4523b417677eb5aa9cc5c1452456c8c",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "movieId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"movieId\" INTEGER NOT NULL;",
+			"sha256": "1595946a406cbd54b57eda245ce3817703226d4326068070ced862e0fd070bfa"
+		},
+		{
+			"id": "column:6c492197f88a681597923a05739949ab41d1d0ac3102cb7f22680d31f194c386",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "tmdbId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"tmdbId\" INTEGER NOT NULL;",
+			"sha256": "26cec3dbd89722c30277fbb2f3594346e77554c898898f6f7f4752e1ad5b000b"
+		},
+		{
+			"id": "column:a8599943dcc5bfb1e3f8daed95b6c0ee3191afa5b1fb8061bf14011a36da24fc",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "movieFileId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"movieFileId\" INTEGER NOT NULL;",
+			"sha256": "215b2eb72a751641dad732e66d67cc3bd86baab00e12ace2802b448fbe0731e2"
+		},
+		{
+			"id": "column:bcf90d3064001a40590ca145e246ba7960f2827eaec5174058f015acfb8cca52",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "phase",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"phase\" TEXT NOT NULL;",
+			"sha256": "5e70cdc3fa1d68f89f05d389ca493aa146841714fd80d4120086c7aa69be295b"
+		},
+		{
+			"id": "column:1e8c6bd81ef99947571b199aba56c401fd5ed1b354b3f888e4633676f9e5470d",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "reservedAtMs",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"reservedAtMs\" BIGINT NOT NULL;",
+			"sha256": "919a6dafe77d27443667db1298315a522e010bd3dcc033bb5455672549ed5878"
+		},
+		{
+			"id": "column:a946bf7884967bade7cfc6e47c44befd8afac324b6e5f10fb79b21374e6aec1c",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "markedAtMs",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"markedAtMs\" BIGINT;",
+			"sha256": "05e0228c7be2a6c7ae2ec31040d26a8526d24badacf96ecd2edead8925599c17"
+		},
+		{
+			"id": "column:5fa64968060d8d936f42a809070fe3a246004f3ba1724db380214dc9924d9613",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "acknowledgedAtMs",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"acknowledgedAtMs\" BIGINT;",
+			"sha256": "117b92bd45504a0bbef55e3df9642301d33e54e25a9c297aef30c677550c9daf"
+		},
+		{
+			"id": "column:666b1fab3a786cd842d2db8d4089842e0b3b1c761084cd8e5cc82b174c7ab829",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "providerCommandId",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"providerCommandId\" INTEGER;",
+			"sha256": "dac3b35ed3ff1da902e1f1856ff1831b230c509e0d6cf6aa035793e3160edd4b"
+		},
+		{
+			"id": "column:21a15586b39b347cffbcb1a6327f4ad3838cdc78acc831818d6868531a219472",
+			"kind": "column",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "providerStatus",
+			"sql": "ALTER TABLE \"HuntMovieDispatchClaim\" ADD COLUMN \"providerStatus\" TEXT;",
+			"sha256": "610a50c2a3796f5006add60634a2b6c932109cd60444fc78691b013c80ba1846"
 		},
 		{
 			"id": "column:cffec041e6a4ae0ba0641de011e9db972d6436c5c09266d8075ca0de17a1604c",
@@ -20962,6 +21331,30 @@
 			"sha256": "9bc3946d702fbbe3df8c7d51d114dd2786c8c00a4082f95653313d08eaa480db"
 		},
 		{
+			"id": "index:7e75e69df6c5f0ab3b654227018669bd20936953b8a6abbd1bfd7f117ea6ab63",
+			"kind": "index",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "HuntMovieDispatchClaim_provider_movieId_idx",
+			"sql": "CREATE INDEX \"HuntMovieDispatchClaim_provider_movieId_idx\" ON \"HuntMovieDispatchClaim\"(\"provider\", \"movieId\");",
+			"sha256": "5ca544f779105f7df12fb92f4fee41b1fc42f2b358d9e375a92adfbadcc9f6a8"
+		},
+		{
+			"id": "index:6385895372edaf89aa3d0b4cbc22c3785f282cb4e44595e8a9f5874fd23bd9cd",
+			"kind": "index",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "HuntMovieDispatchClaim_provider_phase_idx",
+			"sql": "CREATE INDEX \"HuntMovieDispatchClaim_provider_phase_idx\" ON \"HuntMovieDispatchClaim\"(\"provider\", \"phase\");",
+			"sha256": "1b85f2a8b5ea69412135b96316d3edbeabb95507602470ea5b3c9c98c52ece54"
+		},
+		{
+			"id": "index:df1ebdf8d8b2a9a29a213c2cdefc99f1f1d1dd0c2da274ac4775fc4e3240abc6",
+			"kind": "index",
+			"tableName": "HuntMovieDispatchClaim",
+			"objectName": "HuntMovieDispatchClaim_provider_tmdbId_idx",
+			"sql": "CREATE INDEX \"HuntMovieDispatchClaim_provider_tmdbId_idx\" ON \"HuntMovieDispatchClaim\"(\"provider\", \"tmdbId\");",
+			"sha256": "324d2ffd1739cfb70f84d100bdb6c9b42e925c37a97baa3e723c8efd23569b64"
+		},
+		{
 			"id": "index:72ce2da256dd5c1de12165caedad188aba723edb256e37caca876ea403da8e16",
 			"kind": "index",
 			"tableName": "NotificationOutboxDelivery",
@@ -22850,5 +23243,5 @@
 			"sha256": "fcb23de07ba77082669e52425fd198c6f7ac46314db598894c3a4fff7ee960ab"
 		}
 	],
-	"sqlSha256": "65f26ca80d7542c634e31d21428a8eb3d4c797cedd02f0886a01445a115267db"
+	"sqlSha256": "6c0e8e66f9278931c8bdc6e3b648bc6b6883a77b3e5c032f756c41ab72d732d4"
 }

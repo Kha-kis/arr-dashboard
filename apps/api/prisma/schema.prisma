@@ -3089,3 +3089,54 @@ enum HuntDispatchPhase {
   ACKNOWLEDGED
   PROVEN_NOT_OFFERED
 }
+
+// Installation-local evidence. Keep claims across Restore and instance deletion.
+// Mode describes the policy of the original offer, not an exclusion or budget boundary.
+model HuntMovieDispatchClaim {
+  operationId       String            @id
+  incarnation       String
+  authorityEpoch    BigInt
+  provider          ServiceType
+  mode              HuntSearchMode
+  ownerId           String
+  instanceId        String
+  connectionWitness String
+  policyWitness     String
+  movieId           Int
+  tmdbId            Int
+  movieFileId       Int
+  phase             HuntDispatchPhase
+  reservedAtMs      BigInt
+  markedAtMs        BigInt?
+  acknowledgedAtMs  BigInt?
+  providerCommandId Int?
+  providerStatus    String?
+
+  @@index([provider, movieId])
+  @@index([provider, tmdbId])
+  @@index([provider, phase])
+}
+
+// Advisory position only. The authority repository verifies the binding and scope.
+// Catalog uses scopeId 0. Series scope uses a positive series ID.
+model HuntModeCursor {
+  instanceId        String
+  provider          ServiceType
+  mode              HuntSearchMode
+  scope             HuntDispatchCursorScope
+  scopeId           Int
+  ownerId           String
+  incarnation       String
+  authorityEpoch    BigInt
+  connectionWitness String
+  policyWitness     String
+  afterId           Int
+  throughId         Int
+
+  @@id([instanceId, provider, mode, scope, scopeId])
+}
+
+enum HuntSearchMode {
+  MISSING
+  UPGRADE
+}

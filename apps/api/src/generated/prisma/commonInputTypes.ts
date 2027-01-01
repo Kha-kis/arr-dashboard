@@ -571,6 +571,23 @@ export type EnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel = never> = {
   _max?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
 }
 
+export type EnumHuntSearchModeFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntSearchMode | Prisma.EnumHuntSearchModeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntSearchMode[]
+  notIn?: $Enums.HuntSearchMode[]
+  not?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel> | $Enums.HuntSearchMode
+}
+
+export type EnumHuntSearchModeWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntSearchMode | Prisma.EnumHuntSearchModeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntSearchMode[]
+  notIn?: $Enums.HuntSearchMode[]
+  not?: Prisma.NestedEnumHuntSearchModeWithAggregatesFilter<$PrismaModel> | $Enums.HuntSearchMode
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel>
+}
+
 export type NestedIntFilter<$PrismaModel = never> = {
   equals?: number | Prisma.IntFieldRefInput<$PrismaModel>
   in?: number[]
@@ -1077,6 +1094,23 @@ export type NestedEnumHuntDispatchPhaseWithAggregatesFilter<$PrismaModel = never
   _count?: Prisma.NestedIntFilter<$PrismaModel>
   _min?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
   _max?: Prisma.NestedEnumHuntDispatchPhaseFilter<$PrismaModel>
+}
+
+export type NestedEnumHuntSearchModeFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntSearchMode | Prisma.EnumHuntSearchModeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntSearchMode[]
+  notIn?: $Enums.HuntSearchMode[]
+  not?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel> | $Enums.HuntSearchMode
+}
+
+export type NestedEnumHuntSearchModeWithAggregatesFilter<$PrismaModel = never> = {
+  equals?: $Enums.HuntSearchMode | Prisma.EnumHuntSearchModeFieldRefInput<$PrismaModel>
+  in?: $Enums.HuntSearchMode[]
+  notIn?: $Enums.HuntSearchMode[]
+  not?: Prisma.NestedEnumHuntSearchModeWithAggregatesFilter<$PrismaModel> | $Enums.HuntSearchMode
+  _count?: Prisma.NestedIntFilter<$PrismaModel>
+  _min?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel>
+  _max?: Prisma.NestedEnumHuntSearchModeFilter<$PrismaModel>
 }
 
 

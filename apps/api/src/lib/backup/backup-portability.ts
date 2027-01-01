@@ -52,6 +52,12 @@ export const BACKUP_MODEL_DISPOSITIONS = {
 		reason:
 			"Destination Hunting claims are independent of portable provider configuration and history",
 	},
+	HuntMovieDispatchClaim: {
+		disposition: "installation-local",
+		preserveOnRestore: true,
+		reason: "A replacement cannot retire or import destination movie search evidence",
+	},
+	HuntModeCursor: disposable("Search positions must be recomputed against restored policy"),
 	HuntDispatchCursor: disposable("A restored connection and policy require a new Hunt selection"),
 	User: portable("users", "Authentication and encrypted user credentials"),
 	Session: portable(

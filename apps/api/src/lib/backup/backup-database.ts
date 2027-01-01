@@ -2306,6 +2306,8 @@ async function restoreDatabaseRecords(
 			await tx.huntSearchHistory.deleteMany();
 			await tx.huntLog.deleteMany();
 			await tx.huntConfig.deleteMany();
+			// Prepared Restore already discarded these through the disposition inventory.
+			if (!prepared) await tx.huntModeCursor.deleteMany();
 
 			// TRaSH history/audit (depends on templates, instances, backups)
 			await tx.templateDeploymentHistory.deleteMany();

@@ -3,7 +3,7 @@ import { validHuntControlLayout } from "./hunt-control-layout.js";
 
 export type HuntRestoreTransaction = Pick<
 	Prisma.TransactionClient,
-	"huntDispatchControl" | "huntDispatchClaim"
+	"huntDispatchControl" | "huntDispatchClaim" | "huntMovieDispatchClaim"
 >;
 
 const controlSelection = {
@@ -28,8 +28,13 @@ function refuse(): never {
 export async function assertNoHuntRestoreAuthority(tx: HuntRestoreTransaction): Promise<void> {
 	const controls = await tx.huntDispatchControl.findMany({ select: { id: true }, take: 1 });
 	if (controls.length > 0) refuse();
-	const claims = await tx.huntDispatchClaim.findMany({ select: { operationId: true }, take: 1 });
-	if (claims.length > 0) refuse();
+	await assertEmptyClaimLedgers(tx);
+}
+
+async function assertEmptyClaimLedgers(tx: HuntRestoreTransaction): Promise<void> {
+	const query = { select: { operationId: true }, take: 1 } as const;
+	if ((await tx.huntDispatchClaim.findMany(query)).length > 0) refuse();
+	if ((await tx.huntMovieDispatchClaim.findMany(query)).length > 0) refuse();
 }
 
 /** Write within the admitted Restore replacement transaction, before its commit marker. */
@@ -46,8 +51,7 @@ export async function writeHuntRestoreHold(
 	});
 	const current = rows[0];
 	if (!current) {
-		const claims = await tx.huntDispatchClaim.findMany({ select: { operationId: true }, take: 1 });
-		if (claims.length > 0) refuse();
+		await assertEmptyClaimLedgers(tx);
 		const result = await tx.huntDispatchControl.create({
 			data: {
 				id: 1,

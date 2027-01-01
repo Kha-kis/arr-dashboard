@@ -63,6 +63,46 @@ CREATE TABLE "HuntDispatchCursor" (
     PRIMARY KEY ("instanceId", "scope", "seriesId")
 );
 
+-- arr-schema-atom table:e88fcc4f1c64b4e73995263cabb6498a5d087c04af02bff4c5152f10eca54f70
+CREATE TABLE "HuntModeCursor" (
+    "instanceId" TEXT NOT NULL,
+    "provider" TEXT NOT NULL,
+    "mode" TEXT NOT NULL,
+    "scope" TEXT NOT NULL,
+    "scopeId" INTEGER NOT NULL,
+    "ownerId" TEXT NOT NULL,
+    "incarnation" TEXT NOT NULL,
+    "authorityEpoch" BIGINT NOT NULL,
+    "connectionWitness" TEXT NOT NULL,
+    "policyWitness" TEXT NOT NULL,
+    "afterId" INTEGER NOT NULL,
+    "throughId" INTEGER NOT NULL,
+
+    PRIMARY KEY ("instanceId", "provider", "mode", "scope", "scopeId")
+);
+
+-- arr-schema-atom table:064975c149a951e796fcaa0e889c4e399c91e43c155195c8abee1b90fdf1d5da
+CREATE TABLE "HuntMovieDispatchClaim" (
+    "operationId" TEXT NOT NULL PRIMARY KEY,
+    "incarnation" TEXT NOT NULL,
+    "authorityEpoch" BIGINT NOT NULL,
+    "provider" TEXT NOT NULL,
+    "mode" TEXT NOT NULL,
+    "ownerId" TEXT NOT NULL,
+    "instanceId" TEXT NOT NULL,
+    "connectionWitness" TEXT NOT NULL,
+    "policyWitness" TEXT NOT NULL,
+    "movieId" INTEGER NOT NULL,
+    "tmdbId" INTEGER NOT NULL,
+    "movieFileId" INTEGER NOT NULL,
+    "phase" TEXT NOT NULL,
+    "reservedAtMs" BIGINT NOT NULL,
+    "markedAtMs" BIGINT,
+    "acknowledgedAtMs" BIGINT,
+    "providerCommandId" INTEGER,
+    "providerStatus" TEXT
+);
+
 -- arr-schema-atom table:f3a101e1e0d1cb7cefd2611ab0399bebf446b6fc9bc56a0b0eee2c4f0d7fd670
 CREATE TABLE "NotificationOutboxDelivery" (
     "id" TEXT NOT NULL PRIMARY KEY,
@@ -2033,6 +2073,78 @@ ALTER TABLE "HuntDispatchCursor" ADD COLUMN "afterId" INTEGER NOT NULL;
 
 -- arr-schema-atom column:1b82f63c737bc33f099ac692ab6e5d65ca52904f442e80a0b747226b97fb71c5
 ALTER TABLE "HuntDispatchCursor" ADD COLUMN "throughId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:3bc6e37937332a484b45a7c4c484944202a59b15f0fd15e59b6b082a8a969080
+ALTER TABLE "HuntModeCursor" ADD COLUMN "ownerId" TEXT NOT NULL;
+
+-- arr-schema-atom column:4c595744b1923da72f68bf8facfe81489e9616a7a91d50cbf934142ca87a86ef
+ALTER TABLE "HuntModeCursor" ADD COLUMN "incarnation" TEXT NOT NULL;
+
+-- arr-schema-atom column:cc69495b337fcf7345ffc7a05cee7babd7efe018a43ba18e98145b43c2ae9bf8
+ALTER TABLE "HuntModeCursor" ADD COLUMN "authorityEpoch" BIGINT NOT NULL;
+
+-- arr-schema-atom column:642a96bbe39f36e6b0adcb1c67e509d2de8cf6796a304ba46dfbb32608692240
+ALTER TABLE "HuntModeCursor" ADD COLUMN "connectionWitness" TEXT NOT NULL;
+
+-- arr-schema-atom column:0dd1d450bee2660484c205ea2f71b8719dc65a1de4dd3dddb9d749ad1b51727f
+ALTER TABLE "HuntModeCursor" ADD COLUMN "policyWitness" TEXT NOT NULL;
+
+-- arr-schema-atom column:2a8bcb0438a25a8846acef4197a613848039bcb2947fc0563fe17892c9a97444
+ALTER TABLE "HuntModeCursor" ADD COLUMN "afterId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:f1238c310faae590ea20ed48f31486e5ad09d3d758f086b7481d9cdb3b02d962
+ALTER TABLE "HuntModeCursor" ADD COLUMN "throughId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:8cac53241510a7bcf06119a4a6e3d5e4d2dff053d980aab0cc13be2375ee81b2
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "incarnation" TEXT NOT NULL;
+
+-- arr-schema-atom column:2140aacf0f87242b6b7b4c8fa430bdf0fcf04e92998526f0db95469b7dbd39b5
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "authorityEpoch" BIGINT NOT NULL;
+
+-- arr-schema-atom column:889b31ad834a587a3c322abe55672796905ffaf61752ba4791f2d82d8cf446e8
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "provider" TEXT NOT NULL;
+
+-- arr-schema-atom column:77499044513ff694295b31353bbd7bedb7e33fcf51f4db8c0a53f022f6d9325f
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "mode" TEXT NOT NULL;
+
+-- arr-schema-atom column:49d286794846a29fff8b7c293322dc2d93439e1fc64617d5642b4e8b2bac5258
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "ownerId" TEXT NOT NULL;
+
+-- arr-schema-atom column:aa31b17587bd81c121f64812798ca2485c34c4975f92dcca1d10ce4e631ce5ed
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "instanceId" TEXT NOT NULL;
+
+-- arr-schema-atom column:c0f754cda152d34d7863ca04f37f92aaa2c7ef7872a41e85ffe3d43022e60fd6
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "connectionWitness" TEXT NOT NULL;
+
+-- arr-schema-atom column:32d5d06432041daaceac0cbcf96edc760619375dc4b45e3159ccc8a58f9d8925
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "policyWitness" TEXT NOT NULL;
+
+-- arr-schema-atom column:266e1a643b81ff7234c09d36f798dae1b4523b417677eb5aa9cc5c1452456c8c
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "movieId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:6c492197f88a681597923a05739949ab41d1d0ac3102cb7f22680d31f194c386
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "tmdbId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:a8599943dcc5bfb1e3f8daed95b6c0ee3191afa5b1fb8061bf14011a36da24fc
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "movieFileId" INTEGER NOT NULL;
+
+-- arr-schema-atom column:bcf90d3064001a40590ca145e246ba7960f2827eaec5174058f015acfb8cca52
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "phase" TEXT NOT NULL;
+
+-- arr-schema-atom column:1e8c6bd81ef99947571b199aba56c401fd5ed1b354b3f888e4633676f9e5470d
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "reservedAtMs" BIGINT NOT NULL;
+
+-- arr-schema-atom column:a946bf7884967bade7cfc6e47c44befd8afac324b6e5f10fb79b21374e6aec1c
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "markedAtMs" BIGINT;
+
+-- arr-schema-atom column:5fa64968060d8d936f42a809070fe3a246004f3ba1724db380214dc9924d9613
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "acknowledgedAtMs" BIGINT;
+
+-- arr-schema-atom column:666b1fab3a786cd842d2db8d4089842e0b3b1c761084cd8e5cc82b174c7ab829
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "providerCommandId" INTEGER;
+
+-- arr-schema-atom column:21a15586b39b347cffbcb1a6327f4ad3838cdc78acc831818d6868531a219472
+ALTER TABLE "HuntMovieDispatchClaim" ADD COLUMN "providerStatus" TEXT;
 
 -- arr-schema-atom column:cffec041e6a4ae0ba0641de011e9db972d6436c5c09266d8075ca0de17a1604c
 ALTER TABLE "NotificationOutboxDelivery" ADD COLUMN "channelId" TEXT NOT NULL;
@@ -5495,6 +5607,15 @@ CREATE INDEX "HuntDispatchClaim_provider_phase_idx" ON "HuntDispatchClaim"("prov
 
 -- arr-schema-atom index:8c0282a3ec8fb056905e30d0192bdeff2eb082dd56099650e0cc854b73498313
 CREATE INDEX "HuntDispatchClaim_provider_seriesId_seasonNumber_episodeId_idx" ON "HuntDispatchClaim"("provider", "seriesId", "seasonNumber", "episodeId");
+
+-- arr-schema-atom index:7e75e69df6c5f0ab3b654227018669bd20936953b8a6abbd1bfd7f117ea6ab63
+CREATE INDEX "HuntMovieDispatchClaim_provider_movieId_idx" ON "HuntMovieDispatchClaim"("provider", "movieId");
+
+-- arr-schema-atom index:6385895372edaf89aa3d0b4cbc22c3785f282cb4e44595e8a9f5874fd23bd9cd
+CREATE INDEX "HuntMovieDispatchClaim_provider_phase_idx" ON "HuntMovieDispatchClaim"("provider", "phase");
+
+-- arr-schema-atom index:df1ebdf8d8b2a9a29a213c2cdefc99f1f1d1dd0c2da274ac4775fc4e3240abc6
+CREATE INDEX "HuntMovieDispatchClaim_provider_tmdbId_idx" ON "HuntMovieDispatchClaim"("provider", "tmdbId");
 
 -- arr-schema-atom index:72ce2da256dd5c1de12165caedad188aba723edb256e37caca876ea403da8e16
 CREATE UNIQUE INDEX "NotificationOutboxDelivery_eventId_channelId_key" ON "NotificationOutboxDelivery"("eventId", "channelId");

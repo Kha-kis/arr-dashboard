@@ -23,11 +23,13 @@ function fixture(rows: readonly unknown[] = [active], retainedClaims = 0, update
 	const create = vi.fn().mockResolvedValue({ id: 1 });
 	const updateMany = vi.fn().mockResolvedValue({ count: updated });
 	const findClaim = vi.fn().mockResolvedValue(retainedClaims ? [{ operationId: "uncertain" }] : []);
+	const findMovieClaim = vi.fn().mockResolvedValue([]);
 	const tx = {
 		huntDispatchControl: { findMany, create, updateMany },
 		huntDispatchClaim: { findMany: findClaim },
+		huntMovieDispatchClaim: { findMany: findMovieClaim },
 	} as unknown as HuntRestoreTransaction;
-	return { tx, findMany, create, updateMany, findClaim };
+	return { tx, findMany, create, updateMany, findClaim, findMovieClaim };
 }
 
 describe("destination-local Hunting hold in replacement", () => {
@@ -69,6 +71,20 @@ describe("destination-local Hunting hold in replacement", () => {
 		});
 		expect(f.findClaim).not.toHaveBeenCalled();
 	});
+
+	it.each(["marked", "unreadable"])(
+		"fails closed without a control when the movie ledger is %s",
+		async (state) => {
+			const f = fixture([]);
+			if (state === "marked") f.findMovieClaim.mockResolvedValue([{ operationId: "movie" }]);
+			else f.findMovieClaim.mockRejectedValue(new Error("unavailable"));
+			await expect(writeHuntRestoreHold(f.tx, destination, restoreId)).rejects.toThrow();
+			await expect(assertNoHuntRestoreAuthority(f.tx)).rejects.toThrow();
+			expect(f.findMovieClaim).toHaveBeenCalledWith({ select: { operationId: true }, take: 1 });
+			expect(f.create).not.toHaveBeenCalled();
+			expect(f.updateMany).not.toHaveBeenCalled();
+		},
+	);
 
 	it("refuses to create a new control when its claim ledger already has evidence", async () => {
 		const f = fixture([], 1);

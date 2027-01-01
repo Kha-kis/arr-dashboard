@@ -634,3 +634,13 @@ export type HuntDispatchCursor = Prisma.HuntDispatchCursorModel
  * 
  */
 export type HuntDispatchClaim = Prisma.HuntDispatchClaimModel
+/**
+ * Model HuntMovieDispatchClaim
+ * 
+ */
+export type HuntMovieDispatchClaim = Prisma.HuntMovieDispatchClaimModel
+/**
+ * Model HuntModeCursor
+ * 
+ */
+export type HuntModeCursor = Prisma.HuntModeCursorModel

@@ -258,11 +258,18 @@ describe("backup portable schema inventory", () => {
 			"SqliteRestoreStorageBinding",
 			"HuntDispatchControl",
 			"HuntDispatchClaim",
+			"HuntMovieDispatchClaim",
 		]);
-		for (const model of ["HuntDispatchControl", "HuntDispatchClaim"] as const) {
+		for (const model of [
+			"HuntDispatchControl",
+			"HuntDispatchClaim",
+			"HuntMovieDispatchClaim",
+		] as const) {
 			expect(BACKUP_MODEL_DISPOSITIONS[model].disposition).toBe("installation-local");
 			expect(BACKUP_MODEL_DISPOSITIONS[model]).not.toHaveProperty("payloadField");
 		}
+		expect(BACKUP_MODEL_DISPOSITIONS.HuntModeCursor.disposition).toBe("disposable");
+		expect(BACKUP_MODEL_DISPOSITIONS.HuntModeCursor).not.toHaveProperty("payloadField");
 		expect(BACKUP_MODEL_DISPOSITIONS.HuntDispatchCursor.disposition).toBe("disposable");
 		expect(BACKUP_MODEL_DISPOSITIONS.HuntDispatchCursor).not.toHaveProperty("payloadField");
 		expect(Reflect.get(BACKUP_MODEL_DISPOSITIONS, "RestoreRuntimeControl")).toMatchObject({

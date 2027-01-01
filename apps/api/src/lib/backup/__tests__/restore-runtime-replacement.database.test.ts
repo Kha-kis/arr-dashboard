@@ -9,6 +9,7 @@ import type { BackupData, BackupFormatVersion } from "@arr/shared";
 import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestPrismaClient } from "../../__tests__/test-prisma.js";
 import { Encryptor } from "../../auth/encryption.js";
 import { BackupCompatibilityError } from "../../errors.js";
 import { importConnectionFingerprint } from "../../queue-cleaner/import-receipt.js";
@@ -31,7 +32,11 @@ import {
 } from "../restore-runtime-sqlite.js";
 import { parseSqliteRestoreRuntimeRecord } from "../restore-runtime-sqlite-enrollment.js";
 import { classifyRestoreRuntimeRecovery } from "../restore-runtime-state.js";
-import { readSqliteRuntimeControlCreateSql } from "../runtime-schema-registry.js";
+import {
+	loadRuntimeSchemaRegistry,
+	prepareRuntimeSchemaExecution,
+	readSqliteRuntimeControlCreateSql,
+} from "../runtime-schema-registry.js";
 import {
 	preparePublicationCredentialFixture,
 	publicationCredentialColumns,
@@ -46,6 +51,7 @@ const date = "2026-10-09T00:00:00.000Z";
 async function prepare(
 	version: BackupFormatVersion = "1.3",
 	libraryCleanupConfig: Array<{ id: string; userId: string }> = [],
+	additionalData: Record<string, unknown> = {},
 ) {
 	const apiKey = source.encrypt("synthetic-provider-key");
 	const backup: BackupData = {
@@ -93,6 +99,7 @@ async function prepare(
 			serviceInstanceTags: [],
 			oidcAccounts: [],
 			webAuthnCredentials: [],
+			...additionalData,
 		},
 	};
 	return prepareRestoreData({
@@ -174,6 +181,207 @@ describe("Restore publication preflight before maintenance", () => {
 		expect(() =>
 			databaseOperations.assertPreparedRestorePublication(prepared, destinationId),
 		).toThrow(BackupCompatibilityError);
+	});
+});
+
+describe("destination-local Hunting evidence during SQLite replacement", () => {
+	const runtime = {
+		destinationInstallationId: destinationId,
+		runtimeEpoch: "11111111-1111-4111-8111-111111111111",
+		restoreId: "22222222-2222-4222-8222-222222222222",
+		committedAt: date,
+	};
+	const binding = {
+		incarnation: destinationId,
+		authorityEpoch: 4n,
+		provider: "RADARR",
+		mode: "UPGRADE",
+		ownerId: "old-owner",
+		instanceId: "old-movie",
+		connectionWitness: "movie-connection",
+		policyWitness: "old-policy",
+	} as const;
+	let directory: string;
+	let prisma: ReturnType<typeof createTestPrismaClient>;
+	beforeEach(async () => {
+		directory = mkdtempSync(join(tmpdir(), "hunt-restore-"));
+		const file = join(directory, "destination.db");
+		const sqlite = new Database(file);
+		try {
+			await prepareRuntimeSchemaExecution(loadRuntimeSchemaRegistry("sqlite"), {
+				provider: "sqlite",
+				tables: [],
+			}).execute(async (sql) => {
+				sqlite.exec(sql);
+			});
+		} finally {
+			sqlite.close();
+		}
+		prisma = createTestPrismaClient(file);
+		await prisma.restoreRuntimeControl.create({
+			data: {
+				id: 1,
+				protocolVersion: 1,
+				phase: "restore-pending",
+				runtimeEpoch: runtime.runtimeEpoch,
+				activeRestoreId: runtime.restoreId,
+				destinationInstallationId: destinationId,
+			},
+		});
+		await prisma.user.create({ data: { id: binding.ownerId, username: "old-name" } });
+		await prisma.serviceInstance.create({
+			data: {
+				id: binding.instanceId,
+				userId: binding.ownerId,
+				label: "synthetic",
+				service: binding.provider,
+				baseUrl: "http://synthetic.invalid",
+				encryptedApiKey: "synthetic",
+				encryptionIv: "synthetic",
+			},
+		});
+		await prisma.huntModeCursor.createMany({
+			data: (["MISSING", "UPGRADE"] as const).map((mode) => ({
+				...binding,
+				mode,
+				scope: "CATALOG" as const,
+				scopeId: 0,
+				afterId: 7,
+				throughId: 17,
+			})),
+		});
+	});
+	afterEach(async () => {
+		await prisma?.$disconnect();
+		if (directory) rmSync(directory, { recursive: true, force: true });
+	});
+
+	function seedMovieClaim() {
+		return prisma.huntMovieDispatchClaim.create({
+			data: {
+				...binding,
+				operationId: "uncertain-movie",
+				movieId: 7,
+				tmdbId: 44,
+				movieFileId: 8,
+				phase: "DISPATCH_MARKED",
+				reservedAtMs: 1n,
+				markedAtMs: 2n,
+			},
+		});
+	}
+
+	it("discards both mode positions on raw replacement without granting authority", async () => {
+		const data = (await prepare("1.3", [], { serviceInstances: [] })).records;
+		await databaseOperations.restoreDatabase(prisma, data);
+		expect(await prisma.huntDispatchControl.count()).toBe(0);
+		expect(await prisma.huntModeCursor.count()).toBe(0);
+	});
+
+	it("refuses a movie claim without a root with or without a runtime marker", async () => {
+		const claim = await seedMovieClaim();
+		const prepared = await prepare("1.3", [], { serviceInstances: [] });
+		await expect(databaseOperations.restoreDatabase(prisma, prepared.records)).rejects.toThrow(
+			"Hunting Restore hold could not be recorded",
+		);
+		for (const request of [undefined, runtime]) {
+			await expect(
+				databaseOperations.restorePreparedDatabase(prisma, prepared, destinationId, request),
+			).rejects.toThrow(BackupCompatibilityError);
+			expect(await prisma.huntDispatchControl.count()).toBe(0);
+			expect(await prisma.huntMovieDispatchClaim.findMany()).toEqual([claim]);
+			expect(await prisma.huntModeCursor.count()).toBe(2);
+			expect(
+				await prisma.serviceInstance.findUnique({ where: { id: binding.instanceId } }),
+			).toBeTruthy();
+		}
+	});
+	it("rolls back the fence and positions on marker failure, then preserves only local claims and spending", async () => {
+		const controls = await Promise.all(
+			[1, 2].map((id) =>
+				prisma.huntDispatchControl.create({
+					data: {
+						id,
+						protocolVersion: 3,
+						incarnation: destinationId,
+						state: "ACTIVE",
+						authorityEpoch: 4n,
+						boundInstanceId: id === 1 ? "old-sonarr" : binding.instanceId,
+						boundConnectionWitness: id === 1 ? "series-connection" : binding.connectionWitness,
+						budgetUtcHour: 5n,
+						budgetResetAtMs: 8n,
+						reservedReads: 2 * id,
+						reservedOffers: id,
+					},
+				}),
+			),
+		);
+		const claim = await seedMovieClaim();
+		const seriesClaim = await prisma.huntDispatchClaim.create({
+			data: {
+				incarnation: binding.incarnation,
+				authorityEpoch: binding.authorityEpoch,
+				ownerId: binding.ownerId,
+				policyWitness: binding.policyWitness,
+				provider: "SONARR",
+				instanceId: "old-sonarr",
+				connectionWitness: "series-connection",
+				operationId: "series-claim",
+				seriesId: 7,
+				seasonNumber: 1,
+				episodeId: 44,
+				target: "EPISODE",
+				reservedAtMs: 1n,
+				markedAtMs: 2n,
+				phase: "ACKNOWLEDGED",
+				acknowledgedAtMs: 3n,
+				providerCommandId: 77,
+			},
+		});
+		const positions = await prisma.huntModeCursor.findMany({ orderBy: { mode: "asc" } });
+		const exported = await databaseOperations.exportDatabase(prisma);
+		expect(JSON.stringify(exported)).not.toContain("uncertain-movie");
+		expect(JSON.stringify(exported)).not.toContain("series-claim");
+		expect(JSON.stringify(exported)).not.toContain("old-policy");
+		const prepared = await prepare("1.3", [], {
+			serviceInstances: [],
+			huntMovieDispatchClaims: [{ operationId: "foreign" }],
+			huntModeCursors: [{ instanceId: "foreign" }],
+		});
+		await prisma.$executeRawUnsafe(`CREATE TRIGGER reject_hunt_marker BEFORE UPDATE ON RestoreRuntimeControl
+			WHEN NEW.phase='restart-required' AND (SELECT count(*) FROM HuntDispatchControl WHERE state='HELD')=2
+			AND NOT EXISTS (SELECT 1 FROM HuntModeCursor)
+			BEGIN SELECT RAISE(IGNORE); END`);
+		await expect(
+			databaseOperations.restorePreparedDatabase(prisma, prepared, destinationId, runtime),
+		).rejects.toThrow(BackupCompatibilityError);
+		expect(await prisma.huntDispatchControl.findMany({ orderBy: { id: "asc" } })).toEqual(controls);
+		expect(await prisma.huntModeCursor.findMany({ orderBy: { mode: "asc" } })).toEqual(positions);
+		expect(await prisma.huntDispatchClaim.findMany()).toEqual([seriesClaim]);
+		expect(await prisma.huntMovieDispatchClaim.findMany()).toEqual([claim]);
+		expect(
+			await prisma.serviceInstance.findUnique({ where: { id: binding.instanceId } }),
+		).toBeTruthy();
+		await prisma.$executeRawUnsafe("DROP TRIGGER reject_hunt_marker");
+		await databaseOperations.restorePreparedDatabase(prisma, prepared, destinationId, runtime);
+		expect(await prisma.huntDispatchControl.findMany({ orderBy: { id: "asc" } })).toEqual(
+			controls.map((row) => ({
+				...row,
+				state: "HELD",
+				authorityEpoch: 5n,
+				lastRestoreId: runtime.restoreId,
+			})),
+		);
+		expect(await prisma.huntMovieDispatchClaim.findMany()).toEqual([claim]);
+		expect(await prisma.huntModeCursor.count()).toBe(0);
+		expect(await prisma.huntDispatchClaim.findMany()).toEqual([seriesClaim]);
+		expect(
+			await prisma.serviceInstance.findUnique({ where: { id: binding.instanceId } }),
+		).toBeNull();
+		expect(await prisma.restoreRuntimeControl.findFirstOrThrow()).toMatchObject({
+			phase: "restart-required",
+			lastCommittedRestoreId: runtime.restoreId,
+		});
 	});
 });
 
