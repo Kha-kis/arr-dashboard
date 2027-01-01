@@ -118,6 +118,7 @@ function fixture(
 		serviceInstance: { findMany: findConnections, findUnique: findConnectionByOwner },
 		huntDispatchControl: { updateMany, findMany: findControls, create },
 		huntDispatchClaim: { findMany: findClaims },
+		huntMovieDispatchClaim: { findMany: vi.fn().mockResolvedValue([]) },
 	};
 	const db = {
 		$transaction: vi.fn(async (callback: (client: unknown) => Promise<unknown>) => callback(tx)),
@@ -419,7 +420,7 @@ describe("destination-local Sonarr allowance enrollment", () => {
 
 		expect(result).toEqual({
 			kind: "held",
-			reason: "Sonarr Missing is held after Restore and requires recovery review.",
+			reason: "Hunting is held after Restore and requires recovery review.",
 		});
 		expect(f.row).toEqual(restored);
 		expect(f.findClaims).not.toHaveBeenCalled();

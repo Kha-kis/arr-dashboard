@@ -173,6 +173,7 @@ describe("Hunting policy-to-wire ordering", () => {
 		});
 		app = Fastify({ logger: false });
 		app.decorate("prisma", prisma);
+		app.decorate("encryptor", encryptor);
 		app.decorate("restoreRuntime", runtime);
 		app.decorate("huntingSchedulerEnabled", true);
 		setupAuthInjection(app, { id: "owner" });
@@ -464,13 +465,20 @@ describe("Hunting policy-to-wire ordering", () => {
 		},
 	);
 
-	it("keeps omitted/valid Missing and Upgrade's pause", async () => {
+	it("admits omitted/valid Missing and scoped Upgrade under the same allowance", async () => {
 		expect((await post()).statusCode).toBe(200);
 		expect((await post({ type: "missing" })).statusCode).toBe(200);
-		expect((await post({ type: "upgrade" })).statusCode).toBe(503);
+		expect((await post({ type: "upgrade" })).statusCode).toBe(200);
+		const binding = expect.objectContaining({
+			userId: "owner",
+			service: "SONARR",
+			configId: expect.any(String),
+			connectionGeneration: 0,
+		});
 		expect(trigger.mock.calls).toEqual([
-			[fixtureInstance, "missing", "SONARR"],
-			[fixtureInstance, "missing", "SONARR"],
+			[fixtureInstance, "missing", "SONARR", binding],
+			[fixtureInstance, "missing", "SONARR", binding],
+			[fixtureInstance, "upgrade", "SONARR", binding],
 		]);
 	});
 });

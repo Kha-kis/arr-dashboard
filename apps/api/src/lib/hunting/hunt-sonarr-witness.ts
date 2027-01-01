@@ -17,6 +17,11 @@ const connection = {
 	httpAuthEncryptionIv: true,
 } as const satisfies Prisma.ServiceInstanceSelect;
 
+export type HuntProvider = "SONARR" | "RADARR";
+export type AdditionalHunt = Readonly<
+	{ provider: "RADARR"; mode: "missing" | "upgrade" } | { provider: "SONARR"; mode: "upgrade" }
+>;
+
 const missingPolicy = {
 	id: true,
 	huntMissingEnabled: true,
@@ -50,15 +55,16 @@ export async function readSavedSonarrConnection(
 	client: HuntWitnessClient,
 	ownerId: string,
 	instanceId: string,
+	provider: HuntProvider = "SONARR",
 ) {
 	// The durable allowance supplies send authority. Resolve only its requested
 	// connection here so saving another record cannot redirect a running hunt.
 	const current = await client.serviceInstance.findUnique({
-		where: { id: instanceId, userId: ownerId, service: "SONARR" },
+		where: { id: instanceId, userId: ownerId, service: provider },
 		select: connection,
 	});
 	if (
-		current?.service !== "SONARR" ||
+		current?.service !== provider ||
 		current.id !== instanceId ||
 		current.userId !== ownerId ||
 		!Number.isSafeInteger(current.connectionGeneration) ||
@@ -84,8 +90,9 @@ export async function readSonarrMissingConnection(
 	client: HuntWitnessClient,
 	ownerId: string,
 	instanceId: string,
+	provider: HuntProvider = "SONARR",
 ) {
-	const saved = await readSavedSonarrConnection(client, ownerId, instanceId);
+	const saved = await readSavedSonarrConnection(client, ownerId, instanceId, provider);
 	return saved?.instance.enabled ? saved : null;
 }
 
@@ -102,23 +109,56 @@ export async function readSonarrMissingDispatchContext(
 	client: HuntWitnessClient,
 	ownerId: string,
 	instanceId: string,
+	scope?: AdditionalHunt,
 ) {
-	const bound = await readSonarrMissingConnection(client, ownerId, instanceId);
+	const bound = await readSonarrMissingConnection(client, ownerId, instanceId, scope?.provider);
 	if (!bound) return null;
 	const policy = await client.huntConfig.findUnique({
 		where: { instanceId },
-		select: { ...missingPolicy, lastMissingHunt: true },
+		select: {
+			...missingPolicy,
+			lastMissingHunt: true,
+			huntUpgradesEnabled: true,
+			upgradeBatchSize: true,
+			upgradeIntervalMins: true,
+			upgradeSearchAll: true,
+			lastUpgradeHunt: true,
+		},
 	});
 	if (!policy?.monitoredOnly) return null;
-	const { lastMissingHunt, ...settings } = policy;
+	const { lastMissingHunt, lastUpgradeHunt, ...settings } = policy;
+	const upgrade = scope?.mode === "upgrade";
+	// Preserve the existing Missing witness and cursor exactly. New policies
+	// include the provider, mode and their own settings, never last-run times.
+	const fields = policyFields
+		.filter(
+			(field) =>
+				!upgrade ||
+				![
+					"huntMissingEnabled",
+					"missingBatchSize",
+					"missingIntervalMins",
+					"preferSeasonPacks",
+				].includes(field),
+		)
+		.map((field) => policy[field]);
+	if (scope) fields.push(scope.provider, scope.mode);
+	if (upgrade)
+		fields.push(
+			policy.huntUpgradesEnabled,
+			policy.upgradeIntervalMins,
+			policy.upgradeBatchSize,
+			policy.upgradeSearchAll,
+		);
 	return {
 		instance: bound.instance,
 		policy: settings,
 		lastMissingHunt,
+		lastUpgradeHunt,
 		queueThreshold: policy.queueThreshold,
 		witnesses: {
 			connectionWitness: bound.connectionWitness,
-			policyWitness: digest(policyFields.map((field) => policy[field])),
+			policyWitness: digest(fields),
 			hourlyApiCap: policy.hourlyApiCap,
 			scheduledMissingEnabled: policy.huntMissingEnabled,
 			researchAfterDays: policy.researchAfterDays,
@@ -130,6 +170,9 @@ export async function readSonarrMissingDispatchWitness(
 	client: HuntWitnessClient,
 	ownerId: string,
 	instanceId: string,
+	scope?: AdditionalHunt,
 ) {
-	return (await readSonarrMissingDispatchContext(client, ownerId, instanceId))?.witnesses ?? null;
+	return (
+		(await readSonarrMissingDispatchContext(client, ownerId, instanceId, scope))?.witnesses ?? null
+	);
 }

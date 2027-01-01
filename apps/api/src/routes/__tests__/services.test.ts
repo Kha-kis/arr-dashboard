@@ -157,6 +157,7 @@ function createMockPrisma() {
 		searchGrabClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 		huntDispatchControl: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
 		huntDispatchClaim: { findFirst: vi.fn().mockResolvedValue(null) },
+		huntMovieDispatchClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 		arrImportOperation: {
 			findFirst: vi.fn().mockResolvedValue(null),
 			count: vi.fn().mockResolvedValue(0),
@@ -557,13 +558,15 @@ describe("PUT /services/:id", () => {
 			makeInstance({ service: "RADARR", baseUrl: "http://radarr-old:7878" }),
 		);
 		mockBuildUpdateData.mockReturnValue({ baseUrl: "http://radarr-new:7878" });
-		mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-			makeInstance({
-				service: "RADARR",
-				baseUrl: "http://radarr-new:7878",
-				connectionGeneration: 1,
-			}),
-		);
+		mockPrisma.serviceInstance.findFirst
+			.mockResolvedValueOnce(makeInstance({ service: "RADARR", baseUrl: "http://radarr-old:7878" }))
+			.mockResolvedValue(
+				makeInstance({
+					service: "RADARR",
+					baseUrl: "http://radarr-new:7878",
+					connectionGeneration: 1,
+				}),
+			);
 
 		const res = await injectAuthenticated("PUT", "/services/inst-1", {
 			body: { baseUrl: "http://radarr-new:7878" },
@@ -582,9 +585,9 @@ describe("PUT /services/:id", () => {
 			makeInstance({ service: "RADARR", baseUrl: "http://radarr:7878" }),
 		);
 		mockBuildUpdateData.mockReturnValue({ baseUrl: "http://radarr:7878/" });
-		mockPrisma.serviceInstance.findFirst.mockResolvedValue(
-			makeInstance({ service: "RADARR", baseUrl: "http://radarr:7878/" }),
-		);
+		mockPrisma.serviceInstance.findFirst
+			.mockResolvedValueOnce(makeInstance({ service: "RADARR", baseUrl: "http://radarr:7878" }))
+			.mockResolvedValue(makeInstance({ service: "RADARR", baseUrl: "http://radarr:7878/" }));
 
 		const res = await injectAuthenticated("PUT", "/services/inst-1", {
 			body: { baseUrl: "http://radarr:7878/" },

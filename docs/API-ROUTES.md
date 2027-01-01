@@ -987,14 +987,52 @@ build also refuses the scheduler toggle. Saved settings, search history and
 read-only Wanted coverage remain available.
 
 Status also exposes per-instance `missingPauseReason`, `upgradePauseReason`,
-`missingHoldReason`, and `nextMissingEligibleAt`. In builds where
-Sonarr Missing is enabled, ARR offers at most one search per run. The
+`missingHoldReason`, `upgradeHoldReason`, `nextMissingEligibleAt` and
+`nextUpgradeEligibleAt`. A hold can affect one mode while the other remains
+available. A manual trigger queues one attempt. Scheduled work must also
+be enabled and due. Disabled connections cannot run either way. Lidarr and
+Readarr searches remain paused.
+
+Stop all earlier Dashboard processes before using these modes. Do not share
+a database with older workers or downgrade in place. The first use of a new
+mode moves the local allowances together to protocol 4 without resetting
+spend. An unsettled earlier claim can block that move. An older build may
+lack the movie ledger or the connection guard even when it rejects the new
+allowance format. Preserve the database and all unresolved submissions.
+Restore keeps both claim ledgers local, clears discovery positions and holds
+every connection for recovery review.
+
+Each guarded hunt offers at most one search. The
 v2.25.4 release supports only Sonarr `5.0.0.3041` for this path. This source
 revision admits Sonarr `4.0` and `5.0.0` builds (from `3041` for `5.0.0`)
-to discovery. Other versions stop after one charged system-status read.
+to discovery for Missing and Upgrade. Radarr supports the `6.4`, `7.1` and
+`7.2` families for both modes. Stable and prerelease builds must report a
+supported numeric version and supply the expected data on every check.
+Unknown families stop after one charged system-status read.
 A missing, malformed or changing version prevents submission.
 
-When ARR first checks a series, it prefers finished, wholly wanted standard
+Radarr Missing checks one available, monitored movie without a file.
+Radarr Upgrade checks one available movie with a current file below the
+quality cutoff. Both require a known release date, agreeing Wanted and
+movie details, and matching movie and TMDb identifiers. Sonarr Upgrade
+checks one monitored, aired episode in a monitored standard or anime
+season. Its Wanted row, series inventory and current file must agree on the
+episode and supply evidence that the file is below cutoff. No broad
+upgrade search runs. Turn off **Include all monitored items** and save
+before using Upgrade. Batch settings cannot expand these searches.
+
+These three paths advance independently through bounded Wanted pages.
+Each run considers one position. Skipped items, a moving catalog or a
+deferred queue check can delay a search. The position never proves
+eligibility. A current search still needs matching reads, the saved
+filters and a complete queue check including pending and import work.
+The minimum allowance for a single attempt is 12 calls for a movie or
+17 for an episode upgrade. An expired queue observation can require more.
+Movies use a single movie ID with `MoviesSearch`. Episode upgrades use
+a single episode ID with `EpisodeSearch`. A missing or mismatched receipt
+leaves the submission held, even after a restart or mode change.
+
+For Sonarr Missing, ARR first prefers finished, wholly wanted standard
 seasons. Each run checks up to four candidates for prior searches. On later
 visits to the series, ARR resumes from the saved position and considers
 seasons and individual episodes together.
@@ -1023,24 +1061,25 @@ Sonarr selects releases using its
 normal rules after the offer.
 Command acknowledgement alone establishes neither a grab nor an import.
 
-Manual and scheduled Sonarr Missing share the destination's anchored durable
+Manual and scheduled Missing and Upgrade share the destination's anchored durable
 allowance and charge both reads and dispatch reservations. Insufficient
 remaining allowance returns HTTP 429 with `nextEligibleAt` when ARR can verify
 the reset time. A cap below the minimum for one verified season needs a
 configuration change. An unverified allowance is displayed as unknown.
-Each saved Sonarr connection can enroll separately after a full hour of
+Each saved Sonarr or Radarr connection can enroll separately after a full hour of
 observed quiet. A restart during enrollment requires a new quiet hour.
 Use separate endpoints and API keys for each server. New enrollment waits
 if saved connections share an endpoint or key, belong to different owners,
 or cannot be verified. Disabled connections cannot hunt. Adding another
 connection preserves the existing allowance and search history.
 
+Matching movie or TMDb IDs block conflicting movie searches in either mode.
 Matching series, season and episode IDs can represent the same search through
 different connections. ARR withholds overlapping searches across connections
 even when the servers may be independent. Only the original binding can
 apply its re-search interval to its acknowledged search. Matching older
 history on another Sonarr connection blocks a search while retained.
-An unresolved submission holds searches on other connections even if
+An unresolved submission holds searches on other connections of the same provider even if
 their IDs differ. ARR does not compare titles or deduplicate the same
 media under different IDs across separate libraries. A changed or removed binding needs
 review before replacement. Restore holds all allowances for recovery review.

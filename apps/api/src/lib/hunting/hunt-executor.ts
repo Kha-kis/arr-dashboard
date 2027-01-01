@@ -27,6 +27,7 @@ import {
 	type GrabbedItem,
 	observeAlbumOrBookGrabs,
 } from "./grab-detector.js";
+import { executeGuardedHunt } from "./guarded-hunt-run.js";
 import {
 	type HuntLogger,
 	type HuntService,
@@ -353,6 +354,32 @@ export async function executeHuntWithSdk(
 	if (instance.service === "SONARR" && type === "missing") {
 		return executeScopedSonarrMissing(app, instance, origin);
 	}
+	if (instance.service === "RADARR")
+		return executeGuardedHunt(app, instance, { provider: "RADARR", mode: type }, origin);
+	if (instance.service === "SONARR" && type === "upgrade")
+		return executeGuardedHunt(app, instance, { provider: "SONARR", mode: type }, origin);
+	return executeLegacyHunt(app, instance, config, type);
+}
+
+// Kept for the dormant providers' regression controls. No broad command is
+// authorized by an enabled scoped mode, even if a caller skips the router.
+export async function executeLegacyHunt(
+	app: FastifyInstance,
+	instance: ServiceInstance,
+	config: HuntConfig,
+	type: "missing" | "upgrade",
+): Promise<HuntResult> {
+	const pauseReason = getHuntingSearchPauseReason("legacy");
+	if (pauseReason)
+		return {
+			itemsSearched: 0,
+			itemsGrabbed: 0,
+			searchedItems: [],
+			grabbedItems: [],
+			message: pauseReason,
+			status: "skipped",
+			apiCallsMade: 0,
+		};
 	const logger = app.log.child({
 		huntConfigId: config.id,
 		instanceId: instance.id,

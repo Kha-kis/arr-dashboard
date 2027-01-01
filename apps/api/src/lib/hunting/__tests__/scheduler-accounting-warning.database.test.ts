@@ -187,9 +187,9 @@ it("does not replay a usage write after commit acknowledgement is lost", async (
 			const current = await prisma.huntConfig.findUniqueOrThrow({ where: { id: config.id } });
 			expect(execute).toHaveBeenCalledOnce();
 			expect(updateAfterCommit).toHaveBeenCalledOnce();
-			expect(current.apiCallsThisHour).toBe(1);
+			expect(current.apiCallsThisHour).toBe(0);
 			expect(current.lastMissingHunt).toEqual(expect.any(Date));
-			expect(current.apiCallsResetAt).toEqual(expect.any(Date));
+			expect(current.apiCallsResetAt).toBeNull();
 			expect(logs).toHaveLength(1);
 			expect(logs[0]).toMatchObject({ status: "completed", message: "Synthetic settled result" });
 			expect(notify.mock.calls).toHaveLength(2);

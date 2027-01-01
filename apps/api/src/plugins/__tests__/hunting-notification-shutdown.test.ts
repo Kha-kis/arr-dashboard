@@ -301,7 +301,7 @@ async function boot(
 		protect((args) => {
 			expect(args!.where).toEqual({ id: config.id });
 			expect(args!.data).toEqual({
-				apiCallsThisHour: { increment: 1 },
+				// The guarded executor owns the spend. A handoff writes only its due time.
 				[type === "upgrade" ? "lastUpgradeHunt" : "lastMissingHunt"]: new Date(virtualNow()),
 			});
 			return observe("bookkeeping", () => bookkeeping(args));
@@ -499,7 +499,7 @@ async function boot(
 			} = config;
 			expect(selectedConfig).toMatchObject({
 				...plainConfig,
-				apiCallsThisHour: counts.bookkeeping,
+				apiCallsThisHour: config.apiCallsThisHour,
 			});
 			expect(selectedType).toBe(type);
 			return observe("executor", () => {
@@ -748,7 +748,7 @@ async function boot(
 			const updated = await native.prisma.huntConfig.findUnique({ where: { id: config.id } });
 			expect(updated).toMatchObject({
 				instanceId: config.instanceId,
-				apiCallsThisHour: counts.bookkeeping,
+				apiCallsThisHour: config.apiCallsThisHour,
 				lastMissingHunt: type === "missing" && counts.bookkeeping ? expect.any(Date) : null,
 				lastUpgradeHunt: type === "upgrade" && counts.bookkeeping ? expect.any(Date) : null,
 				apiCallsResetAt: config.apiCallsResetAt,

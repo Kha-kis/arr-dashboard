@@ -11,10 +11,9 @@ import {
 import { registerHuntingRoutes } from "../../../routes/hunting.js";
 import { dispatchPulseAction } from "../../pulse/actions.js";
 import * as pause from "../command-pause.js";
-import { executeHuntWithSdk } from "../hunt-executor.js";
+import { executeHuntWithSdk, executeLegacyHunt } from "../hunt-executor.js";
 import { getHuntingScheduler } from "../scheduler.js";
 
-const services = ["SONARR", "RADARR", "LIDARR", "READARR"] as const;
 const modes = ["missing", "upgrade"] as const;
 
 describe("release Hunting command pause", () => {
@@ -28,11 +27,13 @@ describe("release Hunting command pause", () => {
 
 	it("enables the scheduler and the scoped Sonarr Missing path for this candidate", () => {
 		expect(pause.getHuntingSearchPauseReason()).toBeNull();
-		expect(pause.getHuntingSearchPauseReason("SONARR", "missing")).toBeNull();
+		for (const service of ["SONARR", "RADARR"])
+			for (const mode of modes) expect(pause.getHuntingSearchPauseReason(service, mode)).toBeNull();
+		expect(pause.getHuntingSearchPauseReason("legacy")).toBeTruthy();
 		expect(pause.getHuntingSearchPauseReason(undefined, "missing")).toBeTruthy();
 	});
 
-	it.each(services)(
+	it.each(["LIDARR", "READARR"])(
 		"blocks unqualified %s modes before any provider or history access",
 		async (service) => {
 			const execute = vi.fn();
@@ -46,7 +47,7 @@ describe("release Hunting command pause", () => {
 				prisma: { huntSearchHistory: { findMany } },
 				log: { child: () => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn() }) },
 			} as unknown as FastifyInstance;
-			for (const type of service === "SONARR" ? (["upgrade"] as const) : modes) {
+			for (const type of modes) {
 				const result = await executeHuntWithSdk(
 					app,
 					{ id: "test", service } as Parameters<typeof executeHuntWithSdk>[1],
@@ -102,7 +103,7 @@ describe("release Hunting command pause", () => {
 			log: { child: () => ({ info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }) },
 		} as unknown as FastifyInstance;
 		try {
-			const result = await executeHuntWithSdk(
+			const result = await executeLegacyHunt(
 				app,
 				{ id: "test", service: "RADARR" } as Parameters<typeof executeHuntWithSdk>[1],
 				{

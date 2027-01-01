@@ -125,6 +125,10 @@ function fixture(input?: {
 				id: "config",
 				huntMissingEnabled: input?.scheduledMissingEnabled ?? true,
 				missingBatchSize: 5,
+				huntUpgradesEnabled: false,
+				upgradeBatchSize: 3,
+				upgradeIntervalMins: 120,
+				upgradeSearchAll: false,
 				missingIntervalMins: 60,
 				hourlyApiCap: 20,
 				queueThreshold: input?.queueThreshold ?? 25,
@@ -142,6 +146,7 @@ function fixture(input?: {
 				researchAfterDays: 0,
 			},
 			lastMissingHunt: null,
+			lastUpgradeHunt: null,
 			queueThreshold: input?.queueThreshold ?? 25,
 			witnesses: {
 				connectionWitness: "connection",

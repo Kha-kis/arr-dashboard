@@ -36,6 +36,7 @@ import { SEMANTIC_COLORS } from "../../../lib/theme-gradients";
 import { useManualHunt } from "../hooks/useManualHunt";
 import { API_USAGE_DANGER_THRESHOLD, API_USAGE_WARNING_THRESHOLD } from "../lib/constants";
 import type { HuntingStatus, InstanceHuntStatus } from "../lib/hunting-types";
+import { HuntHolds } from "./hunt-holds";
 
 interface HuntingOverviewProps {
 	status: HuntingStatus | null;
@@ -45,9 +46,11 @@ interface HuntingOverviewProps {
 
 function huntingInstanceState(instance: InstanceHuntStatus, searchesPaused: boolean) {
 	if (searchesPaused) return "Paused";
-	if (instance.huntUpgradesEnabled && !instance.upgradePauseReason) return "Active";
-	if (instance.huntMissingEnabled && !instance.missingPauseReason)
-		return instance.missingHoldReason ? "Held" : "Active";
+	const missing = instance.huntMissingEnabled && !instance.missingPauseReason;
+	const upgrade = instance.huntUpgradesEnabled && !instance.upgradePauseReason;
+	if ((missing && !instance.missingHoldReason) || (upgrade && !instance.upgradeHoldReason))
+		return "Active";
+	if (missing || upgrade) return "Held";
 	if (instance.huntMissingEnabled || instance.huntUpgradesEnabled) return "Paused";
 	return "Disabled";
 }
@@ -213,6 +216,7 @@ const HuntDropdown = ({ instance, isTriggering, onTrigger }: HuntDropdownProps) 
 				)}
 				{instance.huntUpgradesEnabled && !instance.upgradePauseReason && (
 					<DropdownMenuItem
+						disabled={Boolean(instance.nextUpgradeEligibleAt)}
 						onSelect={() => onTrigger("upgrade")}
 						className="flex items-center gap-3 px-4 py-3 cursor-pointer text-muted-foreground hover:text-foreground focus:text-foreground focus:bg-muted/30"
 					>
@@ -361,21 +365,7 @@ const InstanceStatusCard = ({
 			{state === "Paused" && !searchesPaused && modePauseReason && (
 				<p className="text-sm text-muted-foreground">{modePauseReason}</p>
 			)}
-			{instance.missingHoldReason && (
-				<p className="text-sm text-muted-foreground">
-					{instance.missingHoldReason}
-					{instance.nextMissingEligibleAt && (
-						<>
-							{" "}
-							Next eligible{" "}
-							<time dateTime={instance.nextMissingEligibleAt}>
-								{new Date(instance.nextMissingEligibleAt).toLocaleString()}
-							</time>
-							.
-						</>
-					)}
-				</p>
-			)}
+			{instance && <HuntHolds status={instance} />}
 		</InstanceCard>
 	);
 };

@@ -26,6 +26,12 @@ const log = loggers.hunting;
  */
 
 // Track last hunt times per instance (in-memory for cooldown enforcement)
+type ManualBinding = {
+	userId: string;
+	configId: string;
+	service: string;
+	connectionGeneration: number;
+};
 interface InstanceHuntTimes {
 	lastAnyHunt: Date | null;
 	lastMissingHunt: Date | null;
@@ -251,6 +257,7 @@ class HuntingScheduler {
 		instanceId: string,
 		type: "missing" | "upgrade",
 		service?: string,
+		binding?: ManualBinding,
 	): { queued: boolean; message: string } {
 		const pauseReason = getHuntingSearchPauseReason(service, type);
 		if (pauseReason) return { queued: false, message: pauseReason };
@@ -275,7 +282,7 @@ class HuntingScheduler {
 
 		// Run hunt immediately in background (don't await - let API return quickly)
 		this.trackWork(
-			this.runHunt(instanceId, type, true).catch((error) => {
+			this.runHunt(instanceId, type, true, binding).catch((error) => {
 				log.error({ err: error, instanceId }, "Manual hunt failed");
 			}),
 		);
@@ -377,7 +384,7 @@ class HuntingScheduler {
 		const ONE_HOUR_MS = 60 * 60 * 1000;
 
 		// Reset expired portable counters only for an enabled legacy execution path.
-		// Sonarr Missing uses the destination's durable window instead.
+		// Guarded Sonarr and Radarr searches use the destination's durable window instead.
 		const expiredConfigs = await this.app.prisma.huntConfig.findMany({
 			where: {
 				OR: [{ huntMissingEnabled: true }, { huntUpgradesEnabled: true }],
@@ -398,9 +405,13 @@ class HuntingScheduler {
 			const legacyMissing =
 				ec.huntMissingEnabled &&
 				service !== "SONARR" &&
+				service !== "RADARR" &&
 				!getHuntingSearchPauseReason(service, "missing");
 			const legacyUpgrade =
-				ec.huntUpgradesEnabled && !getHuntingSearchPauseReason(service, "upgrade");
+				ec.huntUpgradesEnabled &&
+				service !== "SONARR" &&
+				service !== "RADARR" &&
+				!getHuntingSearchPauseReason(service, "upgrade");
 			if (!legacyMissing && !legacyUpgrade) continue;
 			// Advance from the original resetAt to avoid drift
 			let nextReset = ec.apiCallsResetAt
@@ -431,7 +442,11 @@ class HuntingScheduler {
 		for (const config of configs) {
 			if (!isCurrentScheduledRun()) return;
 			// Check if we're over API cap
-			if (config.instance.service !== "SONARR" && config.apiCallsThisHour >= config.hourlyApiCap) {
+			if (
+				config.instance.service !== "SONARR" &&
+				config.instance.service !== "RADARR" &&
+				config.apiCallsThisHour >= config.hourlyApiCap
+			) {
 				continue;
 			}
 
@@ -439,35 +454,26 @@ class HuntingScheduler {
 			// This avoids making unnecessary API calls for instances that aren't due for a hunt,
 			// and ensures the queue is checked at execution time (not scheduling time).
 
-			// Check missing hunt schedule
-			if (
-				config.huntMissingEnabled &&
-				!getHuntingSearchPauseReason(config.instance.service, "missing")
-			) {
-				const lastMissing = config.lastMissingHunt ?? new Date(0);
-				const nextMissing = new Date(
-					lastMissing.getTime() + config.missingIntervalMins * 60 * 1000,
-				);
-
-				if (now >= nextMissing) {
-					await this.runHunt(config.instanceId, "missing");
-				}
-			}
-			if (!isCurrentScheduledRun()) return;
-
-			// Check upgrade hunt schedule
-			if (
-				config.huntUpgradesEnabled &&
-				!getHuntingSearchPauseReason(config.instance.service, "upgrade")
-			) {
-				const lastUpgrade = config.lastUpgradeHunt ?? new Date(0);
-				const nextUpgrade = new Date(
-					lastUpgrade.getTime() + config.upgradeIntervalMins * 60 * 1000,
-				);
-
-				if (now >= nextUpgrade) {
-					await this.runHunt(config.instanceId, "upgrade");
-				}
+			// Both modes share the instance cooldown. A hold before the first
+			// charged read leaves its persisted due time unchanged. Let the other
+			// due mode go first after cooldown, even when that hold persists.
+			const guarded = config.instance.service === "SONARR" || config.instance.service === "RADARR";
+			const previous = this.instanceHuntTimes.get(config.instanceId);
+			const upgradeFirst =
+				guarded &&
+				(previous?.lastMissingHunt?.getTime() ?? 0) > (previous?.lastUpgradeHunt?.getTime() ?? 0);
+			const order = upgradeFirst
+				? (["upgrade", "missing"] as const)
+				: (["missing", "upgrade"] as const);
+			for (const mode of order) {
+				if (!isCurrentScheduledRun()) return;
+				const missing = mode === "missing";
+				const enabled = missing ? config.huntMissingEnabled : config.huntUpgradesEnabled;
+				if (!enabled || getHuntingSearchPauseReason(config.instance.service, mode)) continue;
+				const last = missing ? config.lastMissingHunt : config.lastUpgradeHunt;
+				const minutes = missing ? config.missingIntervalMins : config.upgradeIntervalMins;
+				if (now.getTime() >= (last?.getTime() ?? 0) + minutes * 60000)
+					await this.runHunt(config.instanceId, mode);
 			}
 		}
 	}
@@ -479,15 +485,19 @@ class HuntingScheduler {
 		instanceId: string,
 		type: "missing" | "upgrade",
 		isManual = false,
+		binding?: ManualBinding,
 	): Promise<void> {
 		if (this.shuttingDown || getHuntingSearchPauseReason()) return Promise.resolve();
-		return this.trackWork(this.trackHunt(() => this.runHuntWork(instanceId, type, isManual)));
+		return this.trackWork(
+			this.trackHunt(() => this.runHuntWork(instanceId, type, isManual, binding)),
+		);
 	}
 
 	private async runHuntWork(
 		instanceId: string,
 		type: "missing" | "upgrade",
 		isManual = false,
+		binding?: ManualBinding,
 	): Promise<void> {
 		if (this.activeHuntExecutions.has(instanceId)) return;
 		this.activeHuntExecutions.add(instanceId);
@@ -526,6 +536,16 @@ class HuntingScheduler {
 					return;
 				}
 
+				// A queued manual request cannot transfer to a replacement config,
+				// account or destination before the worker acquires its own authority.
+				if (
+					binding &&
+					(binding.userId !== config.instance.userId ||
+						binding.service !== config.instance.service ||
+						binding.configId !== config.id ||
+						binding.connectionGeneration !== config.instance.connectionGeneration)
+				)
+					return;
 				if (getHuntingSearchPauseReason(config.instance.service, type)) return;
 
 				if (!isManual) {
@@ -696,8 +716,9 @@ class HuntingScheduler {
 
 					// Update config timestamps and API call count (only if we actually made API calls)
 					if (result.status !== "skipped" && result.apiCallsMade > 0) {
-						const anchoredMissing = config.instance.service === "SONARR" && type === "missing";
-						const updateData: Record<string, unknown> = anchoredMissing
+						const anchored =
+							config.instance.service === "SONARR" || config.instance.service === "RADARR";
+						const updateData: Record<string, unknown> = anchored
 							? {}
 							: { apiCallsThisHour: { increment: result.apiCallsMade } };
 
@@ -707,7 +728,7 @@ class HuntingScheduler {
 							updateData.lastUpgradeHunt = new Date();
 						}
 
-						if (!anchoredMissing && !config.apiCallsResetAt) {
+						if (!anchored && !config.apiCallsResetAt) {
 							updateData.apiCallsResetAt = new Date(Date.now() + 60 * 60 * 1000);
 						}
 

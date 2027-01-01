@@ -1,20 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { readSonarrQueueTarget } from "arr-sdk/protocol";
+import { readSearchReceipt, readSonarrQueueTarget, search } from "arr-sdk/protocol";
 import type { ArrClientFactory } from "../arr/client-factory.js";
 import {
 	assertRestoreRuntimeOperation,
 	assertRestoreRuntimeTicket,
 	type RestoreRuntime,
 } from "../backup/restore-runtime-admission.js";
-import type { HuntDispatchCursor, Prisma, PrismaClient } from "../prisma.js";
+import type { HuntDispatchCursor, HuntModeCursor, Prisma, PrismaClient } from "../prisma.js";
+import { MAX_RESEARCH_AFTER_DAYS } from "./constants.js";
 import { huntQuietWindowEndMs, nextAnchoredHuntResetAtMs } from "./hunt-anchored-window.js";
 import { huntSonarrBlockingClaims, normalizeHuntSonarrTarget } from "./hunt-dispatch-target.js";
 import { readSonarrControls } from "./hunt-sonarr-enrollment.js";
 import {
+	type AdditionalHunt,
+	type HuntProvider,
 	isScheduledSonarrMissingDue,
 	readSonarrMissingConnection,
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
+import { checkRadarrHuntQueue } from "./radarr-hunt-selection.js";
 import {
 	readBoundedHuntSonarrResponse,
 	readSonarrEpisodeSearchResponse,
@@ -29,6 +33,8 @@ export type SonarrRunAuthority = Readonly<{
 	// Protocol 3 names every slot, including the root. An absent id is a
 	// singleton witness and must never authorize work after promotion.
 	controlId?: number;
+	protocolVersion?: 4;
+	scope?: AdditionalHunt;
 	incarnation: string;
 	authorityEpoch: bigint;
 	ownerId: string;
@@ -37,6 +43,7 @@ export type SonarrRunAuthority = Readonly<{
 	connectionWitness: string;
 	policyWitness: string;
 	operationDeadline: number;
+	startedAt?: number;
 	entryDeadline?: number;
 	budgetResetAtMs?: bigint;
 }>;
@@ -46,6 +53,8 @@ type SonarrOfferTarget = Readonly<{ seriesId: number; seasonNumber: number }> &
 
 export type SonarrOfferRequest = SonarrRunAuthority & Readonly<{ target: SonarrOfferTarget }>;
 
+export type MovieTarget = Readonly<{ movieId: number; tmdbId: number; movieFileId: number }>;
+type OfferRequest = SonarrRunAuthority & Readonly<{ target: MovieTarget | SonarrOfferTarget }>;
 function claimScope(target: SonarrOfferTarget) {
 	return "episodeIds" in target
 		? normalizeHuntSonarrTarget({
@@ -86,30 +95,107 @@ export type CommittedSonarrDispatchMarker = Readonly<{
 }>;
 const knownReservations = new WeakMap<
 	Reservation,
-	Readonly<{ prisma: HuntAdmissionDatabase; request: SonarrOfferRequest; budgetResetAtMs: bigint }>
+	Readonly<{ prisma: HuntAdmissionDatabase; request: OfferRequest; budgetResetAtMs: bigint }>
 >();
 
 type CommittedOffer = Readonly<{
 	prisma: HuntAdmissionDatabase;
-	request: SonarrOfferRequest;
+	request: OfferRequest;
 	markedAtMs: bigint;
 	budgetResetAtMs: bigint;
 }>;
 
 const committedMarkers = new WeakMap<CommittedSonarrDispatchMarker, CommittedOffer>();
 
-function claimIdentity(operationId: string, request: SonarrOfferRequest) {
-	return {
+function claimIdentity(operationId: string, request: OfferRequest) {
+	const common = {
 		operationId,
 		incarnation: request.incarnation,
 		authorityEpoch: request.authorityEpoch,
-		provider: "SONARR",
 		ownerId: request.ownerId,
 		instanceId: request.instanceId,
 		connectionWitness: request.connectionWitness,
 		policyWitness: request.policyWitness,
-		...claimScope(request.target),
-	} as const satisfies Prisma.HuntDispatchClaimWhereInput;
+	};
+	if ("movieId" in request.target) {
+		return {
+			...common,
+			provider: "RADARR",
+			mode: request.scope?.mode === "upgrade" ? "UPGRADE" : "MISSING",
+			movieId: request.target.movieId,
+			tmdbId: request.target.tmdbId,
+			movieFileId: request.target.movieFileId,
+		} as const;
+	}
+	return { ...common, provider: "SONARR", ...claimScope(request.target) } as const;
+}
+
+// The two ledgers have disjoint target columns and the same receipt protocol.
+// Never match only an operation ID when marking, retiring or settling a send.
+type ExactClaim = {
+	operationId: string;
+	provider: "SONARR" | "RADARR";
+	ownerId: string;
+	instanceId: string;
+	connectionWitness: string;
+	incarnation: string;
+	authorityEpoch: bigint;
+	phase: "PREPARED" | "DISPATCH_MARKED";
+	markedAtMs: bigint | null;
+	acknowledgedAtMs: null;
+	providerCommandId: null;
+	providerStatus: null;
+};
+function updateClaim(
+	tx: Prisma.TransactionClient,
+	where: ExactClaim,
+	data: Pick<
+		Prisma.HuntDispatchClaimUpdateManyMutationInput,
+		"phase" | "markedAtMs" | "providerCommandId" | "acknowledgedAtMs" | "providerStatus"
+	>,
+) {
+	return where.provider === "RADARR"
+		? tx.huntMovieDispatchClaim.updateMany({ where, data })
+		: tx.huntDispatchClaim.updateMany({ where, data });
+}
+
+export function blockingMovieClaims(
+	target: MovieTarget,
+	request: SonarrRunAuthority,
+	days: number,
+	now: bigint,
+): Prisma.HuntMovieDispatchClaimWhereInput {
+	if (!Number.isInteger(days) || days < 0 || days > MAX_RESEARCH_AFTER_DAYS || now < 0n)
+		throw new Error("Invalid movie cooldown");
+	const { ownerId, instanceId, connectionWitness, incarnation } = request;
+	const peer = { NOT: { ownerId, instanceId, connectionWitness, incarnation } };
+	const overlap = { OR: [{ movieId: target.movieId }, { tmdbId: target.tmdbId }] };
+	return {
+		provider: "RADARR",
+		OR: [
+			{ phase: { in: ["PREPARED", "DISPATCH_MARKED"] }, OR: [peer, overlap] },
+			{
+				phase: "ACKNOWLEDGED",
+				AND: [
+					overlap,
+					...(days === 0
+						? []
+						: [
+								{
+									OR: [
+										peer,
+										{ providerCommandId: null },
+										{ providerCommandId: { lte: 0 } },
+										{ acknowledgedAtMs: null },
+										{ acknowledgedAtMs: { lte: 0n } },
+										{ acknowledgedAtMs: { gte: now - BigInt(days) * 86400000n } },
+									],
+								},
+							]),
+				],
+			},
+		],
+	};
 }
 
 function remainingMs(deadline: number): number {
@@ -130,6 +216,8 @@ export function canEnterSonarrMissingTransport(
 ) {
 	const nowMs = BigInt(Date.now());
 	return (
+		(request.startedAt === undefined ||
+			(nowMs >= BigInt(request.startedAt) && nowMs <= BigInt(request.startedAt + 15000))) &&
 		nowMs <= budgetResetAtMs &&
 		budgetResetAtMs <= huntQuietWindowEndMs(nowMs) &&
 		performance.now() < entryDeadline(request)
@@ -144,7 +232,7 @@ function transactionOptions(deadline: number) {
 function controlIdentity(request: SonarrRunAuthority) {
 	return {
 		id: request.controlId ?? 1,
-		protocolVersion: request.controlId === undefined ? 2 : 3,
+		protocolVersion: request.protocolVersion ?? (request.controlId === undefined ? 2 : 3),
 		incarnation: request.incarnation,
 		authorityEpoch: request.authorityEpoch,
 		state: "ACTIVE",
@@ -155,17 +243,23 @@ function controlIdentity(request: SonarrRunAuthority) {
 }
 
 async function loadCurrentSonarrContext(tx: Prisma.TransactionClient, request: SonarrRunAuthority) {
-	const context = await readSonarrMissingDispatchContext(tx, request.ownerId, request.instanceId);
+	const context = await readSonarrMissingDispatchContext(
+		tx,
+		request.ownerId,
+		request.instanceId,
+		request.scope,
+	);
+	const upgrade = request.scope?.mode === "upgrade";
 	const witnesses = context?.witnesses;
 	if (
 		!context ||
 		!witnesses ||
 		(request.origin !== "manual" &&
 			(request.origin !== "scheduled" ||
-				!witnesses.scheduledMissingEnabled ||
+				!(upgrade ? context.policy.huntUpgradesEnabled : witnesses.scheduledMissingEnabled) ||
 				!isScheduledSonarrMissingDue(
-					context.lastMissingHunt,
-					context.policy.missingIntervalMins,
+					upgrade ? context.lastUpgradeHunt : context.lastMissingHunt,
+					upgrade ? context.policy.upgradeIntervalMins : context.policy.missingIntervalMins,
 				))) ||
 		witnesses.connectionWitness !== request.connectionWitness ||
 		witnesses.policyWitness !== request.policyWitness
@@ -182,11 +276,18 @@ async function lockSonarrHuntParent(
 	deadline = request.operationDeadline,
 ) {
 	remainingMs(deadline);
+	if (request.scope && (request.protocolVersion !== 4 || !request.controlId))
+		throw new Error("Hunting protocol upgrade required");
 	// Serialize every destination with legacy claims, connection edits, settings
 	// and Restore before taking the exact spender lock. Never split the ledger.
 	if ((request.controlId ?? 1) !== 1) {
 		const parent = await tx.huntDispatchControl.updateMany({
-			where: { id: 1, protocolVersion: 3, incarnation: request.incarnation, lastRestoreId: null },
+			where: {
+				id: 1,
+				protocolVersion: request.protocolVersion ?? 3,
+				incarnation: request.incarnation,
+				lastRestoreId: null,
+			},
 			data: { authorityEpoch: { increment: 0n } },
 		});
 		if (parent.count !== 1) throw new Error("Hunting installation authority unavailable");
@@ -342,6 +443,66 @@ export async function advanceSonarrMissingCursor(
 	remainingMs(entryDeadline(authority));
 }
 
+export function modeCursorKey(instanceId: string, scope: AdditionalHunt) {
+	return {
+		instanceId,
+		provider: scope.provider,
+		mode: scope.mode === "missing" ? "MISSING" : "UPGRADE",
+		scope: "CATALOG",
+		scopeId: 0,
+	} as const;
+}
+
+// This cursor stores only the next bounded page and offset. A fresh proof
+// is mandatory even when the previous position and owner match exactly.
+export async function advanceModeCursor(
+	prisma: HuntAdmissionDatabase,
+	request: SonarrRunAuthority & { scope: AdditionalHunt; budgetResetAtMs: bigint },
+	previous: HuntModeCursor | null,
+	page: number,
+	offset: number,
+) {
+	const key = modeCursorKey(request.instanceId, request.scope);
+	if (
+		!Number.isSafeInteger(page) ||
+		page <= 0 ||
+		page > 2147483647 ||
+		!Number.isInteger(offset) ||
+		offset < 0 ||
+		offset >= 500
+	)
+		throw new Error("Invalid Hunting discovery position");
+	await prisma.$transaction(
+		async (tx) => {
+			await acquireSonarrHuntParent(tx, request);
+			const exact = await tx.huntDispatchControl.findUnique({
+				where: { ...controlIdentity(request), budgetResetAtMs: request.budgetResetAtMs },
+				select: { id: true },
+			});
+			if (!exact || !canEnterSonarrMissingTransport(request, request.budgetResetAtMs))
+				throw new Error("Hunting window changed");
+			const data = {
+				ownerId: request.ownerId,
+				incarnation: request.incarnation,
+				authorityEpoch: request.authorityEpoch,
+				connectionWitness: request.connectionWitness,
+				policyWitness: request.policyWitness,
+				afterId: page,
+				throughId: offset,
+			};
+			if (previous) {
+				const changed = await tx.huntModeCursor.updateMany({
+					where: { AND: [key, previous] },
+					data,
+				});
+				if (changed.count !== 1) throw new Error("Hunting position changed");
+			} else await tx.huntModeCursor.create({ data: { ...key, ...data } });
+			remainingMs(entryDeadline(request));
+		},
+		transactionOptions(entryDeadline(request)),
+	);
+}
+
 export class SonarrMissingOfferBudgetExhausted extends Error {
 	constructor(readonly resetAtMs?: bigint) {
 		super("Hunting allowance cannot cover the remaining work");
@@ -354,11 +515,30 @@ export class SonarrMissingOfferBudgetExhausted extends Error {
  */
 export async function reserveSonarrMissingOffer(
 	prisma: HuntAdmissionDatabase,
-	input: SonarrOfferRequest,
+	input: OfferRequest,
 ) {
-	const request = { ...input, target: copyOfferTarget(input.target) };
-	const target = claimScope(request.target);
-	const seasonMembers = "episodeIds" in request.target ? request.target.episodeIds : undefined;
+	const target = "movieId" in input.target ? { ...input.target } : copyOfferTarget(input.target);
+	const request = { ...input, scope: input.scope && { ...input.scope }, target };
+	if ("movieId" in target) {
+		if (
+			request.scope?.provider !== "RADARR" ||
+			!["missing", "upgrade"].includes(request.scope.mode) ||
+			![target.movieId, target.tmdbId, target.movieFileId].every(
+				(id) => Number.isInteger(id) && id <= 2147483647 && id >= 0,
+			) ||
+			!target.movieId ||
+			!target.tmdbId ||
+			(request.scope.mode === "upgrade") !== target.movieFileId > 0
+		)
+			throw new Error("Invalid movie target");
+	} else if (
+		request.scope &&
+		(request.scope.provider !== "SONARR" ||
+			request.scope.mode !== "upgrade" ||
+			"episodeIds" in target)
+	) {
+		throw new Error("Invalid episode target");
+	}
 	const finalReads = 2; // Active threshold and complete overlap, for either command.
 	const operationId = randomUUID();
 	const budgetResetAtMs = await prisma.$transaction(
@@ -387,10 +567,22 @@ export async function reserveSonarrMissingOffer(
 				throw new SonarrMissingOfferBudgetExhausted(current.budgetResetAtMs);
 			}
 
-			const overlap = await tx.huntDispatchClaim.findFirst({
-				where: huntSonarrBlockingClaims(target, nowMs, researchAfterDays, request, seasonMembers),
-				select: { operationId: true },
-			});
+			const overlap =
+				"movieId" in target
+					? await tx.huntMovieDispatchClaim.findFirst({
+							where: blockingMovieClaims(target, request, researchAfterDays, nowMs),
+							select: { operationId: true },
+						})
+					: await tx.huntDispatchClaim.findFirst({
+							where: huntSonarrBlockingClaims(
+								claimScope(target),
+								nowMs,
+								researchAfterDays,
+								request,
+								"episodeIds" in target ? target.episodeIds : undefined,
+							),
+							select: { operationId: true },
+						});
 			if (overlap) throw new Error("Hunting search already held");
 
 			const counted = await tx.huntDispatchControl.updateMany({
@@ -398,22 +590,14 @@ export async function reserveSonarrMissingOffer(
 				data: { reservedReads: { increment: finalReads }, reservedOffers: { increment: 1 } },
 			});
 			if (counted.count !== 1) throw new Error("Hunting allowance changed");
-			await tx.huntDispatchClaim.create({
-				data: {
-					operationId,
-					incarnation: request.incarnation,
-					authorityEpoch: request.authorityEpoch,
-					provider: "SONARR",
-					ownerId: request.ownerId,
-					instanceId: request.instanceId,
-					connectionWitness: request.connectionWitness,
-					policyWitness: request.policyWitness,
-					...target,
-					phase: "PREPARED",
-					reservedAtMs: nowMs,
-				},
-				select: { operationId: true },
-			});
+			const data = {
+				...claimIdentity(operationId, request),
+				phase: "PREPARED" as const,
+				reservedAtMs: nowMs,
+			};
+			const select = { operationId: true } as const;
+			if (data.provider === "RADARR") await tx.huntMovieDispatchClaim.create({ data, select });
+			else await tx.huntDispatchClaim.create({ data, select });
 			remainingMs(entryDeadline(request));
 			return current.budgetResetAtMs;
 		},
@@ -446,9 +630,7 @@ async function retireNoSendClaim(
 	prisma: HuntAdmissionDatabase,
 	runtime: RestoreRuntime,
 	request: SonarrRunAuthority,
-	where:
-		| Prisma.HuntDispatchClaimWhereInput
-		| ((tx: Prisma.TransactionClient) => Promise<Prisma.HuntDispatchClaimWhereInput>),
+	where: ExactClaim | ((tx: Prisma.TransactionClient) => Promise<ExactClaim>),
 	deadline: number,
 	eligibleAfterMs?: bigint,
 ) {
@@ -457,7 +639,12 @@ async function retireNoSendClaim(
 		await assertRestoreRuntimeOperation(runtime);
 		await prisma.$transaction(async (tx) => {
 			await lockSonarrHuntParent(tx, request, deadline);
-			const binding = await readSonarrMissingConnection(tx, request.ownerId, request.instanceId);
+			const binding = await readSonarrMissingConnection(
+				tx,
+				request.ownerId,
+				request.instanceId,
+				request.scope?.provider,
+			);
 			const exactClaim = typeof where === "function" ? await where(tx) : where;
 			if (
 				binding?.connectionWitness !== request.connectionWitness ||
@@ -468,10 +655,7 @@ async function retireNoSendClaim(
 			}
 			assertRestoreRuntimeTicket(runtime);
 			remainingMs(deadline);
-			const retired = await tx.huntDispatchClaim.updateMany({
-				where: exactClaim,
-				data: { phase: "PROVEN_NOT_OFFERED" },
-			});
+			const retired = await updateClaim(tx, exactClaim, { phase: "PROVEN_NOT_OFFERED" });
 			if (retired.count !== 1) throw new Error("Hunting claim changed");
 			assertRestoreRuntimeTicket(runtime);
 			remainingMs(deadline);
@@ -493,8 +677,9 @@ async function readPreparationBinding(
 	ownerId: string,
 	instanceId: string,
 	destination: string,
+	provider: HuntProvider = "SONARR",
 ) {
-	const current = await readSonarrMissingConnection(tx, ownerId, instanceId);
+	const current = await readSonarrMissingConnection(tx, ownerId, instanceId, provider);
 	if (!current) return null;
 	const binding = { ownerId, instanceId, connectionWitness: current.connectionWitness };
 	const ledger = await readSonarrControls(tx, { ...binding, destination });
@@ -512,6 +697,7 @@ export async function retireSonarrPreparationsForConnectionChange(
 	tx: Prisma.TransactionClient,
 	ownerId: string,
 	instanceId: string,
+	provider: HuntProvider = "SONARR",
 ) {
 	const now = BigInt(Date.now());
 	const runtime = await tx.restoreRuntimeControl.findUnique({ where: { id: 1 } });
@@ -522,19 +708,24 @@ export async function retireSonarrPreparationsForConnectionChange(
 		ownerId,
 		instanceId,
 		runtime.destinationInstallationId,
+		provider,
 	);
 	if (!binding) return false;
 	// A different epoch, a missing binding or any send evidence must stay
 	// held. The caller rechecks *all* unresolved rows before allowing commit.
-	const retired = await tx.huntDispatchClaim.updateMany({
+	const change = {
 		where: {
 			...binding.identity,
-			provider: "SONARR",
+			provider,
 			reservedAtMs: { gt: 0n, lt: now - ABANDONED_PREPARATION_AGE_MS },
 			...preparedWithoutReceipt,
 		},
-		data: { phase: "PROVEN_NOT_OFFERED" },
-	});
+		data: { phase: "PROVEN_NOT_OFFERED" as const },
+	};
+	const retired =
+		provider === "RADARR"
+			? await tx.huntMovieDispatchClaim.updateMany(change)
+			: await tx.huntDispatchClaim.updateMany(change);
 	return retired.count > 0;
 }
 
@@ -553,7 +744,7 @@ export async function retireAbandonedSonarrPreparation(
 	const exact = {
 		operationId,
 		reservedAtMs,
-		provider: "SONARR",
+		provider: request.scope?.provider ?? "SONARR",
 		...preparedWithoutReceipt,
 	} as const;
 	const { ownerId, incarnation, authorityEpoch, connectionWitness } = request;
@@ -567,8 +758,15 @@ export async function retireAbandonedSonarrPreparation(
 			// A vanished season may never be nominated by its original slot again.
 			// Recheck the original slot without changing its binding or spend.
 			if (request.controlId === undefined) throw new Error("Missing multi-slot authority");
-			const original = await readPreparationBinding(tx, ownerId, instanceId, incarnation);
-			if (original?.protocolVersion !== 3) throw new Error("Missing original Sonarr authority");
+			const original = await readPreparationBinding(
+				tx,
+				ownerId,
+				instanceId,
+				incarnation,
+				request.scope?.provider,
+			);
+			if (!original || original.protocolVersion !== (request.protocolVersion ?? 3))
+				throw new Error("Missing original Sonarr authority");
 			return { ...exact, ...original.identity };
 		},
 		Math.min(entryDeadline(request), performance.now() + NO_SEND_CLEANUP_MS),
@@ -607,10 +805,11 @@ export async function markSonarrMissingOffer(
 				) {
 					throw new Error("Hunting allowance period changed");
 				}
-				const marked = await tx.huntDispatchClaim.updateMany({
-					where: { ...identity, ...preparedWithoutReceipt },
-					data: { phase: "DISPATCH_MARKED", markedAtMs: nowMs },
-				});
+				const marked = await updateClaim(
+					tx,
+					{ ...identity, ...preparedWithoutReceipt },
+					{ phase: "DISPATCH_MARKED", markedAtMs: nowMs },
+				);
 				if (marked.count !== 1) throw new Error("Hunting reservation changed");
 				remainingMs(entryDeadline(request));
 				bodyCompleted = true;
@@ -786,6 +985,24 @@ function checkSeasonQueue(
 	return conflict ? "scope-conflict" : active;
 }
 
+function movieQueueStatus(
+	target: MovieTarget,
+	threshold: number,
+	activeRead: Parameters<typeof checkRadarrHuntQueue>[0]["activeRead"],
+	completeRead: Parameters<typeof checkRadarrHuntQueue>[0]["completeRead"],
+): number | "scope-conflict" | SeasonQueueFailure {
+	const evidence = checkRadarrHuntQueue({ target, threshold, activeRead, completeRead });
+	switch (evidence.kind) {
+		case "at-limit":
+			return evidence.count;
+		case "observed":
+			return evidence.activeCounts[1];
+		case "conflict":
+			return "scope-conflict";
+		default:
+			return "invalid-identity";
+	}
+}
 function unsettledMarkedClaim(marker: CommittedSonarrDispatchMarker, marked: CommittedOffer) {
 	return {
 		...claimIdentity(marker.operationId, marked.request),
@@ -794,7 +1011,7 @@ function unsettledMarkedClaim(marker: CommittedSonarrDispatchMarker, marked: Com
 		acknowledgedAtMs: null,
 		providerCommandId: null,
 		providerStatus: null,
-	} as const satisfies Prisma.HuntDispatchClaimWhereInput;
+	} as const;
 }
 
 async function assertOfferControl(tx: Prisma.TransactionClient, marked: CommittedOffer) {
@@ -872,6 +1089,7 @@ export async function offerMarkedSonarrMissingEpisode(
 	if (!marked || marked.prisma !== prisma || !committedMarkers.delete(marker)) return held;
 	const { request, budgetResetAtMs } = marked;
 	const { target } = request;
+	const movie = "movieId" in target;
 	const season = "episodeIds" in target;
 	let attempted = false;
 	// Reporting only. Capture evidence from this attempt's final queue read.
@@ -922,6 +1140,8 @@ export async function offerMarkedSonarrMissingEpisode(
 				if (!canEnterSonarrMissingTransport(request, budgetResetAtMs)) return await retireUnsent();
 				queueEvidence = { kind: "active-unverifiable" };
 				let count: number | undefined;
+				const activeSize: { bytes?: number } = {};
+				let activeBody: unknown;
 				try {
 					const response = await readFinalQueue(
 						prisma,
@@ -937,7 +1157,9 @@ export async function offerMarkedSonarrMissingEpisode(
 						200,
 						queueDeadline,
 						MAX_ACTIVE_QUEUE_BYTES,
+						activeSize,
 					);
+					activeBody = body;
 					count = readActiveQueueCount(body);
 				} catch {
 					// No command was offered. The count remains unverified.
@@ -965,12 +1187,14 @@ export async function offerMarkedSonarrMissingEpisode(
 					runtime,
 					factory,
 					instance,
-					SEASON_OVERLAP_QUEUE_PATH,
+					movie
+						? "/api/v3/queue?page=1&pageSize=512&includeUnknownMovieItems=true&includeMovie=true"
+						: SEASON_OVERLAP_QUEUE_PATH,
 					queueDeadline,
 					observation,
 				);
 				observation.reason = "body-read";
-				const responseObservation: { failure?: SonarrResponseFailure } = {};
+				const responseObservation: { failure?: SonarrResponseFailure; bytes?: number } = {};
 				const overlap = await readBoundedHuntSonarrResponse(
 					overlapResponse,
 					200,
@@ -978,7 +1202,18 @@ export async function offerMarkedSonarrMissingEpisode(
 					MAX_SEASON_QUEUE_BYTES,
 					responseObservation,
 				);
-				const status = checkSeasonQueue(overlap, target);
+				const status = movie
+					? movieQueueStatus(
+							target,
+							queueThreshold,
+							{ body: activeBody, status: 200, bytes: activeSize.bytes ?? 0 },
+							{
+								body: overlap,
+								status: overlapResponse.status,
+								bytes: responseObservation.bytes ?? 0,
+							},
+						)
+					: checkSeasonQueue(overlap, target);
 				if (status === "scope-conflict") {
 					queueEvidence = { kind: status };
 					return await retireUnsent();
@@ -1017,13 +1252,15 @@ export async function offerMarkedSonarrMissingEpisode(
 									method: "POST",
 									redirect: "error",
 									timeout,
-									body: season
-										? {
-												name: "SeasonSearch",
-												seriesId: target.seriesId,
-												seasonNumber: target.seasonNumber,
-											}
-										: { name: "EpisodeSearch", episodeIds: [target.episodeId] },
+									body: movie
+										? search.movies([target.movieId])
+										: season
+											? {
+													name: "SeasonSearch",
+													seriesId: target.seriesId,
+													seasonNumber: target.seasonNumber,
+												}
+											: { name: "EpisodeSearch", episodeIds: [target.episodeId] },
 								})
 								.catch(() => null);
 						},
@@ -1040,18 +1277,24 @@ export async function offerMarkedSonarrMissingEpisode(
 				if (!replyPromise) continue;
 				const reply = await replyPromise;
 				if (!reply) return unknown;
-				const receipt = season
-					? await readSonarrSeasonSearchResponse(
-							reply,
-							target.seriesId,
-							target.seasonNumber,
-							request.operationDeadline,
+				const receipt = movie
+					? readSearchReceipt(
+							reply.status,
+							await readBoundedHuntSonarrResponse(reply, 201, request.operationDeadline, 16 * 1024),
+							search.movies([target.movieId]),
 						)
-					: await readSonarrEpisodeSearchResponse(
-							reply,
-							target.episodeId,
-							request.operationDeadline,
-						);
+					: season
+						? await readSonarrSeasonSearchResponse(
+								reply,
+								target.seriesId,
+								target.seasonNumber,
+								request.operationDeadline,
+							)
+						: await readSonarrEpisodeSearchResponse(
+								reply,
+								target.episodeId,
+								request.operationDeadline,
+							);
 				if (!orderingCommitted || receipt.kind === "unknown") return unknown;
 				return await settleSonarrMissingReceipt(marker, marked, receipt);
 			}
@@ -1088,14 +1331,11 @@ async function settleSonarrMissingReceipt(
 			await acquireSonarrHuntParent(tx, request);
 			const acknowledgedAtMs = BigInt(Date.now());
 			if (acknowledgedAtMs < markedAtMs) throw new Error("Hunting receipt time changed");
-			const settled = await tx.huntDispatchClaim.updateMany({
-				where: unsettledMarkedClaim(marker, marked),
-				data: {
-					phase: "ACKNOWLEDGED",
-					acknowledgedAtMs,
-					providerCommandId: receipt.commandId,
-					providerStatus: receipt.providerStatus,
-				},
+			const settled = await updateClaim(tx, unsettledMarkedClaim(marker, marked), {
+				phase: "ACKNOWLEDGED",
+				acknowledgedAtMs,
+				providerCommandId: receipt.commandId,
+				providerStatus: receipt.providerStatus,
 			});
 			if (settled.count !== 1) throw new Error("Hunting receipt authority changed");
 			remainingMs(request.operationDeadline);

@@ -66,6 +66,7 @@ import type {
 	HuntConfigWithInstance,
 	InstanceHuntStatus,
 } from "../lib/hunting-types";
+import { HuntHolds } from "./hunt-holds";
 import { HuntingFilters } from "./hunting-filters";
 
 /**
@@ -343,6 +344,13 @@ const InstanceConfigCard = ({
 	const [draft, setDraft] = useState<HuntConfigFormState | null>(null);
 	const formState = draft ?? savedState;
 	const hasChanges = !hasSameSettings(formState, savedState);
+	const guardedRadarrMissing =
+		config.service === "radarr" && status && !searchesPaused && !status.missingPauseReason;
+	const guardedUpgrade =
+		(config.service === "radarr" || config.service === "sonarr") &&
+		status &&
+		!searchesPaused &&
+		!status.upgradePauseReason;
 	const useGuardedSonarrMissing =
 		config.service === "sonarr" &&
 		status !== undefined &&
@@ -457,7 +465,11 @@ const InstanceConfigCard = ({
 					onToggle={(checked) => setFormState((prev) => ({ ...prev, huntMissingEnabled: checked }))}
 				>
 					<div className="grid grid-cols-2 gap-4">
-						{useGuardedSonarrMissing ? (
+						{guardedRadarrMissing ? (
+							<p className="text-sm text-muted-foreground">
+								ARR can request one available, monitored movie with no file per hunt.
+							</p>
+						) : useGuardedSonarrMissing ? (
 							<p className="text-sm text-muted-foreground">
 								ARR offers at most one search per hunt. Only complete wanted standard seasons
 								qualify for a whole-season search. For anime or partly filed standard seasons, ARR
@@ -500,15 +512,23 @@ const InstanceConfigCard = ({
 					}
 				>
 					<div className="grid grid-cols-2 gap-4">
-						<ConfigInput
-							label="Items Per Hunt"
-							description="Max items to search each run"
-							type="number"
-							min={MIN_BATCH_SIZE}
-							max={MAX_BATCH_SIZE}
-							value={formState.upgradeBatchSize ?? 3}
-							onChange={(value) => setFormState((prev) => ({ ...prev, upgradeBatchSize: value }))}
-						/>
+						{guardedUpgrade ? (
+							<p className="text-sm text-muted-foreground">
+								ARR can request one {config.service === "radarr" ? "movie" : "episode"} below the
+								quality cutoff. Missing and Upgrade share the hourly allowance. A search
+								acknowledgment does not confirm an upgrade.
+							</p>
+						) : (
+							<ConfigInput
+								label="Items Per Hunt"
+								description="Max items to search each run"
+								type="number"
+								min={MIN_BATCH_SIZE}
+								max={MAX_BATCH_SIZE}
+								value={formState.upgradeBatchSize ?? 3}
+								onChange={(value) => setFormState((prev) => ({ ...prev, upgradeBatchSize: value }))}
+							/>
+						)}
 						<ConfigInput
 							label={`Hunt Every (min ${MIN_UPGRADE_INTERVAL_MINS})`}
 							description="Minutes between hunts"
@@ -522,16 +542,22 @@ const InstanceConfigCard = ({
 							suffix="minutes"
 						/>
 					</div>
-					<div className="pt-3 border-t border-border/20">
-						<ToggleRow
-							label="Include all monitored items"
-							description="Re-search all monitored items with files, not just those below the quality cutoff. Useful after changing quality profiles."
-							checked={formState.upgradeSearchAll ?? false}
-							onChange={(checked) =>
-								setFormState((prev) => ({ ...prev, upgradeSearchAll: checked }))
-							}
-						/>
-					</div>
+					{(!guardedUpgrade || formState.upgradeSearchAll) && (
+						<div className="pt-3 border-t border-border/20">
+							<ToggleRow
+								label="Include all monitored items"
+								description={
+									guardedUpgrade
+										? "Turn this off and save to allow verified cutoff searches."
+										: "Re-search all monitored items with files, including those above cutoff."
+								}
+								checked={formState.upgradeSearchAll ?? false}
+								onChange={(checked) =>
+									setFormState((prev) => ({ ...prev, upgradeSearchAll: checked }))
+								}
+							/>
+						</div>
+					)}
 				</ConfigSection>
 
 				{/* Season Pack Preference - Sonarr Only */}
@@ -564,7 +590,7 @@ const InstanceConfigCard = ({
 						/>
 						<ConfigInput
 							label="Queue Threshold"
-							description="Pause when the active queue reaches this count. Set 0 to disable the count limit. Sonarr Missing still checks queued and awaiting-import work."
+							description="Pause when the active queue reaches this count. Set 0 to disable the count limit. ARR still checks queued and awaiting-import work."
 							type="number"
 							min={0}
 							max={MAX_QUEUE_THRESHOLD}
@@ -600,22 +626,7 @@ const InstanceConfigCard = ({
 					onChange={(updates) => setFormState((prev) => ({ ...prev, ...updates }))}
 				/>
 
-				{status?.missingHoldReason && (
-					<p className="text-sm text-muted-foreground">
-						{status.missingHoldReason}
-						{status.nextMissingEligibleAt && (
-							<>
-								{" "}
-								Next eligible{" "}
-								<time dateTime={status.nextMissingEligibleAt}>
-									{new Date(status.nextMissingEligibleAt).toLocaleString()}
-								</time>
-								.
-							</>
-						)}
-					</p>
-				)}
-
+				{status && <HuntHolds status={status} />}
 				{/* Actions */}
 				<div className="flex justify-between items-center gap-2 pt-4 border-t border-border/30">
 					<div className="flex gap-2 flex-wrap">
@@ -644,7 +655,11 @@ const InstanceConfigCard = ({
 								variant="secondary"
 								size="sm"
 								onClick={() => void handleRunNow("upgrade")}
-								disabled={isTriggering || searchesPaused || Boolean(status?.upgradePauseReason)}
+								disabled={
+									isTriggering ||
+									searchesPaused ||
+									Boolean(status?.upgradePauseReason || status?.nextUpgradeEligibleAt)
+								}
 								className="gap-2 border-border/50 bg-card/50"
 							>
 								{isTriggering ? (

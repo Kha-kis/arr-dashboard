@@ -22,6 +22,7 @@ function sonarrConnectionFixture() {
 		searchGrabClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 		huntDispatchControl: { updateMany: lockHuntingControl },
 		huntDispatchClaim: { findFirst: findHuntClaim },
+		huntMovieDispatchClaim: { findFirst: vi.fn().mockResolvedValue(null) },
 	} as unknown as Prisma.TransactionClient;
 	return { tx, current, lockHuntingControl, findHuntClaim, lockService };
 }
@@ -46,7 +47,6 @@ describe("connection mutation with an unsettled Sonarr claim", () => {
 			expect(f.lockHuntingControl).toHaveBeenCalledBefore(f.findHuntClaim);
 			expect(f.findHuntClaim).toHaveBeenCalledWith({
 				where: {
-					provider: "SONARR",
 					ownerId: "owner",
 					instanceId: f.current.id,
 					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
@@ -113,6 +113,7 @@ describe("connection mutation with an unsettled Sonarr claim", () => {
 
 it("keeps ordinary unheld non-Prowlarr mutations independent of legacy endpoint spelling", async () => {
 	const f = sonarrConnectionFixture();
+	f.findHuntClaim.mockResolvedValue(null);
 	const legacy = { ...f.current, service: "RADARR" as const, baseUrl: "legacy-url" };
 	vi.mocked(f.tx.serviceInstance.findFirst).mockResolvedValue(legacy as never);
 	await expect(
@@ -122,5 +123,6 @@ it("keeps ordinary unheld non-Prowlarr mutations independent of legacy endpoint 
 			deleting: true,
 		}),
 	).resolves.toBeUndefined();
-	expect(f.lockHuntingControl).not.toHaveBeenCalled();
+	expect(f.lockHuntingControl).toHaveBeenCalledBefore(f.lockService);
+	expect(f.tx.huntMovieDispatchClaim.findFirst).toHaveBeenCalledOnce();
 });

@@ -91,7 +91,7 @@ export async function readBoundedHuntSonarrResponse(
 	status: number,
 	deadline: number,
 	maxBytes: number,
-	observation?: { failure?: SonarrResponseFailure },
+	observation?: { failure?: SonarrResponseFailure; bytes?: number },
 ): Promise<unknown> {
 	const unavailable = (failure: SonarrResponseFailure) => {
 		if (observation) observation.failure = failure;
@@ -122,6 +122,7 @@ export async function readBoundedHuntSonarrResponse(
 		}
 		if (!finished || performance.now() >= deadline) return unavailable("deadline");
 		readFailure = "invalid-body";
+		if (observation) observation.bytes = bytes;
 		return JSON.parse(text + decoder.decode());
 	} catch {
 		return unavailable(readFailure);
