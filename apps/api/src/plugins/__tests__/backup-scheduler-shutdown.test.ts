@@ -72,6 +72,7 @@ type Phase =
 	| "create"
 	| "list"
 	| "delete"
+	| "verify"
 	| "update"
 	| "subscription"
 	| "send"
@@ -91,6 +92,7 @@ async function boot(
 		create: 0,
 		list: 0,
 		delete: 0,
+		verify: 0,
 		update: 0,
 		subscription: 0,
 		send: 0,
@@ -163,7 +165,12 @@ async function boot(
 	const settingsWrites: { update: AwaitOnly<typeof prisma.backupSettings.update> } =
 		prisma.backupSettings;
 	vi.spyOn(settingsWrites, "update").mockImplementation(async (args) => {
-		expect(args.where).toEqual({ id: 1 });
+		expect(args.where).toEqual({
+			id: 1,
+			enabled: true,
+			nextRunAt: new Date("2026-10-01T00:00:00.000Z"),
+		});
+		expect(state.verify).toBe(1);
 		expect(args.data).toEqual({
 			lastRunAt: new Date("2026-10-02T00:00:00.000Z"),
 			nextRunAt: new Date("2026-10-02T01:00:00.000Z"),
@@ -220,6 +227,7 @@ async function boot(
 		timestamp: string,
 		type: BackupFileInfo["type"] = "scheduled",
 	): BackupFileInfo => ({ id, filename: `${id}.enc`, timestamp, type, size: 1 });
+	const published = info("synthetic-new", "2026-10-02T00:00:00.000Z");
 	// Keep the real createBackup maintenance upgrade. Only its external encrypted
 	// export/filesystem body and outbound transport are synthetic.
 	vi.spyOn(
@@ -234,10 +242,17 @@ async function boot(
 	).mockImplementation(async (version, type, createOptions) => {
 		expect(version).toBeTruthy();
 		expect(type).toBe("scheduled");
-		expect(createOptions).toEqual({});
+		expect(createOptions).toEqual({ scheduledFor: new Date("2026-10-01T00:00:00.000Z") });
 		await pause("create");
-		return info("synthetic-new", "2026-10-02T00:00:00.000Z");
+		return published;
 	});
+	vi.spyOn(BackupService.prototype, "verifyScheduledPublication").mockImplementation(
+		async (file) => {
+			expect(file).toBe(published);
+			expect(state.list).toBe(1);
+			await pause("verify");
+		},
+	);
 	vi.spyOn(BackupService.prototype, "listBackups").mockImplementation(async () => {
 		await pause("list");
 		return [
@@ -465,6 +480,7 @@ describe("Backup scheduler accepted work and notification drain", () => {
 			"create",
 			"list",
 			"delete",
+			"verify",
 			"update",
 			"subscription",
 			"send",
@@ -494,7 +510,7 @@ describe("Backup scheduler accepted work and notification drain", () => {
 					expect(fixture.state.afterTeardown).toBe(0);
 					const startedSend = ["send", "log", "channel"].includes(phase);
 					const eventType =
-						reject && ["settings", "create", "update"].includes(phase)
+						reject && ["settings", "create", "verify", "update"].includes(phase)
 							? "BACKUP_FAILED"
 							: "BACKUP_COMPLETED";
 					// Closing before dispatch conserves accepted work for restart. Once a
@@ -512,6 +528,14 @@ describe("Backup scheduler accepted work and notification drain", () => {
 					await assertOutcome(fixture, eventType, deliveryState);
 					expect(fixture.events).toEqual(startedSend ? [eventType] : []);
 					if (!reject) expect(fixture.deleted).toEqual(["synthetic-old"]);
+					if (phase === "verify" && reject) {
+						expect(fixture.state.update).toBe(0);
+						const settings = await fixture.native.run(() =>
+							fixture.native.prisma.backupSettings.findUniqueOrThrow({ where: { id: 1 } }),
+						);
+						expect(settings.lastRunAt).toBeNull();
+						expect(settings.nextRunAt?.toISOString()).toBe("2026-10-01T00:00:00.000Z");
+					}
 					if (["subscription", "send", "log", "channel"].includes(phase)) {
 						const settings = await fixture.native.run(() =>
 							fixture.native.prisma.backupSettings.findUniqueOrThrow({ where: { id: 1 } }),
