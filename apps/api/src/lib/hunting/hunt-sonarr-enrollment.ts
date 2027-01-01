@@ -71,11 +71,11 @@ function validCounter(value: number): boolean {
 	return Number.isSafeInteger(value) && value >= 0;
 }
 
-function validReset(value: bigint | null): value is bigint {
+export function validReset(value: bigint | null): value is bigint {
 	return typeof value === "bigint" && value > 0n && value <= MAX_DATE_MS;
 }
 
-function validControl(row: Control): boolean {
+export function validControl(row: Control): boolean {
 	return (
 		(row.state === "ACTIVE" || row.state === "HELD") &&
 		row.authorityEpoch >= 0n &&
@@ -186,6 +186,18 @@ function witnessKey(row: Control): string {
 	]);
 }
 
+function startQuietWitness(key: string) {
+	quietWitnesses.set(key, {
+		wallStartedAtMs: BigInt(Date.now()),
+		monotonicStartedAtMs: performance.now(),
+	});
+}
+
+/** Only a committed, newly fenced binding may begin a recovery quiet window. */
+export function observeRecoveredSonarrHold(row: Control) {
+	startQuietWitness(witnessKey(row));
+}
+
 function active(row: Control): SonarrMissingAllowance {
 	if (row.budgetResetAtMs === null)
 		return { kind: "held", reason: "Hunting allowance has no anchored reset" };
@@ -224,7 +236,7 @@ function quietElapsed(
 	);
 }
 
-function newQuietEnd(nowMs: bigint, oldResetAtMs: bigint | null): bigint {
+export function newQuietEnd(nowMs: bigint, oldResetAtMs: bigint | null): bigint {
 	const candidate = huntQuietWindowEndMs(nowMs);
 	return oldResetAtMs !== null && oldResetAtMs > candidate ? oldResetAtMs : candidate;
 }
@@ -522,10 +534,7 @@ export async function prepareSonarrMissingAllowance(
 		{ isolationLevel: "Serializable", maxWait: 5_000, timeout: 5_000 },
 	);
 	if (startQuietAfterCommit) {
-		quietWitnesses.set(startQuietAfterCommit.key, {
-			wallStartedAtMs: BigInt(Date.now()),
-			monotonicStartedAtMs: performance.now(),
-		});
+		startQuietWitness(startQuietAfterCommit.key);
 	}
 	return result;
 }

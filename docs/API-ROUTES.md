@@ -1123,6 +1123,87 @@ unavailable evidence. Invalid response shapes or unrepresentable rows produce
 a generic 502 rather than a silently reduced list. Fetch errors and candidate
 validation logs do not include provider error text, file paths, or raw payloads.
 
+#### Recover Sonarr Hunting after an intentional move
+
+Use the signed-in Dashboard API on a build with this endpoint. Stable
+v2.25.4 has no recovery route. A successful connection test only shows
+reachability. Recovery gives fresh approval for the saved target. It cannot
+prove that the server still has the original library or database.
+
+This procedure covers the original single Sonarr allowance (protocol 2),
+one Dashboard account and one saved Sonarr, counting disabled connections.
+For a recreated connection, Dashboard looks for a settled Hunting record
+linking the old ID, connection and authority epoch to your account. If an
+earlier version refused your Sonarr build before submitting a search,
+there may be no record. See the extra approval step below. With multiple
+slots, a Restore hold, an uncertain submission or inconsistent history,
+leave Hunting paused for review. Keep the saved connection and database.
+Never delete records to make a check pass.
+
+**Before confirming**, keep a verified backup and stop older Dashboard
+workers. Recovery advances the local Hunting allowance to protocol 4. Do
+not start v2.25.4 against that database after recovery. Its Restore
+transaction refuses the newer allowance.
+
+1. Check the saved Sonarr URL and credentials,
+   enable the connection and turn off both scheduled hunts. Use
+   `GET /api/hunting/status` to find the current `instanceId`. If there is no
+   Hunting configuration yet, create one with `POST /api/hunting/configs`
+   and `{"instanceId":"<current ID>"}`. Leave both schedules off.
+2. Send `POST /api/hunting/sonarr-recovery/:instanceId` with JSON
+   `{"action":"challenge"}`. If HTTP 409 includes `deploymentApproval`,
+   complete the extra approval step below first. On HTTP 200, keep the
+   returned `challengeId` private.
+   In the intended Sonarr server's own settings, create the exact returned
+   `tag` as an unused tag. Do not assign it to media. Use the server you
+   intended to move to, independently of the saved Dashboard address.
+3. Before `expiresAt` (at most five minutes), POST to the same route with
+   `{"action":"confirm","challengeId":"<returned ID>","confirm":"re-enroll-sonarr"}`.
+   Dashboard reads Sonarr status and tags, checks the saved binding again
+   and makes no change to Sonarr. Remove the temporary tag in Sonarr after
+   the attempt.
+4. HTTP 200 with `state: "HELD"`, `queued: false` and `nextEligibleAt` starts
+   a quiet period of at least one hour. No search is queued. Prior spend and
+   search claims remain in place. A later move needs separate review.
+5. Check `GET /api/hunting/status` for both hold reasons. Status alone
+   cannot activate Hunting. At or after `nextEligibleAt`, if the only hold
+   is the quiet window, you can resume your normal schedule or request a
+   manual hunt. A restart can make the first such attempt start a fresh
+   observed hour and return `queued: false`. The usual allowance and overlap
+   checks still apply.
+
+A challenge is local to one Dashboard process. A new challenge replaces
+the previous one. HTTP 409 means recovery was refused or could not be
+confirmed. If the reply is lost or uncertain, check status first and do
+not replay the confirmation. Keep both schedules off while a hold is
+unexplained.
+
+##### Extra approval for a recreated connection with no prior claim
+
+Only use this step when the original ID is gone, both local claim ledgers
+are empty and no offer was reserved. A past status read is allowed. The
+signed-in administrator and the deployment operator must both approve a
+**new** enrollment. This does not establish who owned the deleted record.
+
+1. The deployment operator should check the single account, the new saved
+   connection, its settings and the intended server directly. Only use the
+   `deploymentApproval` returned by that Dashboard's challenge request.
+   Keep it private. It expires at `approvalExpiresAt` (15 minutes).
+2. Set `HUNT_SONARR_RECOVERY_APPROVAL` to that exact value in the API
+   startup environment. In the supplied Compose file, add it under the
+   `arr-dashboard` service's `environment` section. Restart Dashboard with
+   the same data. For Docker, recreate the container with the updated
+   environment and existing mounts. Never send the value in an API request.
+3. Send `{"action":"challenge"}` to the same recovery endpoint after startup.
+   Approval permits a fresh tag challenge only. Complete confirmation before
+   either deadline. A changed account, target, policy or allowance can
+   invalidate approval. A missing or invalid value cannot unlock recovery.
+4. Remove the temporary tag and the environment variable after the attempt.
+   Restart with the setting removed. Check status before any further action.
+   After success the first ordinary attempt after restart starts a new quiet
+   hour. If approval expired or the state changed, review the cause before
+   obtaining a new value. Never replay an uncertain confirmation.
+
 ## System Routes (`/api/system`)
 
 | Method | Route | Purpose |
