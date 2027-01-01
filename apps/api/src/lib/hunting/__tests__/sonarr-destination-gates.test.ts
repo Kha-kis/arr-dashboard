@@ -612,6 +612,72 @@ describe("Sonarr Missing destination authority", () => {
 		return { expected, reservation };
 	}
 
+	it.each([
+		["PREPARED", 3, true],
+		["DISPATCH_MARKED", 3, true],
+		["ACKNOWLEDGED", 3, false],
+		["DISPATCH_MARKED", 4, false],
+	] as const)(
+		"reports the Upgrade promotion hold without changing Missing authority (%s on protocol %i)",
+		async (phase, protocol, blocked) => {
+			const tv = { id: "tv", userId: owner };
+			const sibling = { id: "anime", userId: owner };
+			const upgrade = { provider: "SONARR", mode: "upgrade" } as const;
+			if (phase === "PREPARED") {
+				await reservePreparation("tv");
+			} else {
+				await enrollBoth();
+				expect(await prepare("anime")).toEqual({ used: 0 });
+				expect(await prepare("tv")).toEqual({ used: 0 });
+				if (protocol === 4)
+					expect(await getSonarrMissingAvailability(app, sibling, true, upgrade)).toEqual({
+						used: 0,
+					});
+				loseReply = phase === "DISPATCH_MARKED";
+				await executeScopedSonarrMissing(app, tv, "manual");
+			}
+			const controls = await getControls();
+			const claims = await db.huntDispatchClaim.findMany();
+			expect(controls.map((row) => row.protocolVersion)).toEqual([protocol, protocol]);
+			expect(claims).toMatchObject([{ phase }]);
+			const calls = [reads.length, posts.length];
+			const status = await request("GET", "/api/hunting/status");
+			expect(status.statusCode).toBe(200);
+			expect(await getControls()).toEqual(controls);
+			expect(await db.huntDispatchClaim.findMany()).toEqual(claims);
+			const rows = status.json().instances;
+			expect(rows).toHaveLength(2);
+			for (const row of rows) {
+				expect(row.missingHoldReason).toBeUndefined();
+				expect(row.upgradeHoldReason).toBe(
+					blocked ? "Uncertain Hunting claims prevent promotion." : undefined,
+				);
+				expect(row.nextUpgradeEligibleAt).toBeUndefined();
+			}
+			expect(await prepare("anime")).toEqual({ used: 0 });
+			if (blocked) {
+				const response = await request("POST", "/api/hunting/trigger/tv", {
+					body: { type: "upgrade" },
+				});
+				expect(response.statusCode).toBe(429);
+				expect(response.json()).toMatchObject({
+					queued: false,
+					message: rows[0].upgradeHoldReason,
+				});
+				expect(await getControls()).toEqual(controls);
+			} else {
+				expect(await getSonarrMissingAvailability(app, sibling, true, upgrade)).toEqual({
+					used: 0,
+				});
+				expect(await getControls()).toEqual(
+					controls.map((row) => ({ ...row, protocolVersion: 4 })),
+				);
+			}
+			expect(await db.huntDispatchClaim.findMany()).toEqual(claims);
+			expect([reads.length, posts.length]).toEqual(calls);
+		},
+	);
+
 	it.each(["anime", "tv"])(
 		"rechecks the original %s preparation when its series vanishes and a peer can run",
 		async (instanceId) => {

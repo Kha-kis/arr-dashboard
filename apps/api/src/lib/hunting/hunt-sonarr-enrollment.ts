@@ -245,7 +245,11 @@ async function hasClaims(tx: Prisma.TransactionClient): Promise<boolean> {
 	);
 }
 
-async function hasUncertainClaims(tx: Prisma.TransactionClient): Promise<boolean> {
+export const UNCERTAIN_PROMOTION_HOLD = "Uncertain Hunting claims prevent promotion.";
+
+export async function hasUncertainClaims(
+	tx: Pick<Prisma.TransactionClient, "huntDispatchClaim" | "huntMovieDispatchClaim">,
+): Promise<boolean> {
 	const rows = await tx.huntDispatchClaim.findMany({
 		where: { phase: { in: ["PREPARED", "DISPATCH_MARKED"] } },
 		select: { operationId: true },
@@ -352,8 +356,7 @@ export async function prepareSonarrMissingAllowance(
 			if (input.scope && root && root.protocolVersion !== 4) {
 				if (root.protocolVersion === 1)
 					return held("Complete legacy Sonarr Missing enrollment first.");
-				if (await hasUncertainClaims(tx))
-					return held("Uncertain Hunting claims prevent promotion.");
+				if (await hasUncertainClaims(tx)) return held(UNCERTAIN_PROMOTION_HOLD);
 				const original = await readSonarrMissingConnection(
 					tx,
 					input.ownerId,

@@ -899,6 +899,64 @@ describe("guarded Hunting modes", () => {
 			expect(posts).toHaveLength(1);
 		},
 	);
+	const cutoffNeighbor = { ...episode, id: 72, seriesId: 6, episodeFileId: 206, airDateUtc: null };
+	it.each([null, undefined])(
+		"skips an episode with airDateUtc %s and advances to the eligible neighbor",
+		async (airDateUtc) => {
+			scenario = cases[5]!;
+			await enroll();
+			observe = (path, body) =>
+				path.includes("/wanted/cutoff") ? page([{ ...cutoffNeighbor, airDateUtc }, episode]) : body;
+			await run();
+			expect(reads).toEqual([
+				"/api/v3/system/status",
+				expect.stringContaining("/wanted/cutoff"),
+				expect.stringContaining("/wanted/cutoff"),
+			]);
+			expect(posts).toEqual([]);
+			expect(await db.huntDispatchClaim.count()).toBe(0);
+			expect(await db.huntModeCursor.findMany()).toMatchObject([{ afterId: 1, throughId: 1 }]);
+			await run();
+			expect(posts).toEqual([{ id: "primary", body: { name: "EpisodeSearch", episodeIds: [73] } }]);
+			expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+				{ episodeId: 73, phase: "ACKNOWLEDGED" },
+			]);
+		},
+	);
+
+	it.each([
+		["invalid date", { airDateUtc: "not-a-date" }],
+		["invalid identity", { id: 0 }],
+		["duplicate id", { id: episode.id }],
+		["duplicate position", { seriesId: episode.seriesId }],
+	] as const)(
+		"refuses a cutoff neighbor with %s before moving the cursor",
+		async (_label, change) => {
+			scenario = cases[5]!;
+			await enroll();
+			observe = (path, body) =>
+				path.includes("/wanted/cutoff") ? page([episode, { ...cutoffNeighbor, ...change }]) : body;
+			await run();
+			expect(posts).toEqual([]);
+			expect(await db.huntModeCursor.count()).toBe(0);
+			expect(await db.huntDispatchClaim.count()).toBe(0);
+		},
+	);
+
+	it("withholds a dated nominee when an undated neighbor changes at final verification", async () => {
+		scenario = cases[5]!;
+		await enroll();
+		observe = (path, body, n) =>
+			path.includes("/wanted/cutoff")
+				? page([episode, n === 3 ? { ...cutoffNeighbor, id: 71 } : cutoffNeighbor])
+				: body;
+		await run();
+		expect(posts).toEqual([]);
+		expect(await db.huntDispatchClaim.findMany()).toMatchObject([
+			{ episodeId: 73, phase: "PROVEN_NOT_OFFERED" },
+		]);
+	});
+
 	it("moves past an ineligible neighbor and permits only unrelated pending work", async () => {
 		await enroll();
 		observe = (path, body) => {

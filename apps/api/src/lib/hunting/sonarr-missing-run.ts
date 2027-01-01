@@ -26,9 +26,11 @@ import {
 } from "./hunt-sonarr-admission.js";
 import {
 	distinctSonarrEnrollment,
+	hasUncertainClaims,
 	prepareSonarrMissingAllowance,
 	readSonarrControls,
 	SONARR_INITIAL_SELECTION_HOLD,
+	UNCERTAIN_PROMOTION_HOLD,
 } from "./hunt-sonarr-enrollment.js";
 import {
 	type AdditionalHunt,
@@ -209,6 +211,10 @@ export async function getSonarrMissingAvailability(
 							: undefined,
 				};
 			}
+			// Only the new modes need promotion. Enrollment rechecks both
+			// ledgers under the installation lock before it can promote.
+			if (scope && local.protocolVersion !== 4 && (await hasUncertainClaims(app.prisma)))
+				return { used: null, reason: UNCERTAIN_PROMOTION_HOLD };
 			return readSeasonAllowance(
 				{ ...local, budgetResetAtMs: local.budgetResetAtMs },
 				hourlyApiCap,

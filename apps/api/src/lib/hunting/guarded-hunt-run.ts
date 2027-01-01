@@ -57,7 +57,7 @@ const cutoffPage = z.object({
 				seasonNumber: z.number().int().nonnegative(),
 				episodeNumber: z.number().int().nonnegative(),
 				episodeFileId: id,
-				airDateUtc: z.iso.datetime({ offset: true }),
+				airDateUtc: z.iso.datetime({ offset: true }).nullish(),
 				monitored: z.literal(true),
 				hasFile: z.literal(true),
 				qualityCutoffNotMet: z.literal(true).optional(),
@@ -155,14 +155,15 @@ async function episodeWitness(
 		!episode.hasFile ||
 		!episode.belowCutoff ||
 		!row.episodeNumber ||
+		!episode.airDateUtc ||
 		episode.episodeNumber !== row.episodeNumber ||
 		episode.airDateUtc !== row.airDateUtc ||
-		Date.parse(row.airDateUtc) > Date.now() ||
+		Date.parse(episode.airDateUtc) > Date.now() ||
 		episode.episodeFileId !== row.episodeFileId ||
 		season.statistics.episodeFileCount !==
 			season.episodes.filter((member) => member.hasFile).length ||
 		!passesFilters(
-			{ ...season.series, tags: [...season.series.tags], releaseDate: row.airDateUtc },
+			{ ...season.series, tags: [...season.series.tags], releaseDate: episode.airDateUtc },
 			filters,
 		)
 	)
@@ -244,9 +245,10 @@ async function nominate(
 	const before = episodePage(firstPage, page);
 	if (JSON.stringify(before) !== JSON.stringify(await wanted())) return;
 	await advance(before.records.length, before.totalRecords);
+	// Undated rows still count for page identity and cursor progress.
 	const row = before.records[offset];
 	if (
-		!row ||
+		!row?.airDateUtc ||
 		before.records.filter((member) => member.episodeFileId === row.episodeFileId).length !== 1
 	)
 		return;
