@@ -24,6 +24,8 @@ export interface InstanceHuntStatus {
 	upgradePauseReason?: string;
 	missingHoldReason?: string;
 	nextMissingEligibleAt?: string;
+	upgradeHoldReason?: string;
+	nextUpgradeEligibleAt?: string;
 	hourlyApiCap: number;
 }
 

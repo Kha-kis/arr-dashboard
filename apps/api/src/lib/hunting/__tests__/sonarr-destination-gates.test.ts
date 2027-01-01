@@ -483,6 +483,56 @@ describe("Sonarr Missing destination authority", () => {
 		expect(reads).toEqual([]);
 	});
 
+	it("promotes every slot before Upgrade, retaining Missing history and fencing entered protocol 3 readers", async () => {
+		await enrollBoth();
+		for (const id of ["tv", "anime"]) expect(await prepare(id)).toEqual({ used: 0 });
+		const [, slot] = await getControls();
+		const witness = await readSonarrMissingDispatchWitness(db, owner, "anime");
+		if (!witness || !slot?.budgetResetAtMs) throw new Error("Missing old slot");
+		const entered = {
+			...witness,
+			ownerId: owner,
+			instanceId: "anime",
+			incarnation: slot.incarnation,
+			authorityEpoch: slot.authorityEpoch,
+			controlId: slot.id,
+			origin: "manual" as const,
+			operationDeadline: performance.now() + 15000,
+		};
+		await reserveSonarrMissingRead(db, entered, slot.budgetResetAtMs);
+		const spent = await getControls();
+		expect(
+			await getSonarrMissingAvailability(app, { id: "tv", userId: owner }, true, {
+				provider: "SONARR",
+				mode: "upgrade",
+			}),
+		).toEqual({ used: 0 });
+		const expected = spent.map((row) => ({ ...row, protocolVersion: 4 }));
+		expect(await getControls()).toEqual(expected);
+		await expect(reserveSonarrMissingRead(db, entered, slot.budgetResetAtMs)).rejects.toThrow(
+			/authority unavailable/,
+		);
+		expect(await getControls()).toEqual(expected);
+		expect(await prepare("anime")).toEqual({ used: 1 });
+		await executeScopedSonarrMissing(app, { id: "anime", userId: owner }, "manual");
+		expect(posts).toEqual(["anime"]);
+		expect((await getControls())[1]?.reservedReads).toBe(reads.length + 1);
+	});
+	it("does not promote over a live preparation owned by an earlier writer", async () => {
+		await reservePreparation("anime");
+		const before = await getControls();
+		const claim = await db.huntDispatchClaim.findMany();
+		expect(
+			await getSonarrMissingAvailability(app, { id: "tv", userId: owner }, true, {
+				provider: "SONARR",
+				mode: "upgrade",
+			}),
+		).toMatchObject({ reason: expect.stringContaining("Uncertain") });
+		expect(await getControls()).toEqual(before);
+		expect(await db.huntDispatchClaim.findMany()).toEqual(claim);
+		expect(posts).toEqual([]);
+	});
+
 	it("fences an entered singleton reader atomically with the first peer", async () => {
 		await save("tv");
 		await prepare("tv");
@@ -561,6 +611,72 @@ describe("Sonarr Missing destination authority", () => {
 
 		return { expected, reservation };
 	}
+
+	it.each([
+		["PREPARED", 3, true],
+		["DISPATCH_MARKED", 3, true],
+		["ACKNOWLEDGED", 3, false],
+		["DISPATCH_MARKED", 4, false],
+	] as const)(
+		"reports the Upgrade promotion hold without changing Missing authority (%s on protocol %i)",
+		async (phase, protocol, blocked) => {
+			const tv = { id: "tv", userId: owner };
+			const sibling = { id: "anime", userId: owner };
+			const upgrade = { provider: "SONARR", mode: "upgrade" } as const;
+			if (phase === "PREPARED") {
+				await reservePreparation("tv");
+			} else {
+				await enrollBoth();
+				expect(await prepare("anime")).toEqual({ used: 0 });
+				expect(await prepare("tv")).toEqual({ used: 0 });
+				if (protocol === 4)
+					expect(await getSonarrMissingAvailability(app, sibling, true, upgrade)).toEqual({
+						used: 0,
+					});
+				loseReply = phase === "DISPATCH_MARKED";
+				await executeScopedSonarrMissing(app, tv, "manual");
+			}
+			const controls = await getControls();
+			const claims = await db.huntDispatchClaim.findMany();
+			expect(controls.map((row) => row.protocolVersion)).toEqual([protocol, protocol]);
+			expect(claims).toMatchObject([{ phase }]);
+			const calls = [reads.length, posts.length];
+			const status = await request("GET", "/api/hunting/status");
+			expect(status.statusCode).toBe(200);
+			expect(await getControls()).toEqual(controls);
+			expect(await db.huntDispatchClaim.findMany()).toEqual(claims);
+			const rows = status.json().instances;
+			expect(rows).toHaveLength(2);
+			for (const row of rows) {
+				expect(row.missingHoldReason).toBeUndefined();
+				expect(row.upgradeHoldReason).toBe(
+					blocked ? "Uncertain Hunting claims prevent promotion." : undefined,
+				);
+				expect(row.nextUpgradeEligibleAt).toBeUndefined();
+			}
+			expect(await prepare("anime")).toEqual({ used: 0 });
+			if (blocked) {
+				const response = await request("POST", "/api/hunting/trigger/tv", {
+					body: { type: "upgrade" },
+				});
+				expect(response.statusCode).toBe(429);
+				expect(response.json()).toMatchObject({
+					queued: false,
+					message: rows[0].upgradeHoldReason,
+				});
+				expect(await getControls()).toEqual(controls);
+			} else {
+				expect(await getSonarrMissingAvailability(app, sibling, true, upgrade)).toEqual({
+					used: 0,
+				});
+				expect(await getControls()).toEqual(
+					controls.map((row) => ({ ...row, protocolVersion: 4 })),
+				);
+			}
+			expect(await db.huntDispatchClaim.findMany()).toEqual(claims);
+			expect([reads.length, posts.length]).toEqual(calls);
+		},
+	);
 
 	it.each(["anime", "tv"])(
 		"rechecks the original %s preparation when its series vanishes and a peer can run",
@@ -1508,22 +1624,67 @@ describe("Sonarr Missing destination authority", () => {
 		expect(posts).toEqual([]);
 	});
 
-	it("keeps Radarr and Upgrade triggers paused without allocating Sonarr authority", async () => {
+	it("enrolls one slot per destination across modes and fences previously entered Sonarr writers", async () => {
 		await save("tv");
 		await save("movies");
 		await db.serviceInstance.update({ where: { id: "movies" }, data: { service: "RADARR" } });
-		for (const [id, type] of [
-			["tv", "upgrade"],
-			["movies", "missing"],
-			["movies", "upgrade"],
-		]) {
-			const response = await request("POST", `/api/hunting/trigger/${id}`, { body: { type } });
-			expect(response.statusCode).toBe(503);
-			expect(response.json()).toMatchObject({ queued: false });
+		await prepare("tv");
+		vi.advanceTimersByTime(hour + 1);
+		expect(await prepare("tv")).toEqual({ used: 0 });
+		const root = (await getControls())[0]!;
+		const witness = await readSonarrMissingDispatchWitness(db, owner, "tv");
+		const entered = {
+			...witness!,
+			ownerId: owner,
+			instanceId: "tv",
+			origin: "manual" as const,
+			incarnation: root.incarnation,
+			authorityEpoch: root.authorityEpoch,
+			operationDeadline: performance.now() + 10000,
+		};
+		await reserveSonarrMissingRead(db, entered, root.budgetResetAtMs!);
+		const spent = (await getControls())[0]!;
+		for (const type of ["missing", "upgrade"]) {
+			const response = await request("POST", "/api/hunting/trigger/movies", { body: { type } });
+			expect(response.statusCode).toBe(429);
+			expect(response.json()).toMatchObject({
+				queued: false,
+				message: expect.stringContaining("quiet window"),
+			});
 		}
-		expect(await getControls()).toEqual([]);
+		const rows = await getControls();
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toEqual({ ...spent, protocolVersion: 4 });
+		expect(rows[1]).toMatchObject({ boundInstanceId: "movies", protocolVersion: 4, state: "HELD" });
+		await expect(reserveSonarrMissingRead(db, entered, root.budgetResetAtMs!)).rejects.toThrow();
+		expect(await prepare("tv")).toEqual({ used: 1 });
 		expect(reads).toEqual([]);
 		expect(posts).toEqual([]);
+	});
+
+	it("refuses bootstrap with an orphan movie ledger, even on the first Sonarr route", async () => {
+		await save("tv");
+		await db.huntMovieDispatchClaim.create({
+			data: {
+				operationId: "unknown",
+				incarnation: "installation",
+				authorityEpoch: 1n,
+				ownerId: owner,
+				instanceId: "lost",
+				provider: "RADARR",
+				mode: "MISSING",
+				connectionWitness: "old",
+				policyWitness: "old",
+				movieId: 1,
+				tmdbId: 2,
+				movieFileId: 0,
+				phase: "DISPATCH_MARKED",
+				reservedAtMs: 1n,
+			},
+		});
+		expect(await prepare("tv")).toMatchObject({ reason: expect.stringMatching(/claims/) });
+		expect(await getControls()).toEqual([]);
+		expect(reads).toEqual([]);
 	});
 
 	it.each([

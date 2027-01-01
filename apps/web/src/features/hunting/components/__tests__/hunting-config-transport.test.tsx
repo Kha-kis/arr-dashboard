@@ -209,6 +209,42 @@ beforeEach(() => {
 	};
 });
 describe("H1 maintained Hunting config transport", () => {
+	it.each(["radarr", "sonarr"] as const)(
+		"shows a separate cutoff hold for %s with Missing available",
+		async (service) => {
+			const config = { ...baseConfig, service, upgradeSearchAll: true };
+			const status = {
+				...config,
+				upgradeHoldReason: "Awaiting a verified window",
+				nextUpgradeEligibleAt: "2099-01-01T00:00:00Z",
+			};
+			const previous = respond;
+			respond = async (r) => {
+				if (r.method === "GET" && r.url === "/api/hunting/status")
+					return json({ schedulerRunning: true, instances: [status], recentActivityCount: 0 });
+				if (r.method === "GET" && r.url === "/api/hunting/configs")
+					return json({
+						configs: [config],
+						instances: [{ id: config.instanceId, label: config.instanceName, service }],
+					});
+				return previous(r);
+			};
+			show(<HuntingConfig />);
+			expect(await screen.findByText("Awaiting a verified window")).toBeVisible();
+			expect(screen.getByText(/below the quality cutoff/)).toHaveTextContent(
+				service === "radarr" ? "one movie" : "one episode",
+			);
+			expect(screen.getByText(/Turn this off and save/)).toBeVisible();
+			if (service === "radarr")
+				expect(screen.getByText(/one available, monitored movie/)).toBeVisible();
+			expect(screen.queryByText("Items Per Hunt")).not.toBeInTheDocument();
+			expect(screen.getByRole("button", { name: "Run Missing Hunt" })).toBeEnabled();
+			const button = screen.getByRole("button", { name: "Run Upgrade Hunt" });
+			expect(button).toBeDisabled();
+			fireEvent.click(button);
+			expect(writes()).toEqual([]);
+		},
+	);
 	it.each(["active", "held", "paused", "global", "absent"])(
 		"shows the guarded Sonarr search scope only with applicable status (%s)",
 		async (state) => {
@@ -269,7 +305,7 @@ describe("H1 maintained Hunting config transport", () => {
 		show(<HuntingConfig />);
 		expect(
 			await screen.findByText(
-				"Pause when the active queue reaches this count. Set 0 to disable the count limit. Sonarr Missing still checks queued and awaiting-import work.",
+				"Pause when the active queue reaches this count. Set 0 to disable the count limit. ARR still checks queued and awaiting-import work.",
 			),
 		).toBeVisible();
 

@@ -16,7 +16,7 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { assertRestoreRuntimeOperation } from "../../backup/restore-runtime-admission.js";
-import { executeHuntWithSdk } from "../hunt-executor.js";
+import { executeHuntWithSdk, executeLegacyHunt } from "../hunt-executor.js";
 import {
 	type HuntWitnessClient,
 	readSonarrMissingDispatchWitness,
@@ -110,7 +110,7 @@ const callExecute = (
 	overrides: Partial<typeof baseConfig> = {},
 	instance: typeof sonarrInstance = sonarrInstance,
 ) =>
-	executeHuntWithSdk(
+	(instance.service === "SONARR" && type === "missing" ? executeHuntWithSdk : executeLegacyHunt)(
 		app as FastifyInstance,
 		instance as unknown as Parameters<typeof executeHuntWithSdk>[1],
 		{ ...baseConfig, ...overrides } as unknown as Parameters<typeof executeHuntWithSdk>[2],

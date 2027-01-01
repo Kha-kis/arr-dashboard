@@ -473,7 +473,7 @@ describe("HuntingScheduler - tick overlap protection (#457)", () => {
 
 		expect(result.queued).toBe(true);
 		expect(runHuntSpy).toHaveBeenCalledTimes(1);
-		expect(runHuntSpy).toHaveBeenCalledWith("inst-1", "missing", true);
+		expect(runHuntSpy).toHaveBeenCalledWith("inst-1", "missing", true, undefined);
 
 		// Manual hunt must NOT touch the scheduled-tick guard.
 		expect(scheduler.inFlightTick).not.toBeNull();

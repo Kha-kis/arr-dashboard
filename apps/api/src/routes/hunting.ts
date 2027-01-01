@@ -153,10 +153,22 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 				const missingPauseReason = getHuntingSearchPauseReason(inst.service, "missing");
 				const upgradePauseReason = getHuntingSearchPauseReason(inst.service, "upgrade");
 				const availability =
-					!missingPauseReason && inst.service === "SONARR" && config
-						? await getSonarrMissingAvailability(app, { id: inst.id, userId }, false)
+					!missingPauseReason && (inst.service === "SONARR" || inst.service === "RADARR") && config
+						? await getSonarrMissingAvailability(
+								app,
+								{ id: inst.id, userId },
+								false,
+								inst.service === "RADARR" ? { provider: "RADARR", mode: "missing" } : undefined,
+							)
 						: null;
 
+				const upgradeAvailability =
+					!upgradePauseReason && (inst.service === "RADARR" || inst.service === "SONARR") && config
+						? await getSonarrMissingAvailability(app, { id: inst.id, userId }, false, {
+								provider: inst.service,
+								mode: "upgrade",
+							})
+						: null;
 				return {
 					instanceId: inst.id,
 					instanceName: inst.label,
@@ -172,6 +184,8 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 					upgradePauseReason: upgradePauseReason ?? undefined,
 					missingHoldReason: availability?.reason,
 					nextMissingEligibleAt: availability?.nextEligibleAt,
+					upgradeHoldReason: upgradeAvailability?.reason,
+					nextUpgradeEligibleAt: upgradeAvailability?.nextEligibleAt,
 					hourlyApiCap: config?.hourlyApiCap ?? 100,
 				};
 			}),
@@ -274,7 +288,7 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		const config = await app.prisma.$transaction(
 			async (tx) => {
-				// Sonarr enters transport under this parent lock. Settings stay
+				// Hunting enters transport under this parent lock. Settings stay
 				// editable after entry, including while a prior claim is held.
 				await tx.huntDispatchControl.updateMany({
 					where: { id: 1 },
@@ -404,8 +418,14 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		const pauseReason = getHuntingSearchPauseReason(instance.service, huntType);
 		if (pauseReason) return reply.status(503).send({ message: pauseReason, queued: false });
-		if (instance.service === "SONARR" && huntType === "missing") {
-			const availability = await getSonarrMissingAvailability(app, instance, true);
+		if (instance.service === "SONARR" || instance.service === "RADARR") {
+			const scope =
+				instance.service === "RADARR"
+					? { provider: "RADARR" as const, mode: huntType }
+					: huntType === "upgrade"
+						? { provider: "SONARR" as const, mode: "upgrade" as const }
+						: undefined;
+			const availability = await getSonarrMissingAvailability(app, instance, true, scope);
 			if (availability.reason) {
 				return reply.status(429).send({
 					message: availability.reason,
@@ -417,7 +437,12 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 
 		// Trigger hunt with cooldown check
 		const scheduler = getHuntingScheduler();
-		const result = scheduler.triggerManualHunt(instanceId, huntType, instance.service);
+		const result = scheduler.triggerManualHunt(instanceId, huntType, instance.service, {
+			userId,
+			service: instance.service,
+			configId: instance.huntConfig.id,
+			connectionGeneration: instance.connectionGeneration,
+		});
 
 		if (!result.queued) {
 			// Return 429 Too Many Requests with cooldown message

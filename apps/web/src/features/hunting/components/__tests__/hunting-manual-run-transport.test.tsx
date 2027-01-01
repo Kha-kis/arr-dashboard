@@ -224,6 +224,21 @@ describe("H2 maintained Hunting manual transport", () => {
 			sonarr,
 			{
 				...sonarr,
+				instanceId: "both",
+				instanceName: "Both enabled",
+				upgradePauseReason: undefined,
+				upgradeHoldReason: "Upgrade only held",
+			},
+			{
+				...sonarr,
+				instanceId: "only",
+				instanceName: "Only upgrade",
+				huntMissingEnabled: false,
+				upgradePauseReason: undefined,
+				upgradeHoldReason: "Check saved settings",
+			},
+			{
+				...sonarr,
 				instanceId: "alias",
 				instanceName: "Held alias",
 				missingHoldReason: "Bound elsewhere",
@@ -243,11 +258,12 @@ describe("H2 maintained Hunting manual transport", () => {
 				status={{ schedulerRunning: true, recentActivityCount: 0, instances }}
 			/>,
 		);
-		expect(screen.getAllByText("Active")).toHaveLength(1);
+		expect(screen.getAllByText("Active")).toHaveLength(2);
 		expect(screen.getAllByText("Paused")).toHaveLength(2);
-		expect(screen.getByText("Held")).toBeVisible();
+		expect(screen.getAllByText("Held")).toHaveLength(2);
+		expect(screen.getByText("Check saved settings")).toBeVisible();
 		expect(screen.getByText("Bound elsewhere")).toBeVisible();
-		expect(screen.getByText("Active Instances").parentElement).toHaveTextContent("1");
+		expect(screen.getByText("Active Instances").parentElement).toHaveTextContent("2");
 		expect(writes()).toEqual([]);
 	});
 

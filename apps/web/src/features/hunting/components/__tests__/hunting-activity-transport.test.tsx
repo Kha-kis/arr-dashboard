@@ -222,7 +222,7 @@ describe("Hunting status recovery", () => {
 });
 
 describe("H3 maintained Hunting history transport", () => {
-	it.each(["lidarr", "readarr"] as const)(
+	it.each(["lidarr", "readarr", "radarr", "sonarr"] as const)(
 		"shows %s outcomes on a collapsed card and preserves a historical message",
 		async (service) => {
 			const unknown = "The command outcome remains unknown.";

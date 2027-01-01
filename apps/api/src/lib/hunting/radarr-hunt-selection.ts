@@ -11,12 +11,18 @@ const MAX_QUEUE_BYTES = 768 * 1024;
 const ACTIVE_STATUSES = ["queued", "downloading", "paused", "delay"] as const;
 const dayMs = 86_400_000;
 
-// Only the retained package comparisons qualify here. This is distinct from
-// a supported version policy for a provider connection or search.
+// Version recognition buys only discovery. Every real offer still needs
+// repeated Wanted, detail and complete queue evidence.
 const statusSchema = z.object({
 	appName: z.literal("Radarr"),
-	version: z.enum(["6.4.4.10685", "7.1.2.11103", "7.2.0.11156"]),
+	version: z.string().refine((version) => {
+		const parts = /^(6\.4|7\.[12])\.(0|[1-9]\d{0,9})\.([1-9]\d{0,9})$/.exec(version);
+		return !!parts && Number(parts[2]) <= 2147483647 && Number(parts[3]) <= 2147483647;
+	}),
 });
+export function readRadarrVersion(body: unknown) {
+	return statusSchema.safeParse(body).data?.version;
+}
 const positiveId = z.number().int().min(1).max(2_147_483_647);
 const nonnegativeInt = z.number().int().min(0).max(2_147_483_647);
 const date = z.iso.datetime({ offset: true });
@@ -133,7 +139,7 @@ function projection(row: WantedMovie) {
 	return metadata;
 }
 
-function readWanted(
+export function readRadarrWanted(
 	read: WantedObservation | undefined,
 	kind: WantedObservation["kind"],
 	page: number,
@@ -143,13 +149,21 @@ function readWanted(
 	if (!result) return;
 	const ids = new Set<number>();
 	const tmdbIds = new Set<number>();
+	const fileIds = new Set<number>();
 	const rows: WantedMovie[] = [];
 	for (const record of result.records) {
 		const row = readMovie(record, wantedMovieSchema);
-		if (!row || ids.has(row.id) || tmdbIds.has(row.tmdbId) || row.hasFile !== (kind === "cutoff"))
+		if (
+			!row ||
+			ids.has(row.id) ||
+			tmdbIds.has(row.tmdbId) ||
+			fileIds.has(row.movieFileId) ||
+			row.hasFile !== (kind === "cutoff")
+		)
 			return;
 		ids.add(row.id);
 		tmdbIds.add(row.tmdbId);
+		if (row.hasFile) fileIds.add(row.movieFileId);
 		rows.push(row);
 	}
 	return { total: result.totalRecords, rows };
@@ -202,8 +216,8 @@ export function readRadarrHuntNomination(input: NominationInput) {
 		return withheld;
 
 	const kind = mode === "missing" ? "missing" : "cutoff";
-	const first = readWanted(input.wantedReads[0], kind, page);
-	const second = readWanted(input.wantedReads[1], kind, page);
+	const first = readRadarrWanted(input.wantedReads[0], kind, page);
+	const second = readRadarrWanted(input.wantedReads[1], kind, page);
 	if (!first || !second || JSON.stringify(first) !== JSON.stringify(second)) return withheld;
 	const nominated = first.rows.find((row) => row.id === movieId);
 	if (nominated?.releaseDate == null || nominated.status === "deleted") return withheld;

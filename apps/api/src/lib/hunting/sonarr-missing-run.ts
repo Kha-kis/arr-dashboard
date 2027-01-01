@@ -26,11 +26,14 @@ import {
 } from "./hunt-sonarr-admission.js";
 import {
 	distinctSonarrEnrollment,
+	hasUncertainClaims,
 	prepareSonarrMissingAllowance,
 	readSonarrControls,
 	SONARR_INITIAL_SELECTION_HOLD,
+	UNCERTAIN_PROMOTION_HOLD,
 } from "./hunt-sonarr-enrollment.js";
 import {
+	type AdditionalHunt,
 	isScheduledSonarrMissingDue,
 	readSonarrMissingDispatchContext,
 } from "./hunt-sonarr-witness.js";
@@ -75,7 +78,22 @@ function validFilterList(raw: string | null, schema: z.ZodType): boolean {
 	}
 }
 
-const allowanceHeldMessage = "Sonarr Missing is waiting for verified local Hunting authority.";
+export function validHuntPolicy(policy: Parameters<typeof parseFilters>[0], radarr: boolean) {
+	return (
+		(policy.filterLogic === "AND" || policy.filterLogic === "OR") &&
+		numericFilters.safeParse(policy).success &&
+		validFilterList(policy.includeTags, positiveIds) &&
+		validFilterList(policy.excludeTags, positiveIds) &&
+		validFilterList(policy.includeQualityProfiles, positiveIds) &&
+		validFilterList(policy.excludeQualityProfiles, positiveIds) &&
+		validFilterList(
+			policy.includeStatuses,
+			radarr ? z.array(z.enum(["tba", "announced", "inCinemas", "released"])) : seriesStatuses,
+		)
+	);
+}
+
+const allowanceHeldMessage = "Waiting for verified local Hunting authority.";
 
 type SonarrMissingAvailability = {
 	used: number | null;
@@ -83,10 +101,11 @@ type SonarrMissingAvailability = {
 	nextEligibleAt?: string;
 };
 
-function readSeasonAllowance(
+export function readSeasonAllowance(
 	row: { budgetResetAtMs: bigint; reservedReads: number; reservedOffers: number },
 	hourlyApiCap: number,
 	nowMs: bigint,
+	scope?: AdditionalHunt,
 ): SonarrMissingAvailability {
 	const charged = row.reservedReads + row.reservedOffers;
 	if (
@@ -101,17 +120,25 @@ function readSeasonAllowance(
 	}
 	const resetAtMs = nextAnchoredHuntResetAtMs(row.budgetResetAtMs, nowMs);
 	const used = resetAtMs === row.budgetResetAtMs ? charged : 0;
-	if (hourlyApiCap < MINIMUM_SEASON_ALLOWANCE) {
+	// Radarr checks status, Wanted and detail three times. Episode Upgrade
+	// checks status, three pages and two five-read inventories. Both also
+	// charge two queue observations and one command.
+	const minimum =
+		scope?.provider === "RADARR" ? 3 * 3 + 3 : scope ? 1 + 3 + 2 * 5 + 3 : MINIMUM_SEASON_ALLOWANCE;
+	if (hourlyApiCap < minimum) {
 		return {
 			used,
-			reason: "The configured Hunting allowance cannot cover one verified Sonarr season search.",
+			reason: scope
+				? "The configured Hunting allowance cannot cover a verified search."
+				: "The configured Hunting allowance cannot cover one verified Sonarr season search.",
 		};
 	}
-	if (hourlyApiCap - used < MINIMUM_SEASON_ALLOWANCE || resetAtMs === nowMs) {
+	if (hourlyApiCap - used < minimum || resetAtMs === nowMs) {
 		return {
 			used,
-			reason:
-				"The remaining shared Hunting allowance cannot cover one verified Sonarr season search.",
+			reason: scope
+				? "The remaining shared Hunting allowance cannot cover a verified search."
+				: "The remaining shared Hunting allowance cannot cover one verified Sonarr season search.",
 			nextEligibleAt: new Date(Number(resetAtMs)).toISOString(),
 		};
 	}
@@ -122,6 +149,7 @@ export async function getSonarrMissingAvailability(
 	app: FastifyInstance,
 	instance: Pick<ServiceInstance, "id" | "userId">,
 	prepare: boolean,
+	scope?: AdditionalHunt,
 ): Promise<SonarrMissingAvailability> {
 	try {
 		return await app.restoreRuntime.runIndependentOperation(async () => {
@@ -129,11 +157,26 @@ export async function getSonarrMissingAvailability(
 				app.prisma,
 				instance.userId,
 				instance.id,
+				scope,
 			);
-			if (!context) return { used: null, reason: allowanceHeldMessage };
+			if (!context)
+				return {
+					used: null,
+					reason: scope
+						? "Verify the enabled connection and monitored-only policy."
+						: allowanceHeldMessage,
+				};
+			if (scope && !validHuntPolicy(context.policy, scope.provider === "RADARR"))
+				return { used: null, reason: "Check the saved Hunting filters." };
+			if (scope?.mode === "upgrade" && context.policy.upgradeSearchAll)
+				return {
+					used: null,
+					reason: "Turn off Include all monitored items. Upgrades require current cutoff evidence.",
+				};
 			const destination = await requireRestoreRuntimeDestination(app.restoreRuntime);
 			const { connectionWitness, hourlyApiCap } = context.witnesses;
 			const binding = {
+				scope,
 				encryptor: app.encryptor,
 				destination,
 				ownerId: instance.userId,
@@ -161,17 +204,22 @@ export async function getSonarrMissingAvailability(
 			if (local.state !== "ACTIVE") {
 				return {
 					used: null,
-					reason: "Sonarr Missing is waiting for a verified quiet window.",
+					reason: "Waiting for a verified Hunting quiet window.",
 					nextEligibleAt:
 						local.budgetResetAtMs > nowMs
 							? new Date(Number(local.budgetResetAtMs)).toISOString()
 							: undefined,
 				};
 			}
+			// Only the new modes need promotion. Enrollment rechecks both
+			// ledgers under the installation lock before it can promote.
+			if (scope && local.protocolVersion !== 4 && (await hasUncertainClaims(app.prisma)))
+				return { used: null, reason: UNCERTAIN_PROMOTION_HOLD };
 			return readSeasonAllowance(
 				{ ...local, budgetResetAtMs: local.budgetResetAtMs },
 				hourlyApiCap,
 				nowMs,
+				scope,
 			);
 		});
 	} catch {
@@ -248,15 +296,7 @@ export async function executeScopedSonarrMissing(
 			) {
 				return result("Sonarr Missing is no longer due under the current settings.", "skipped");
 			}
-			if (
-				(policy.filterLogic !== "AND" && policy.filterLogic !== "OR") ||
-				!numericFilters.safeParse(policy).success ||
-				!validFilterList(policy.includeTags, positiveIds) ||
-				!validFilterList(policy.excludeTags, positiveIds) ||
-				!validFilterList(policy.includeQualityProfiles, positiveIds) ||
-				!validFilterList(policy.excludeQualityProfiles, positiveIds) ||
-				!validFilterList(policy.includeStatuses, seriesStatuses)
-			) {
+			if (!validHuntPolicy(policy, false)) {
 				return result("Sonarr Missing policy could not be verified.");
 			}
 			const destination = await requireRestoreRuntimeDestination(restoreRuntime);
@@ -274,6 +314,7 @@ export async function executeScopedSonarrMissing(
 			const observedAtMs = BigInt(Date.now());
 			const baseAuthority = {
 				controlId: current.controlId,
+				protocolVersion: current.protocolVersion,
 				incarnation: current.incarnation,
 				authorityEpoch: current.authorityEpoch,
 				ownerId: instance.userId,

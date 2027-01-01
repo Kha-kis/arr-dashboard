@@ -137,8 +137,9 @@ Now integrates with **[autobrr/qui](https://github.com/autobrr/qui)** as a feder
 - **Per-Rule Lock** — Scheduled tick and on-demand "Run now" can't race for the same rule
 
 ### Automated Hunting
-- **Sonarr Missing** — The current source checks Sonarr `4.0` and compatible `5.0.0` builds from `3041` onward. Each eligible connection has its own allowance for manual and scheduled searches. ARR can search a finished, wholly wanted standard season or one verified missing episode of an anime series or partly filed standard season. [Enrollment and search limits](docs/API-ROUTES.md#hunting) apply. The v2.25.4 release supports `5.0.0.3041` only. Other Missing modes and all Upgrade searches remain paused.
-- **Per-Instance Config** — Enable/disable and configure search intervals, batch sizes, and filters per instance
+- **Sonarr Missing** — The current source checks Sonarr `4.0` and compatible `5.0.0` builds from `3041` onward. Each eligible connection has its own allowance for manual and scheduled searches. ARR can search a finished, wholly wanted standard season or one verified missing episode of an anime series or partly filed standard season. [Enrollment and search limits](docs/API-ROUTES.md#hunting) apply. The v2.25.4 release supports only Sonarr Missing on `5.0.0.3041`.
+- **Movie and upgrade searches** — This source also checks Radarr `6.4`, `7.1` and `7.2` for one available missing movie or one movie below cutoff. Sonarr Upgrade can request one aired episode below cutoff on the same builds as Sonarr Missing. Both modes share the connection's allowance. Acknowledgment confirms only that the provider accepted a search. Stop all older workers before upgrading. [Read the operating limits](docs/API-ROUTES.md#hunting) before enabling a schedule. Lidarr and Readarr searches remain paused.
+- **Per-Instance Config** — Choose the schedules and filters for each connection. Guarded runs offer at most one command.
 - **Rate Limiting** — Configurable hourly API caps to prevent abuse
 - **Activity Logging** — Track all automated search activity with detailed history
 

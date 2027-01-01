@@ -15,7 +15,7 @@ import { getHuntingScheduler } from "../scheduler.js";
 const expiredLegacyHunt = {
 	huntMissingEnabled: true,
 	huntUpgradesEnabled: true,
-	instance: { service: "RADARR" },
+	instance: { service: "LIDARR" },
 };
 
 describe("HuntingScheduler - API Counter Reset", () => {
@@ -120,12 +120,18 @@ describe("HuntingScheduler - API Counter Reset", () => {
 		});
 	});
 
-	it("leaves restored legacy reset windows alone when only durable Sonarr Missing runs", async () => {
+	it("leaves restored portable windows alone for all guarded modes", async () => {
 		pauseOverride.mockRestore();
 		const resetAt = new Date(Date.now() - 3_600_000);
 		mockPrisma.huntConfig.findMany
 			.mockResolvedValueOnce([
-				{ ...expiredLegacyHunt, id: "paused-radarr", apiCallsResetAt: resetAt },
+				{
+					...expiredLegacyHunt,
+					instance: { service: "RADARR" },
+					huntUpgradesEnabled: true,
+					id: "guarded-radarr",
+					apiCallsResetAt: resetAt,
+				},
 				{
 					...expiredLegacyHunt,
 					id: "restored-sonarr",

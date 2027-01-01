@@ -243,7 +243,10 @@ describe("Hunting native installed-SDK dispatch", () => {
 					url.pathname,
 				);
 			assert(match, `Unexpected path ${url.pathname}`);
-			assert.equal(req.headers["x-api-key"], "synthetic-hunt-key");
+			assert.equal(
+				req.headers["x-api-key"],
+				match[1] === "refused" ? "synthetic-refused-key" : "synthetic-hunt-key",
+			);
 			let raw = "";
 			for await (const chunk of req) {
 				raw += String(chunk);
@@ -317,13 +320,54 @@ describe("Hunting native installed-SDK dispatch", () => {
 						return;
 				}
 			}
+			if ((event.instance === "radarr" || event.instance === "refused") && event.method === "GET") {
+				const movie = {
+					...branches[1].wanted,
+					tmdbId: 1012,
+					minimumAvailability: "released",
+					isAvailable: true,
+					movieFileId: 0,
+					releaseDate: "2020-01-01T00:00:00Z",
+				};
+				switch (match[3]) {
+					case "system/status":
+						if (event.instance === "refused")
+							send({ message: "Synthetic status read refused" }, 422);
+						else send({ appName: "Radarr", version: "6.4.4.10685" });
+						return;
+					case "movie/12":
+						send(movie);
+						return;
+					case "wanted/missing":
+						assert.deepEqual(event.query, {
+							page: "1",
+							pageSize: "500",
+							sortKey: "movieMetadata.sortTitle",
+							sortDirection: "ascending",
+							monitored: "true",
+						});
+						send({ page: 1, pageSize: 500, totalRecords: 1, records: [movie] });
+						return;
+					case "queue": {
+						const query = orderedQuery(url.searchParams);
+						if (!isDeepStrictEqual(query, activeQueueQuery))
+							assert.deepEqual(
+								query,
+								orderedQuery(
+									new URLSearchParams(
+										"page=1&pageSize=512&includeUnknownMovieItems=true&includeMovie=true",
+									),
+								),
+							);
+						send({ page: 1, pageSize: Number(event.query.pageSize), totalRecords: 0, records: [] });
+						return;
+					}
+					default:
+						throw new Error("Unexpected guarded movie read");
+				}
+			}
 			if (event.method === "GET" && match[3] === "queue") {
-				send(
-					event.instance === "refused"
-						? { message: "Synthetic queue read refused" }
-						: { page: 1, pageSize: 1, totalRecords: 0, records: [] },
-					event.instance === "refused" ? 422 : 200,
-				);
+				send({ page: 1, pageSize: 1, totalRecords: 0, records: [] });
 				return;
 			}
 			if (event.method === "GET" && match[3] === branch.parentPath) {
@@ -389,7 +433,9 @@ describe("Hunting native installed-SDK dispatch", () => {
 		await run(async () => {
 			await native.prisma.user.create({ data: { id: "owner", username: "synthetic-owner" } });
 			for (const branch of [...branches, { ...branches[1], id: "refused" }]) {
-				const key = encryptor.encrypt("synthetic-hunt-key");
+				const key = encryptor.encrypt(
+					branch.id === "refused" ? "synthetic-refused-key" : "synthetic-hunt-key",
+				);
 				await native.prisma.serviceInstance.create({
 					data: {
 						id: branch.id,
@@ -412,20 +458,28 @@ describe("Hunting native installed-SDK dispatch", () => {
 			}
 		});
 		await run(async () => {
-			const witness = await readSonarrMissingDispatchWitness(native.prisma, "owner", "sonarr");
-			assert(witness);
-			await native.prisma.huntDispatchControl.create({
-				data: {
-					id: 1,
-					protocolVersion: 2,
-					incarnation: "synthetic-hunting-sdk",
-					state: "ACTIVE",
-					authorityEpoch: 1n,
-					boundInstanceId: "sonarr",
-					boundConnectionWitness: witness.connectionWitness,
-					budgetResetAtMs: BigInt(Date.now()) + 30n * 60_000n,
-				},
-			});
+			// Bound active slots keep this wire test independent of quiet enrollment.
+			for (const [index, id] of ["sonarr", "radarr", "refused"].entries()) {
+				const witness = await readSonarrMissingDispatchWitness(
+					native.prisma,
+					"owner",
+					id,
+					id === "sonarr" ? undefined : { provider: "RADARR", mode: "missing" },
+				);
+				assert(witness);
+				await native.prisma.huntDispatchControl.create({
+					data: {
+						id: index + 1,
+						protocolVersion: 4,
+						incarnation: "synthetic-hunting-sdk",
+						state: "ACTIVE",
+						authorityEpoch: 1n,
+						boundInstanceId: id,
+						boundConnectionWitness: witness.connectionWitness,
+						budgetResetAtMs: BigInt(Date.now()) + 30n * 60_000n,
+					},
+				});
+			}
 			await scheduler.initialize(app);
 		});
 		scheduler.setTrackTick((work) => app.schedulerRegistry.track(JOB_ID.hunting, work));
@@ -483,9 +537,9 @@ describe("Hunting native installed-SDK dispatch", () => {
 		// Each real hunt waits ten seconds before observing provider grab history.
 		{ timeout: 30_000 },
 		async (branch) => {
-			if (branch.service !== "SONARR") {
+			if (branch.service !== "SONARR" && branch.service !== "RADARR") {
 				// These legacy provider-path controls intentionally exercise behavior
-				// behind the release pause. The new Sonarr Missing path uses policy.
+				// behind the release pause. Sonarr and Radarr use real policy.
 				vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(null);
 			}
 			const start = events.length,
@@ -573,6 +627,51 @@ describe("Hunting native installed-SDK dispatch", () => {
 						apiCallsThisHour: reads + 1,
 					}),
 				);
+				observations.push({ service: branch.service, elapsedMs: Date.now() - started, wire });
+				return;
+			}
+			if (branch.service === "RADARR") {
+				expect(wire.map((e) => e.path)).toEqual([
+					...Array(3)
+						.fill(["/api/v3/system/status", "/api/v3/wanted/missing", "/api/v3/movie/12"])
+						.flat(),
+					"/api/v3/queue",
+					"/api/v3/queue",
+					"/api/v3/command",
+				]);
+				const control = await run(() =>
+					native.prisma.huntDispatchControl.findUniqueOrThrow({ where: { id: 2 } }),
+				);
+				expect(control).toMatchObject({
+					boundInstanceId: "radarr",
+					reservedReads: 11,
+					reservedOffers: 1,
+				});
+				expect(await run(() => native.prisma.huntMovieDispatchClaim.findMany())).toMatchObject([
+					{
+						instanceId: "radarr",
+						mode: "MISSING",
+						phase: "ACKNOWLEDGED",
+						movieId: 12,
+						tmdbId: 1012,
+						movieFileId: 0,
+						providerCommandId: 51,
+					},
+				]);
+				const logs = (await request("GET", "/api/hunting/logs?instanceId=radarr")).json();
+				expect(logs.logs).toMatchObject([
+					{
+						status: "partial",
+						itemsSearched: 0,
+						itemsGrabbed: 0,
+						message: expect.stringContaining("acknowledged"),
+					},
+				]);
+				expect(
+					await run(() =>
+						native.prisma.huntSearchHistory.count({ where: { config: { instanceId: "radarr" } } }),
+					),
+				).toBe(0);
 				observations.push({ service: branch.service, elapsedMs: Date.now() - started, wire });
 				return;
 			}
@@ -1161,7 +1260,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 				status: "skipped",
 				itemsSearched: 0,
 				itemsFound: 0,
-				message: "Sonarr Missing is bound to a different saved connection.",
+				message: "Hunting is bound to a different saved connection.",
 			});
 			expect(events).toHaveLength(startedEvents);
 			expect(
@@ -1397,8 +1496,6 @@ describe("Hunting native installed-SDK dispatch", () => {
 	);
 
 	it("records a refused provider read as error with no command or searched history", async () => {
-		// Preserve the pre-pause Radarr refusal control; it is not a release path.
-		vi.spyOn(huntingPause, "getHuntingSearchPauseReason").mockReturnValue(null);
 		const start = events.length;
 		expect(
 			(await request("POST", "/api/hunting/trigger/refused", { type: "missing" })).statusCode,
@@ -1413,7 +1510,7 @@ describe("Hunting native installed-SDK dispatch", () => {
 			.toBe("error");
 		const wire = events.slice(start);
 		expect(wire.map((e) => ({ method: e.method, path: e.path }))).toEqual([
-			{ method: "GET", path: "/api/v3/queue" },
+			{ method: "GET", path: "/api/v3/system/status" },
 		]);
 		expect(
 			await run(() =>

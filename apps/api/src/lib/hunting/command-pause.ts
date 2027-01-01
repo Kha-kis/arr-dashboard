@@ -7,7 +7,7 @@ export function getHuntingSearchPauseReason(
 ): string | null {
 	if (
 		(service === undefined && mode === undefined) ||
-		(service === "SONARR" && mode === "missing")
+		((service === "SONARR" || service === "RADARR") && (mode === "missing" || mode === "upgrade"))
 	) {
 		return null;
 	}

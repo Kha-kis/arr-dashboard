@@ -37,6 +37,12 @@ const seriesSchema = z.object({
 	seriesType: z.enum(["standard", "daily", "anime"]),
 	seasons: z.array(seasonSchema).max(MAX_SEASONS),
 });
+const episodeFileSchema = z.object({
+	id: sonarrId,
+	seriesId: sonarrId,
+	seasonNumber: z.number().int().nonnegative(),
+	qualityCutoffNotMet: z.boolean(),
+});
 const episodeSchema = z
 	.object({
 		id: sonarrId,
@@ -48,6 +54,7 @@ const episodeSchema = z
 		hasFile: z.boolean(),
 		episodeFileId: z.number().int().nonnegative().max(2_147_483_647).optional(),
 		episodeFile: z.unknown().optional(),
+		qualityCutoffNotMet: z.unknown().optional(),
 		finaleType: z.string().max(32).nullable().optional(),
 	})
 	.refine((episode) => episode.hasFile || episode.episodeFile == null);
@@ -71,6 +78,7 @@ export type SonarrSeasonEpisode = Readonly<{
 	monitored: boolean;
 	hasFile: boolean;
 	episodeFileId?: number;
+	belowCutoff?: boolean;
 	finaleType: string | null;
 }>;
 
@@ -104,7 +112,23 @@ function canonicalSeries(raw: z.infer<typeof seriesSchema>): SonarrSeasonSeries 
 	};
 }
 
-function canonicalEpisode(raw: z.infer<typeof episodeSchema>): SonarrSeasonEpisode {
+function canonicalEpisode(
+	raw: z.infer<typeof episodeSchema>,
+	includeFile: boolean,
+): SonarrSeasonEpisode {
+	let belowCutoff: boolean | undefined;
+	if (includeFile && raw.hasFile) {
+		const file = episodeFileSchema.parse(raw.episodeFile);
+		if (
+			file.id !== raw.episodeFileId ||
+			file.seriesId !== raw.seriesId ||
+			file.seasonNumber !== raw.seasonNumber ||
+			(raw.qualityCutoffNotMet !== undefined &&
+				raw.qualityCutoffNotMet !== file.qualityCutoffNotMet)
+		)
+			throw new Error("Inconsistent Sonarr file scope");
+		belowCutoff = file.qualityCutoffNotMet;
+	}
 	return {
 		id: raw.id,
 		seriesId: raw.seriesId,
@@ -114,6 +138,7 @@ function canonicalEpisode(raw: z.infer<typeof episodeSchema>): SonarrSeasonEpiso
 		monitored: raw.monitored,
 		hasFile: raw.hasFile,
 		episodeFileId: raw.episodeFileId,
+		...(includeFile ? { belowCutoff } : {}),
 		finaleType: raw.finaleType ?? null,
 	};
 }
@@ -129,6 +154,7 @@ function rowWitness(episode: SonarrSeasonEpisode) {
 		episode.hasFile,
 		episode.episodeFileId,
 		episode.finaleType,
+		...(episode.belowCutoff === undefined ? [] : [episode.belowCutoff]),
 	];
 }
 
@@ -165,6 +191,7 @@ export async function readSonarrSeasonInventory(
 	requestedSeriesId: number,
 	operationDeadline: number,
 	expectedVersion?: SupportedSonarrMissingVersion,
+	singletonFileId?: number,
 ): Promise<readonly SonarrSeasonCandidate[]> {
 	if (!seriesIdSchema.safeParse(requestedSeriesId).success || !Number.isFinite(operationDeadline)) {
 		throw new Error("Invalid Sonarr inventory scope");
@@ -178,7 +205,7 @@ export async function readSonarrSeasonInventory(
 		if (reads >= 5 || remaining() <= 0) throw new Error("Sonarr inventory read limit");
 		reads++;
 		const response = await request(path, Math.max(1, remaining()));
-		if (!response.ok || !response.body) {
+		if (response.status !== 200 || !response.body) {
 			void response.body?.cancel().catch(() => {});
 			throw new Error("Sonarr inventory unavailable");
 		}
@@ -220,7 +247,13 @@ export async function readSonarrSeasonInventory(
 
 	const api = sonarrMissingApi(version.version);
 	const seriesPath = `/api/${api}/series/${requestedSeriesId}`;
-	const episodesPath = `/api/${api}/episode?seriesId=${requestedSeriesId}`;
+	const includeFile = singletonFileId !== undefined;
+	const fileQuery = includeFile
+		? api === "v3"
+			? "&includeEpisodeFile=true"
+			: "&includeSubresources=episodeFile"
+		: "";
+	const episodesPath = `/api/${api}/episode?seriesId=${requestedSeriesId}${fileQuery}`;
 	const rawSeries = seriesSchema.parse(await readJson(seriesPath));
 	const rawEpisodes = z
 		.array(episodeSchema)
@@ -235,10 +268,23 @@ export async function readSonarrSeasonInventory(
 	if (rawSeries.id !== requestedSeriesId || confirmedRawSeries.id !== requestedSeriesId) {
 		throw new Error("Sonarr series identity changed");
 	}
+	// Check full membership before dropping specials from searchable seasons.
+	if (
+		includeFile &&
+		(!rawSeries.tags ||
+			!confirmedRawSeries.tags ||
+			rawEpisodes.filter((row) => row.episodeFileId === singletonFileId).length !== 1)
+	) {
+		throw new Error("Incomplete Sonarr upgrade scope");
+	}
 	const series = canonicalSeries(rawSeries);
 	const confirmedSeries = canonicalSeries(confirmedRawSeries);
-	const episodes = rawEpisodes.map(canonicalEpisode).sort((a, b) => a.id - b.id);
-	const confirmedEpisodes = confirmedRawEpisodes.map(canonicalEpisode).sort((a, b) => a.id - b.id);
+	const episodes = rawEpisodes
+		.map((row) => canonicalEpisode(row, includeFile))
+		.sort((a, b) => a.id - b.id);
+	const confirmedEpisodes = confirmedRawEpisodes
+		.map((row) => canonicalEpisode(row, includeFile))
+		.sort((a, b) => a.id - b.id);
 	if (
 		episodes.length !== confirmedEpisodes.length ||
 		episodes.some(

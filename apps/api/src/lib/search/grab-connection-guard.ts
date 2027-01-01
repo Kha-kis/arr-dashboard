@@ -18,7 +18,7 @@ type ConnectionSnapshot = Pick<
 	| "httpAuthEncryptionIv"
 >;
 type ConnectionChanges = Partial<Omit<ConnectionSnapshot, "id">>;
-const SONARR_BINDING_FIELDS = [
+const HUNT_BINDING_FIELDS = [
 	"service",
 	"enabled",
 	"baseUrl",
@@ -27,7 +27,7 @@ const SONARR_BINDING_FIELDS = [
 	"encryptedHttpAuthCredentials",
 	"httpAuthEncryptionIv",
 ] as const satisfies readonly (keyof ConnectionChanges)[];
-function sameSonarrCommandEndpoint(current: ConnectionSnapshot, baseUrl: string): boolean {
+function sameHuntCommandEndpoint(current: ConnectionSnapshot, baseUrl: string): boolean {
 	try {
 		const commandPath = "/api/v3/command";
 		// Bind the cosmetic exception to both the stored witness and the exact
@@ -94,10 +94,10 @@ export async function assertSearchGrabConnectionMutation(
 	},
 ): Promise<void> {
 	const { expected, changes, userId } = options;
-	const changesSonarrBinding =
-		expected.service === "SONARR" &&
-		(options.deleting || SONARR_BINDING_FIELDS.some((field) => field in (changes ?? {})));
-	if (changesSonarrBinding) {
+	const changesHuntBinding =
+		(expected.service === "SONARR" || expected.service === "RADARR") &&
+		(options.deleting || HUNT_BINDING_FIELDS.some((field) => field in (changes ?? {})));
+	if (changesHuntBinding) {
 		// Use the same root-first order as Hunting reservation and marking.
 		// A prepared claim still needs its original binding to prove no send.
 		// A marked claim may already have taken effect upstream.
@@ -107,14 +107,17 @@ export async function assertSearchGrabConnectionMutation(
 		});
 	}
 	const current = await lockSearchGrabConnectionRow(tx, options.userId, options.expected.id);
-	if (current.service === "SONARR" && expected.service !== "SONARR")
+	if (
+		(current.service === "SONARR" || current.service === "RADARR") &&
+		current.service !== expected.service
+	)
 		throw connectionConflict("changed");
-	if (changesSonarrBinding) {
-		if (SONARR_BINDING_FIELDS.some((field) => current[field] !== expected[field]))
+	if (changesHuntBinding) {
+		if (HUNT_BINDING_FIELDS.some((field) => current[field] !== expected[field]))
 			throw connectionConflict("changed");
 		const movesBinding =
 			options.deleting ||
-			SONARR_BINDING_FIELDS.some(
+			HUNT_BINDING_FIELDS.some(
 				(field) =>
 					field !== "baseUrl" &&
 					changes?.[field] !== undefined &&
@@ -122,27 +125,31 @@ export async function assertSearchGrabConnectionMutation(
 			) ||
 			(changes?.baseUrl !== undefined &&
 				changes.baseUrl !== current.baseUrl &&
-				!sameSonarrCommandEndpoint(current, changes.baseUrl));
+				!sameHuntCommandEndpoint(current, changes.baseUrl));
 		if (movesBinding) {
-			const unsettled = () =>
-				tx.huntDispatchClaim.findFirst({
-					where: {
-						provider: "SONARR",
-						ownerId: userId,
-						instanceId: expected.id,
-						phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
-					},
-					select: { phase: true },
-				});
+			// Saved identifiers can outlive a connection. Either ledger blocks
+			// replacement. Only its original provider may retire a preparation.
+			const provider = expected.service === "RADARR" ? "RADARR" : "SONARR";
+			const unresolved = {
+				where: {
+					ownerId: userId,
+					instanceId: expected.id,
+					phase: { in: ["PREPARED", "DISPATCH_MARKED"] },
+				},
+				select: { phase: true },
+			} satisfies Prisma.HuntDispatchClaimFindFirstArgs;
+			const unsettled = async () =>
+				(await tx.huntDispatchClaim.findFirst(unresolved)) ??
+				(await tx.huntMovieDispatchClaim.findFirst(unresolved));
 			const pending = await unsettled();
 			if (
 				pending &&
 				(pending.phase !== "PREPARED" ||
-					!(await retireSonarrPreparationsForConnectionChange(tx, userId, expected.id)) ||
+					!(await retireSonarrPreparationsForConnectionChange(tx, userId, expected.id, provider)) ||
 					(await unsettled()))
 			)
 				throw new ConflictError(
-					"This Sonarr connection has an unconfirmed Hunting submission. Its identity cannot change until that submission is settled.",
+					`This ${provider === "SONARR" ? "Sonarr" : "Radarr"} connection has an unconfirmed Hunting submission. Its identity cannot change until that submission is settled.`,
 					{ code: "HUNTING_CONNECTION_HELD" },
 				);
 		}
