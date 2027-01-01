@@ -480,7 +480,7 @@ describe("Sonarr shared-source protection", () => {
 		expect(fixture.del).not.toHaveBeenCalled();
 	});
 
-	it("uses a fresh pre-strike queue read for each candidate source", async () => {
+	it("reuses one witnessed pre-strike batch snapshot across candidate sources and rejects late pre-strike siblings", async () => {
 		const first = sonarrRow(42, 201, { tags: [], downloadId: "a".repeat(40) });
 		const second = sonarrRow(43, 202, { tags: [], downloadId: "b".repeat(40) });
 		const lateFutureSibling = sonarrRow(44, 203, {
@@ -490,11 +490,10 @@ describe("Sonarr shared-source protection", () => {
 		});
 		const fixture = await executeFixture([
 			[first, second],
-			[first, second],
 			[first, second, lateFutureSibling],
 		]);
 		expectSonarrProtectionExpansion(fixture.queueGet);
-		expect(fixture.queueGet.mock.calls.length).toBeGreaterThanOrEqual(6);
+		expect(fixture.queueGet.mock.calls.length).toBe(4);
 		expect(fixture.prisma.queueCleanerStrike.create).toHaveBeenCalledTimes(1);
 		expect(fixture.prisma.queueCleanerStrike.create).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -502,6 +501,30 @@ describe("Sonarr shared-source protection", () => {
 			}),
 		);
 		expect(fixture.del).not.toHaveBeenCalled();
+	});
+
+	it("performs a fresh per-action queue read before each removal when a late sibling appears after pre-strike validation", async () => {
+		const first = sonarrRow(42, 201, { tags: [], downloadId: "a".repeat(40) });
+		const second = sonarrRow(43, 202, { tags: [], downloadId: "b".repeat(40) });
+		const lateFutureSibling = sonarrRow(44, 203, {
+			tags: [],
+			downloadId: "b".repeat(40),
+			airDateUtc: "2026-12-04T00:00:00.000Z",
+		});
+		const fixture = await executeFixture(
+			[
+				[first, second], // initial read
+				[first, second], // shared pre-strike batch snapshot
+				[first, second], // fresh pre-removal read for first
+				[first, second, lateFutureSibling], // fresh pre-removal read for second
+			],
+			{ config: { maxStrikes: 1 } },
+		);
+		expectSonarrProtectionExpansion(fixture.queueGet);
+		expect(fixture.queueGet.mock.calls.length).toBe(8);
+		expect(fixture.del).toHaveBeenCalledTimes(1);
+		expect(fixture.del).toHaveBeenCalledWith(42, expect.any(Object));
+		expect(fixture.result.status).toBe("partial");
 	});
 
 	it.each(["preview", "dry run"] as const)(

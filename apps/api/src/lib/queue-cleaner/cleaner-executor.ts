@@ -47,10 +47,16 @@ import {
 	type RawQueueItem,
 } from "./queue-item-utils.js";
 import {
+	buildQueueSnapshot,
+	QueueObservationError,
+	type QueueObservationSnapshot,
 	queueItemFingerprint,
+	readArrSourceQueue,
 	readCompleteQueue,
 	readCurrentQueueItem,
-	readSonarrSourceQueue,
+	resolveArrSourceFromSnapshot,
+	type SonarrSourceQueueObservation,
+	usesListQueueObservation,
 } from "./queue-observation.js";
 import { withQueuePageMetrics } from "./queue-page-metrics.js";
 import { normalizeDownloadId, resolveQuiAwareGateReasons } from "./qui-gate.js";
@@ -64,13 +70,16 @@ import {
 	shouldSkipByTagFilter,
 } from "./rule-evaluators.js";
 import {
-	evaluateSonarrQueuePolicies,
-	evaluateSonarrSourcePolicy,
+	arrItemWithParentFields,
+	arrQueueOptions,
+	arrServiceLabel,
+	arrSourceEvidenceFingerprint,
+	evaluateArrQueuePolicies,
+	evaluateArrSourcePolicy,
+	hasActiveArrParentProtection,
 	hasActiveSonarrTagLabelWhitelist,
+	isArrParentService,
 	readSonarrTagLabels,
-	sonarrItemWithParentFields,
-	sonarrQueueOptions,
-	sonarrSourceEvidenceFingerprint,
 } from "./sonarr-source-policy.js";
 import {
 	queueCleanerSqliteDiagnosticsFrom,
@@ -95,6 +104,7 @@ type RevalidationStage =
 function revalidationFailureCategory(error: unknown) {
 	try {
 		if (error instanceof RestoreRuntimeAdmissionError) return "restore-admission-unavailable";
+		if (error instanceof QueueObservationError) return error.category;
 		if (isNotFoundError(error)) return "provider-not-found";
 		if (isArrError(error)) return "provider-unavailable";
 	} catch {
@@ -111,14 +121,14 @@ function configFingerprint(config: QueueCleanerConfig): string {
 	return JSON.stringify(configFields.map((field) => config[field]));
 }
 
-async function readSonarrTagLabelMap(
+async function readArrTagLabelMap(
 	client: QueueCapableClient,
 	patterns: WhitelistPattern[],
 ): Promise<ReadonlyMap<number, string> | null> {
 	if (!hasActiveSonarrTagLabelWhitelist(patterns)) return null;
 	try {
-		const sonarr = client as QueueCapableClient & { tag: { getAll(): Promise<unknown> } };
-		return readSonarrTagLabels(await sonarr.tag.getAll());
+		const arr = client as QueueCapableClient & { tag: { getAll(): Promise<unknown> } };
+		return readSonarrTagLabels(await arr.tag.getAll());
 	} catch {
 		return null;
 	}
@@ -178,10 +188,11 @@ function isEligibleForFilePolicy(
 	item: RawQueueItem,
 	config: QueueCleanerConfig,
 	now: Date,
-	isSonarr: boolean,
+	service: string,
 	whitelistPatterns: WhitelistPattern[],
 ): boolean {
-	const policyItem = isSonarr ? sonarrItemWithParentFields(item, config) : item;
+	const isSonarr = service === "SONARR";
+	const policyItem = arrItemWithParentFields(item, config, service);
 	const added = parseDate(item.added);
 	if (added) {
 		const ageMins = (now.getTime() - added.getTime()) / (60 * 1000);
@@ -207,9 +218,8 @@ async function evaluateFilePolicyForEligibleItems(
 	const resultsByItem = new Map<RawQueueItem, TorrentFilePolicyResult>();
 	if (!config.fileExtensionAllowlistEnabled) return resultsByItem;
 
-	const isSonarr = instance.service === "SONARR";
 	const eligible = queueRecords.filter((item) =>
-		isEligibleForFilePolicy(item, config, now, isSonarr, whitelistPatterns),
+		isEligibleForFilePolicy(item, config, now, instance.service, whitelistPatterns),
 	);
 	if (eligible.length === 0) return resultsByItem;
 
@@ -350,10 +360,10 @@ async function resolveSafetyGateReasons(
 		}
 	}
 
-	const isSonarr = instance.service === "SONARR";
 	const hashByItemId = new Map<string, string>();
 	for (const item of queueRecords) {
-		if (!isEligibleForFilePolicy(item, config, now, isSonarr, patterns.whitelistPatterns)) continue;
+		if (!isEligibleForFilePolicy(item, config, now, instance.service, patterns.whitelistPatterns))
+			continue;
 		if (!queueItemFingerprint(item)) {
 			reasons.set(String(item.id), "Queue download identity is unavailable; action deferred");
 		}
@@ -514,7 +524,7 @@ async function executeQueueCleanerWithGuard(
 	const client = app.arrClientFactory.create(instance) as QueueCapableClient;
 	const now = new Date();
 	const isSonarr = instance.service === "SONARR";
-	const initialConfigFingerprint = isSonarr ? configFingerprint(config) : null;
+	const parentService = isArrParentService(instance.service) ? instance.service : null;
 	let allowedFileExtensions: string[] = [];
 
 	// Invalid active protection must stop the run before strikes, imports, or removal fallback.
@@ -534,6 +544,8 @@ async function executeQueueCleanerWithGuard(
 		};
 	}
 	const { whitelistPatterns } = patterns;
+	const hasSourcePolicy = hasActiveArrParentProtection(instance.service, config, whitelistPatterns);
+	const initialConfigFingerprint = hasSourcePolicy ? configFingerprint(config) : null;
 
 	// Validate error patterns upfront
 	if (config.errorPatternsEnabled && config.errorPatterns) {
@@ -588,10 +600,10 @@ async function executeQueueCleanerWithGuard(
 	// Fetch queue
 	// For Radarr, include items that can't be matched to a known movie —
 	// these are often the stuck import-error items users report.
-	const sonarrOptions = isSonarr ? sonarrQueueOptions(config, whitelistPatterns) : undefined;
+	const queueOptions = arrQueueOptions(instance.service, config, whitelistPatterns);
 	let queueRecords: Array<RawQueueItem & { id: number }>;
 	try {
-		queueRecords = await readCompleteQueue(client, instance.service, sonarrOptions);
+		queueRecords = await readCompleteQueue(client, instance.service, queueOptions);
 	} catch (error) {
 		const message = getErrorMessage(error, "Unknown error");
 		return {
@@ -793,18 +805,19 @@ async function executeQueueCleanerWithGuard(
 		allowedFileExtensions,
 	);
 
-	const initialSonarrTagLabels = isSonarr
-		? await readSonarrTagLabelMap(client, whitelistPatterns)
-		: null;
-	const initialSonarrPolicy = isSonarr
-		? evaluateSonarrQueuePolicies(
-				queueRecords,
-				config,
-				whitelistPatterns,
-				now,
-				initialSonarrTagLabels,
-			)
-		: null;
+	const initialTagLabels =
+		hasSourcePolicy && parentService ? await readArrTagLabelMap(client, whitelistPatterns) : null;
+	const initialSourcePolicy =
+		hasSourcePolicy && parentService
+			? evaluateArrQueuePolicies(
+					queueRecords,
+					config,
+					whitelistPatterns,
+					now,
+					initialTagLabels,
+					parentService,
+				)
+			: null;
 
 	for (const item of queueRecords) {
 		const id = typeof item.id === "number" ? item.id : 0;
@@ -814,19 +827,18 @@ async function executeQueueCleanerWithGuard(
 
 		queueItemIds.add(idStr);
 		if (importProtectedIds.has(id)) continue;
-		const sonarrSourcePolicy = initialSonarrPolicy?.policyByItemId.get(id);
-		if (sonarrSourcePolicy && sonarrSourcePolicy.status !== "eligible") {
-			if (sonarrSourcePolicy.status === "unavailable") safetyDeferrals++;
+		const sourcePolicy = initialSourcePolicy?.policyByItemId.get(id);
+		if (sourcePolicy && sourcePolicy.status !== "eligible") {
+			if (sourcePolicy.status === "unavailable") safetyDeferrals++;
 			skipped.push({
 				id,
 				title,
-				reason: sonarrSourcePolicy.reason,
-				rule:
-					sonarrSourcePolicy.status === "protected" ? sonarrSourcePolicy.rule : "source_retained",
+				reason: sourcePolicy.reason,
+				rule: sourcePolicy.status === "protected" ? sourcePolicy.rule : "source_retained",
 			});
 			continue;
 		}
-		const policyItem = isSonarr ? sonarrItemWithParentFields(item, config) : item;
+		const policyItem = arrItemWithParentFields(item, config, instance.service);
 
 		// Age guard
 		if (added) {
@@ -928,9 +940,49 @@ async function executeQueueCleanerWithGuard(
 			// A diagnostic failure must not interrupt the deferral.
 		}
 	};
+	type PreStrikeBatchContext = {
+		snapshotState:
+			| { status: "unloaded" }
+			| { status: "loaded"; snapshot: QueueObservationSnapshot }
+			| { status: "failed"; error: unknown };
+		tagLabelsState:
+			| { status: "unloaded" }
+			| { status: "loaded"; labels: ReadonlyMap<number, string> | null };
+	};
+	const loadBatchSnapshot = async (
+		batchContext: PreStrikeBatchContext,
+	): Promise<QueueObservationSnapshot> => {
+		if (batchContext.snapshotState.status === "loaded") {
+			return batchContext.snapshotState.snapshot;
+		}
+		if (batchContext.snapshotState.status === "failed") {
+			throw batchContext.snapshotState.error;
+		}
+		try {
+			const snapshot = buildQueueSnapshot(
+				await readCompleteQueue(client, instance.service, queueOptions),
+			);
+			batchContext.snapshotState = { status: "loaded", snapshot };
+			return snapshot;
+		} catch (error) {
+			batchContext.snapshotState = { status: "failed", error };
+			throw error;
+		}
+	};
+	const loadBatchTagLabels = async (
+		batchContext: PreStrikeBatchContext,
+	): Promise<ReadonlyMap<number, string> | null> => {
+		if (batchContext.tagLabelsState.status === "loaded") {
+			return batchContext.tagLabelsState.labels;
+		}
+		const labels = await readArrTagLabelMap(client, whitelistPatterns);
+		batchContext.tagLabelsState = { status: "loaded", labels };
+		return labels;
+	};
 	const revalidate = async (
 		candidate: CleanerResultItem,
 		preparedOperationId?: string,
+		batchContext?: PreStrikeBatchContext,
 	): Promise<RawQueueItem | null> => {
 		const defer = () => {
 			safetyDeferrals++;
@@ -951,7 +1003,7 @@ async function executeQueueCleanerWithGuard(
 				});
 				return defer();
 			}
-			if (isSonarr) {
+			if (hasSourcePolicy) {
 				stage = "configuration";
 				const latestConfig = await app.prisma.queueCleanerConfig.findUnique({
 					where: { instanceId: instance.id },
@@ -959,62 +1011,99 @@ async function executeQueueCleanerWithGuard(
 				if (!latestConfig || configFingerprint(latestConfig) !== initialConfigFingerprint) {
 					skipped.push({
 						...candidate,
-						reason: "Sonarr settings changed or are unavailable; action deferred.",
+						reason: `${arrServiceLabel(instance.service)} settings changed or are unavailable; action deferred.`,
 					});
 					return defer();
 				}
 			}
 			stage = "queue-observation";
 			const observed = queueItemMap.get(candidate.id);
-			const currentSourceObservation = sonarrOptions
-				? await readSonarrSourceQueue(
-						client,
-						candidate.id,
-						observed ? queueDownloadKey(observed) : null,
-						sonarrOptions,
-					)
-				: null;
-			const current = sonarrOptions
-				? currentSourceObservation?.target
-				: await readCurrentQueueItem(client, instance.service, candidate.id);
+			const observedDownloadKey = observed ? queueDownloadKey(observed) : null;
+			let currentSourceObservation: SonarrSourceQueueObservation | null = null;
+			let current: RawQueueItem | undefined;
+			if (queueOptions && parentService) {
+				if (batchContext) {
+					if (!Number.isSafeInteger(candidate.id) || candidate.id <= 0 || !observedDownloadKey) {
+						throw new QueueObservationError(
+							"source-identity-unavailable",
+							`${arrServiceLabel(parentService)} source identity is unavailable; cleanup deferred.`,
+						);
+					}
+					const snapshot = await loadBatchSnapshot(batchContext);
+					currentSourceObservation =
+						resolveArrSourceFromSnapshot(
+							snapshot,
+							parentService,
+							candidate.id,
+							observedDownloadKey,
+						) ?? null;
+				} else {
+					currentSourceObservation =
+						(await readArrSourceQueue(
+							client,
+							parentService,
+							candidate.id,
+							observedDownloadKey,
+							queueOptions,
+						)) ?? null;
+				}
+				current = currentSourceObservation?.target;
+			} else if (batchContext && usesListQueueObservation(instance.service, queueOptions)) {
+				const snapshot = await loadBatchSnapshot(batchContext);
+				current = snapshot.byId.get(candidate.id);
+			} else {
+				current = await readCurrentQueueItem(client, instance.service, candidate.id);
+			}
+			const observedFingerprint = observed ? queueItemFingerprint(observed) : null;
+			const currentFingerprint = current ? queueItemFingerprint(current) : null;
 			if (
 				!observed ||
 				!current ||
-				!queueItemFingerprint(observed) ||
-				queueItemFingerprint(observed) !== queueItemFingerprint(current)
+				!observedFingerprint ||
+				observedFingerprint !== currentFingerprint
 			) {
+				const detail =
+					!observed || !current
+						? "missing"
+						: !observedFingerprint || !currentFingerprint
+							? "identity-unavailable"
+							: "fingerprint-mismatch";
 				skipped.push({
 					...candidate,
-					reason: "Queue target identity changed or is unavailable; action deferred.",
+					reason: `Queue target identity changed or is unavailable (at ${stage}: ${detail}); action deferred.`,
 				});
 				return defer();
 			}
-			if (currentSourceObservation) {
-				const currentTagLabels = await readSonarrTagLabelMap(client, whitelistPatterns);
+			if (currentSourceObservation && parentService) {
+				const currentTagLabels = batchContext
+					? await loadBatchTagLabels(batchContext)
+					: await readArrTagLabelMap(client, whitelistPatterns);
 				const currentSourceKey = queueDownloadKey(current);
 				const initialEvidence = currentSourceKey
-					? initialSonarrPolicy?.evidenceBySourceKey.get(currentSourceKey)
+					? initialSourcePolicy?.evidenceBySourceKey.get(currentSourceKey)
 					: undefined;
-				const currentEvidence = sonarrSourceEvidenceFingerprint(
+				const currentEvidence = arrSourceEvidenceFingerprint(
 					currentSourceObservation.siblings,
 					currentSourceKey,
 					currentTagLabels,
 					whitelistPatterns,
+					parentService,
 				);
 				if (!initialEvidence || currentEvidence !== initialEvidence) {
 					skipped.push({
 						...candidate,
-						reason: "Sonarr source membership or protective evidence changed; action deferred.",
+						reason: `${arrServiceLabel(parentService)} source membership or protective evidence changed; action deferred.`,
 					});
 					return defer();
 				}
-				const currentSourcePolicy = evaluateSonarrSourcePolicy(
+				const currentSourcePolicy = evaluateArrSourcePolicy(
 					currentSourceObservation.siblings,
 					currentSourceKey,
 					config,
 					patterns.whitelistPatterns,
 					new Date(),
 					currentTagLabels,
+					parentService,
 				);
 				if (currentSourcePolicy.status !== "eligible") {
 					skipped.push({
@@ -1043,7 +1132,9 @@ async function executeQueueCleanerWithGuard(
 				return defer();
 			}
 			stage = "file-policy";
-			if (!isEligibleForFilePolicy(current, config, currentTime, isSonarr, whitelistPatterns)) {
+			if (
+				!isEligibleForFilePolicy(current, config, currentTime, instance.service, whitelistPatterns)
+			) {
 				skipped.push({
 					...candidate,
 					reason: "Queue target is no longer eligible; action deferred.",
@@ -1087,18 +1178,25 @@ async function executeQueueCleanerWithGuard(
 			}
 			return current;
 		} catch (error) {
+			const category = revalidationFailureCategory(error);
 			reportRevalidationFailure(stage, error);
 			skipped.push({
 				...candidate,
-				reason: "Queue target identity or safety evidence is unavailable; action deferred.",
+				reason: `Queue target identity or safety evidence is unavailable (at ${stage}: ${category}); action deferred.`,
 			});
 			return defer();
 		}
 	};
 	if (!config.dryRunMode) {
+		// Pre-strike validation lazily reuses one witnessed queue snapshot and tag-label map across
+		// list-based providers; every destructive removal and auto-import still revalidates fresh.
+		const preStrikeBatch: PreStrikeBatchContext = {
+			snapshotState: { status: "unloaded" },
+			tagLabelsState: { status: "unloaded" },
+		};
 		const currentMatches: CleanerResultItem[] = [];
 		for (const candidate of matched) {
-			if (await revalidate(candidate)) currentMatches.push(candidate);
+			if (await revalidate(candidate, undefined, preStrikeBatch)) currentMatches.push(candidate);
 		}
 		matched.length = 0;
 		matched.push(...currentMatches);
@@ -1742,14 +1840,17 @@ export async function executeEnhancedPreview(
 
 	// Try to fetch queue
 	// For Radarr, include items that can't be matched to a known movie.
+	const previewParentService = isArrParentService(instance.service) ? instance.service : null;
+	const hasPreviewSourcePolicy = hasActiveArrParentProtection(
+		instance.service,
+		config,
+		whitelistPatterns,
+	);
+	const previewQueueOptions = arrQueueOptions(instance.service, config, whitelistPatterns);
 	let queueRecords: Array<RawQueueItem & { id: number }>;
 
 	try {
-		queueRecords = await readCompleteQueue(
-			client,
-			instance.service,
-			instance.service === "SONARR" ? sonarrQueueOptions(config, whitelistPatterns) : undefined,
-		);
+		queueRecords = await readCompleteQueue(client, instance.service, previewQueueOptions);
 	} catch (error) {
 		const errorMessage = getErrorMessage(error, "Unknown error");
 		log.warn(
@@ -1791,18 +1892,21 @@ export async function executeEnhancedPreview(
 	const previewItems: EnhancedPreviewItem[] = [];
 	const ruleSummary: Record<string, number> = {};
 	const isSonarrPreview = instance.service === "SONARR";
-	const sonarrPreviewTagLabels = isSonarrPreview
-		? await readSonarrTagLabelMap(client, whitelistPatterns)
-		: null;
-	const sonarrPreviewPolicy = isSonarrPreview
-		? evaluateSonarrQueuePolicies(
-				queueRecords,
-				config,
-				whitelistPatterns,
-				now,
-				sonarrPreviewTagLabels,
-			)
-		: null;
+	const previewTagLabels =
+		hasPreviewSourcePolicy && previewParentService
+			? await readArrTagLabelMap(client, whitelistPatterns)
+			: null;
+	const previewSourcePolicy =
+		hasPreviewSourcePolicy && previewParentService
+			? evaluateArrQueuePolicies(
+					queueRecords,
+					config,
+					whitelistPatterns,
+					now,
+					previewTagLabels,
+					previewParentService,
+				)
+			: null;
 	const filePolicyResults = await evaluateFilePolicyForEligibleItems(
 		app,
 		instance,
@@ -1847,19 +1951,17 @@ export async function executeEnhancedPreview(
 		const size = typeof item.size === "number" ? item.size : 0;
 		const sizeleft = typeof item.sizeleft === "number" ? item.sizeleft : 0;
 		const progress = size > 0 ? Math.round(((size - sizeleft) / size) * 100) : 0;
-		const sonarrSourcePolicy = sonarrPreviewPolicy?.policyByItemId.get(id);
-		if (sonarrSourcePolicy && sonarrSourcePolicy.status !== "eligible") {
-			const rule =
-				sonarrSourcePolicy.status === "protected" ? sonarrSourcePolicy.rule : "source_retained";
+		const sourcePolicy = previewSourcePolicy?.policyByItemId.get(id);
+		if (sourcePolicy && sourcePolicy.status !== "eligible") {
+			const rule = sourcePolicy.status === "protected" ? sourcePolicy.rule : "source_retained";
 			ruleSummary[rule] = (ruleSummary[rule] ?? 0) + 1;
 			previewItems.push({
 				id,
 				title,
 				action: rule === "whitelisted" ? "whitelist" : "skip",
 				rule,
-				reason: sonarrSourcePolicy.reason,
-				detailedReason:
-					"A Sonarr shared download is retained because an affected sibling is protected or its current safety evidence is unavailable.",
+				reason: sourcePolicy.reason,
+				detailedReason: `A ${arrServiceLabel(instance.service)} shared download is retained because an affected sibling is protected or its current safety evidence is unavailable.`,
 				queueAge: ageMins,
 				size,
 				sizeleft,
@@ -1873,7 +1975,7 @@ export async function executeEnhancedPreview(
 			});
 			continue;
 		}
-		const policyItem = isSonarrPreview ? sonarrItemWithParentFields(item, config) : item;
+		const policyItem = arrItemWithParentFields(item, config, instance.service);
 
 		// Age guard check
 		if (added && ageMins < config.minQueueAgeMins) {
