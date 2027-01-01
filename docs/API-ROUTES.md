@@ -1123,6 +1123,58 @@ unavailable evidence. Invalid response shapes or unrepresentable rows produce
 a generic 502 rather than a silently reduced list. Fetch errors and candidate
 validation logs do not include provider error text, file paths, or raw payloads.
 
+#### Recover Sonarr Hunting after an intentional move
+
+Use the signed-in Dashboard API on a build with this endpoint. Stable
+v2.25.4 has no recovery route. A successful connection test only shows
+reachability. Recovery gives fresh approval for the saved target. It cannot
+prove that the server still has the original library or database.
+
+This procedure covers the original single Sonarr allowance (protocol 2),
+one Dashboard account and one saved Sonarr, counting disabled connections.
+If you recreated the connection, a settled Hunting record must still link
+the old ID, connection and authority epoch to your account. You may lack
+this record if the previous version never supported your Sonarr build.
+Without that evidence, or with multiple slots, a Restore hold, an uncertain
+submission or inconsistent history, leave Hunting paused for review. Keep
+the saved connection and database. Never delete records to make a check pass.
+
+**Before confirming**, keep a verified backup and stop older Dashboard
+workers. Recovery advances the local Hunting allowance to protocol 4. Do
+not start v2.25.4 against that database after recovery. Its Restore
+transaction refuses the newer allowance.
+
+1. Check the saved Sonarr URL and credentials,
+   enable the connection and turn off both scheduled hunts. Use
+   `GET /api/hunting/status` to find the current `instanceId`. If there is no
+   Hunting configuration yet, create one with `POST /api/hunting/configs`
+   and `{"instanceId":"<current ID>"}`. Leave both schedules off.
+2. Send `POST /api/hunting/sonarr-recovery/:instanceId` with JSON
+   `{"action":"challenge"}`. Keep the returned `challengeId` private.
+   In the intended Sonarr server's own settings, create the exact returned
+   `tag` as an unused tag. Do not assign it to media. Use the server you
+   intended to move to, independently of the saved Dashboard address.
+3. Before `expiresAt` (five minutes), POST to the same route with
+   `{"action":"confirm","challengeId":"<returned ID>","confirm":"re-enroll-sonarr"}`.
+   Dashboard reads Sonarr status and tags, checks the saved binding again
+   and makes no change to Sonarr. Remove the temporary tag in Sonarr after
+   the attempt.
+4. HTTP 200 with `state: "HELD"`, `queued: false` and `nextEligibleAt` starts
+   a quiet period of at least one hour. No search is queued. Prior spend and
+   search claims remain in place. A later move needs separate review.
+5. Check `GET /api/hunting/status` for both hold reasons. Status alone
+   cannot activate Hunting. At or after `nextEligibleAt`, if the only hold
+   is the quiet window, you can resume your normal schedule or request a
+   manual hunt. A restart can make the first such attempt start a fresh
+   observed hour and return `queued: false`. The usual allowance and overlap
+   checks still apply.
+
+A challenge is local to one Dashboard process. A new challenge replaces
+the previous one. HTTP 409 means recovery was refused or could not be
+confirmed. If the reply is lost or uncertain, check status first and do
+not replay the confirmation. Keep both schedules off while a hold is
+unexplained.
+
 ## System Routes (`/api/system`)
 
 | Method | Route | Purpose |

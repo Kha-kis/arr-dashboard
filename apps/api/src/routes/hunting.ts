@@ -20,6 +20,7 @@ import {
 import { getHuntingScheduler } from "../lib/hunting/scheduler.js";
 import { cleanupOldSearchHistory } from "../lib/hunting/search-history.js";
 import { getSonarrMissingAvailability } from "../lib/hunting/sonarr-missing-run.js";
+import { createSonarrRecovery, recoveryRequest } from "../lib/hunting/sonarr-recovery.js";
 import {
 	observeWantedCoverage,
 	wantedCoverageUnavailable,
@@ -402,6 +403,15 @@ const huntingRoute: FastifyPluginCallback = (app, _opts, done) => {
 		return reply.send({
 			running: !wasRunning,
 		});
+	});
+
+	const recoverSonarr = createSonarrRecovery(app);
+	app.post("/hunting/sonarr-recovery/:instanceId", async (request, reply) => {
+		reply.header("Cache-Control", "no-store");
+		const { instanceId } = validateRequest(instanceIdParams, request.params);
+		const input = validateRequest(recoveryRequest, request.body);
+		const result = await recoverSonarr(request.currentUser!.id, instanceId, input);
+		return reply.status("error" in result ? 409 : 200).send(result);
 	});
 
 	// Manual hunt trigger (with cooldown enforcement)
