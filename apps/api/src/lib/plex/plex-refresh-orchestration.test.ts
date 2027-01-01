@@ -937,6 +937,108 @@ describe("Plex episode durable orchestration", () => {
 		expect(mocks.finishAttempt).not.toHaveBeenCalled();
 	});
 
+	it("keeps an acquired attempt in progress while a first unpublished parent refresh runs", async () => {
+		mocks.readParents.mockResolvedValue({
+			available: false,
+			evidence: {
+				availability: "unavailable",
+				authority: "unavailable",
+				attemptState: "in_progress",
+				publicationLevel: "unavailable",
+				completeness: "unknown",
+				reasonCodes: ["unpublished_generation"],
+			},
+			providerStatus: {
+				availability: "unavailable",
+				evidence: "unknown",
+				observedAt: null,
+				ageSeconds: null,
+				latestAttempt: "running",
+				reasonCodes: ["no-publication", "refresh-running"],
+			},
+		});
+		const result = await refreshOwnedPlexEpisodeCache(context);
+		expect(mocks.finishAttempt).not.toHaveBeenCalled();
+		expect(mocks.failUnit).not.toHaveBeenCalled();
+		expect(mocks.createRun).not.toHaveBeenCalled();
+		expect(mocks.collect).not.toHaveBeenCalled();
+		expect(mocks.stage).not.toHaveBeenCalled();
+		expect(result).toMatchObject({
+			errors: 0,
+			coverageIncomplete: true,
+			retryCategory: "parent-refresh-in-progress",
+			continuationAttempt: attempt,
+		});
+	});
+
+	it("does not grant a losing already-running caller continuation ownership during a first unpublished parent wait", async () => {
+		mocks.claimAttempt.mockResolvedValue({ status: "already-running", attempt });
+		mocks.readParents.mockResolvedValue({
+			available: false,
+			evidence: {
+				availability: "unavailable",
+				authority: "unavailable",
+				attemptState: "in_progress",
+				publicationLevel: "unavailable",
+				completeness: "unknown",
+				reasonCodes: ["unpublished_generation"],
+			},
+			providerStatus: {
+				availability: "unavailable",
+				evidence: "unknown",
+				observedAt: null,
+				ageSeconds: null,
+				latestAttempt: "running",
+				reasonCodes: ["no-publication", "refresh-running"],
+			},
+		});
+
+		const result = await runNextPlexEpisodeWorkItem(context);
+
+		expect(result).toMatchObject({
+			state: "running",
+			retryCategory: "parent-refresh-in-progress",
+		});
+		expect(result).not.toHaveProperty("continuationAttempt");
+		expect(mocks.finishAttempt).not.toHaveBeenCalled();
+	});
+
+	it("keeps bounded failure behavior when unpublished parent in-progress lacks running provider status", async () => {
+		mocks.readParents.mockResolvedValue({
+			available: false,
+			evidence: {
+				availability: "unavailable",
+				authority: "unavailable",
+				attemptState: "in_progress",
+				publicationLevel: "unavailable",
+				completeness: "unknown",
+				reasonCodes: ["unpublished_generation"],
+			},
+			providerStatus: {
+				availability: "unavailable",
+				evidence: "unknown",
+				observedAt: null,
+				ageSeconds: null,
+				latestAttempt: "idle",
+				reasonCodes: ["no-publication"],
+			},
+		});
+		const result = await runNextPlexEpisodeWorkItem(context);
+		expect(mocks.finishAttempt).toHaveBeenCalledWith(
+			context.prisma,
+			"plex_episode",
+			"coverage-incomplete",
+			authority,
+			attempt,
+			context.log,
+			{},
+		);
+		expect(result).toMatchObject({
+			state: "failed",
+			retryCategory: "parent-refresh-unavailable",
+		});
+	});
+
 	it("keeps bounded failure behavior for malformed parent in-progress evidence", async () => {
 		mocks.readParents.mockResolvedValue({
 			available: false,
