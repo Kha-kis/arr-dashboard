@@ -360,6 +360,54 @@ truthful cache evidence through the corresponding health/status GET endpoints.
 | POST | `/jellyfin/cache/:instanceId/refresh` | Durably accept a Jellyfin/Emby cache refresh request |
 | POST | `/tautulli/cache/:instanceId/refresh` | Durably accept a Tautulli cache refresh request |
 
+### Reading Plex coverage
+
+`GET /api/plex/cache/health` returns one entry per cache under `items`. A
+current Plex library entry can include `plexCoverage` when its status and the
+verified V6 publication agree. An absent field means the breakdown is unavailable.
+Each of the five fields below reports `complete`, `positive-only` (confirmed
+observations only) or `unknown`. A partial overall result can still have a
+complete section catalog.
+
+| Field | What it measures |
+|---|---|
+| `libraryInventory` | Coverage of the supported sections and their items |
+| `mapping` | Unique external identities for those items. Compare `mappedItems` with `libraryItems` before duplicate copies are grouped. |
+| `watchCount` | Whether counts are exact for the mapped items |
+| `watchAttribution` | Whether plays can be assigned to titles and viewers |
+| `onDeck` | Coverage of the On Deck observation |
+
+Check the following when the library was read successfully but coverage is partial.
+
+* Check missing or ambiguous matches in Plex and correct the metadata there.
+  A later refresh can pick up newly available IDs. A valid episode missing
+  only a title gets a display label such as `S01E03`.
+* When available, `historyKeyGaps.recovered` counts plays linked for display
+  by a corroborated fallback. `historyKeyGaps.unresolved` counts plays whose
+  media identity remains uncertain. A history event ID, a matching title or
+  an empty key cannot prove a deletion. Independent evidence from a current
+  episode can establish its parent even when the history row omits the show.
+* `itemsWithUnexplainedPlayback` counts mapped items whose playback information
+  the linked history could not fully explain. A user's play count or unwatched
+  filter cannot establish that nobody else watched the item. Missing dates
+  and viewers can prevent age or viewer exclusions from being evaluated.
+
+Use Pulse to check which observations need attention. A refresh can resolve
+transient inconsistencies but cannot recreate lost provider history. Keep the
+history intact. A positive observation can support display without proving
+absence. Auto-Tag can use a supported single Plex play-count threshold on a
+partial publication only with a separately verified exact count and unique
+target. These summary fields never authorize a tag change or deletion.
+
+The new-device alert warning `history-incomplete` concerns ARR's own rolling
+30-day session snapshots across Plex, Jellyfin and Emby. Inspect Pulse and
+the snapshot scheduler logs for invalid captures, unverifiable empty sessions
+or missing platform information. The normal rebuild checks again after six
+hours. New alerts resume after a complete check, which may require older
+invalid snapshots to age out. `history-scan-limit` indicates the scan reached
+its budget of 20 batches of 500. `history-read-failed` indicates a read error.
+Refreshing Plex watch history cannot repair those local snapshots.
+
 ### Plex section catalog and requested scan
 
 `GET /api/plex/sections` is a cache-only read of the enabled, owned Plex section

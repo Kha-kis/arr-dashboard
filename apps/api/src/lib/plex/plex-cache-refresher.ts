@@ -83,6 +83,16 @@ import {
 	type PlexGenerationTarget,
 	type PlexTargetLedgerBinding,
 } from "./plex-generation-target-ledger.js";
+import {
+	CURRENT_VIEWERS_UNIT,
+	conflictingEpisodeBindings,
+	historyBindingsDigest,
+	indexPlexAccounts,
+	isPlexMediaKey,
+	validPlayTime,
+	verifiedHistoryParent,
+	verifyHistoryEpisodeParents,
+} from "./plex-history-identity.js";
 import { classifyPlexInventoryDrift } from "./plex-inventory-drift.js";
 import { evaluatePlexLiveSettlement } from "./plex-live-settlement.js";
 
@@ -297,9 +307,10 @@ export function canPublishPositivePlexObservation(
 function sortedPartialReasons(
 	incompleteReasons: Readonly<Record<string, number>>,
 ): PlexPartialReason[] {
-	return Object.entries(incompleteReasons)
-		.map(([code, count]) => ({ code: code as PlexPartialReasonCode, count }))
-		.sort((left, right) => left.code.localeCompare(right.code));
+	// Both generation decoders check ordinal order, independent of host locale.
+	return Object.keys(incompleteReasons)
+		.sort()
+		.map((code) => ({ code: code as PlexPartialReasonCode, count: incompleteReasons[code]! }));
 }
 
 function unpublishedCollection(input: {
@@ -454,10 +465,12 @@ function libraryInventoryItemSignature(
 		item.title,
 		item.userRating ?? null,
 		item.addedAt ?? null,
-		normalizePlexViewCount(item.viewCount),
+		item.playbackConflict ? "playback-conflict" : normalizePlexViewCount(item.viewCount),
 		item.lastViewedAt ?? null,
 		item.thumb ?? null,
-		(item.Guid ?? []).map((guid) => guid.id).sort(),
+		item.rejectedMappings !== undefined
+			? { rejected: item.rejectedMappings }
+			: (item.Guid ?? []).map((guid) => guid.id).sort(),
 		(item.Collection ?? []).map((collection) => collection.tag).sort(),
 		(item.Label ?? []).map((label) => label.tag).sort(),
 	]);
@@ -906,7 +919,12 @@ function withoutWatchAuthority(result: CollectedPlexEvidence): CollectedPlexEvid
 			evidence: "positive-only",
 			domains: result.receipt.domains.map((domain) =>
 				domain.domain === "watch-count" || domain.domain === "watch-attribution"
-					? { ...domain, evidence: "unknown", valueSemantics: "unknown" }
+					? {
+							...domain,
+							evidence: "unknown",
+							valueSemantics: "unknown",
+							units: domain.units.filter((u) => u.scopeKey !== CURRENT_VIEWERS_UNIT),
+						}
 					: domain,
 			),
 		},
@@ -1077,7 +1095,13 @@ export async function collectSettledPlexCacheLiveEvidence(
 		});
 	};
 	try {
-		const collectionOptions = { ...options, attemptStartedAt, diagnostics };
+		const bindings: string[] = [];
+		const collectionOptions = {
+			...options,
+			attemptStartedAt,
+			diagnostics,
+			onHistoryBindings: (digest: string) => bindings.push(digest),
+		};
 		const startObservation = await loadPublicationSettlementProbe(client, options.onReadFailure);
 		stage = "preliminary-collection";
 		const preliminary = await collectPlexCacheLiveEvidence(
@@ -1142,9 +1166,18 @@ export async function collectSettledPlexCacheLiveEvidence(
 				selection: { kind: "all" },
 				domains: ["watch"],
 			}).digest;
+		const watchCoverage = (result: CollectedPlexEvidence) =>
+			JSON.stringify(
+				result.receipt.domains.filter(
+					(d) => d.domain === "watch-count" || d.domain === "watch-attribution",
+				),
+			);
 		const watchChanged =
 			preliminary.unsettledWatch ||
 			final.unsettledWatch ||
+			bindings.length !== 2 ||
+			bindings[0] !== bindings[1] ||
+			watchCoverage(preliminary) !== watchCoverage(final) ||
 			watchProjection(preliminary) !== watchProjection(final);
 		if (watchChanged) {
 			if (stableNonWatchSignature(preliminary) !== stableNonWatchSignature(final)) {
@@ -1276,6 +1309,7 @@ export async function collectPlexCacheLiveEvidence(
 		signal?: AbortSignal;
 		attemptStartedAt?: Date;
 		settlementSections?: PlexSettlementLibrary[];
+		onHistoryBindings?: (digest: string) => void;
 		diagnostics?: PlexCollectionDiagnosticContext;
 	} = {},
 ): Promise<PlexCacheCollectionResult> {
@@ -1309,6 +1343,8 @@ export async function collectPlexCacheLiveEvidence(
 	let totalLibraryItems = 0;
 	let mappedLibraryItems = 0;
 	let ignoredHistoricalItems = 0;
+	let recoveredHistoryKeys = 0;
+	let verifiedEpisodeHistory = 0;
 	let providerWatchCountsComplete = true;
 	let positiveWatchEvidence = 0;
 	let positiveAttributionEvidence = 0;
@@ -1362,10 +1398,7 @@ export async function collectPlexCacheLiveEvidence(
 				"Plex cache refresh: no user accounts discovered",
 			);
 		}
-		const accountMap = new Map<number, string>();
-		for (const account of accounts) {
-			accountMap.set(account.id, account.name);
-		}
+		const accountMap = indexPlexAccounts(accounts);
 
 		// 2. Get library sections (movie and show only). Personal Media / Other
 		// Videos sections report a movie/show type but use a "no metadata" agent,
@@ -1413,6 +1446,7 @@ export async function collectPlexCacheLiveEvidence(
 				labels: string[];
 				addedAt: number | null;
 				viewCount: number | null;
+				playbackConflict: boolean;
 				lastViewedAt: number | null;
 				thumb: string | null;
 			}
@@ -1469,13 +1503,17 @@ export async function collectPlexCacheLiveEvidence(
 				}
 				unit.rawObserved = items.length;
 				for (const item of items) {
-					const viewCount = normalizePlexViewCount(item.viewCount);
-					if (item.type === "collection") {
+					const viewCount = item.playbackConflict ? null : normalizePlexViewCount(item.viewCount);
+					if (item.type === "collection" && item.rejectedMappings === undefined) {
 						acceptCoverageSkip(unit, "known-container");
 						acceptCoverageSkip(libraryUnit, "known-container");
 						continue;
 					}
-					if (item.type !== "movie" && item.type !== "show") {
+					if (
+						item.type !== "movie" &&
+						item.type !== "show" &&
+						item.rejectedMappings === undefined
+					) {
 						acceptCoverageSkip(unit, "unsupported-provider-object");
 						acceptCoverageSkip(libraryUnit, "unsupported-provider-object");
 						continue;
@@ -1485,6 +1523,24 @@ export async function collectPlexCacheLiveEvidence(
 					mappingUnit.rawObserved++;
 					const externalIds = plexExternalIds(item.Guid);
 					const mediaType: "movie" | "series" = item.type === "movie" ? "movie" : "series";
+					// A mismatched type in a detail read can hide a duplicate
+					// under either kind. A rejected binding never supplies a target.
+					if (item.rejectedMappings !== undefined || item.type !== lib.type) {
+						for (const id of [...(item.rejectedMappings ?? []), ...(externalIds.tmdb ?? [])]) {
+							for (const kind of ["movie", "series"] as const) {
+								ambiguousTmdbCandidates.set(`${kind}:${id}`, { mediaType: kind, tmdbId: id });
+							}
+						}
+						if (item.ratingKey.trim()) {
+							if (currentLibraryRatingKeys.has(item.ratingKey))
+								throw new Error("Duplicate Plex library identity");
+							currentLibraryRatingKeys.add(item.ratingKey);
+						}
+						acceptCoverageSkip(unit, "missing-supported-mapping");
+						acceptCoverageSkip(mappingUnit, "missing-supported-mapping");
+						markIncomplete("currentItemsWithoutTmdbMetadata");
+						continue;
+					}
 					if (!item.ratingKey.trim()) {
 						for (const tmdbId of externalIds.tmdb ?? []) {
 							ambiguousTmdbCandidates.set(`${mediaType}:${tmdbId}`, { mediaType, tmdbId });
@@ -1494,6 +1550,8 @@ export async function collectPlexCacheLiveEvidence(
 						markIncomplete("currentLibraryItemsWithoutRatingKeys");
 						continue;
 					}
+					if (currentLibraryRatingKeys.has(item.ratingKey))
+						throw new Error("Duplicate Plex library identity");
 					currentLibraryRatingKeys.add(item.ratingKey);
 					const tmdbId = externalIds.tmdb?.length === 1 ? externalIds.tmdb[0] : null;
 					if (!tmdbId) {
@@ -1539,6 +1597,7 @@ export async function collectPlexCacheLiveEvidence(
 						labels: item.Label?.map((l) => l.tag) ?? [],
 						addedAt: item.addedAt ?? null,
 						viewCount,
+						playbackConflict: item.playbackConflict === true,
 						lastViewedAt: item.lastViewedAt ?? null,
 						thumb: item.thumb ?? null,
 					});
@@ -1600,103 +1659,103 @@ export async function collectPlexCacheLiveEvidence(
 			);
 		}
 		const historyCount = history.length;
+		const parents = await verifyHistoryEpisodeParents(
+			client,
+			history,
+			new Set(mediaLibs.filter((lib) => lib.type === "show").map((lib) => lib.key)),
+			accountMap,
+			currentLibraryRatingKeys,
+			options.signal,
+		);
+		options.onHistoryBindings?.(historyBindingsDigest(history, parents, accountMap));
+		const hasConflict = conflictingEpisodeBindings(history, currentLibraryRatingKeys, parents);
 		const aggregations = new Map<string, ItemAggregation>();
+		// Reconcile against the actual Plex copy. Two editions can share a
+		// canonical title and still have independent play histories.
+		const playsByRatingKey = new Map<string, { count: number; latest: number }>();
+
+		const unresolvedHistory = (reason: PlexPartialReasonCode) => {
+			attributionRawHistory++;
+			attributionUnresolvedHistory++;
+			historyAttributionGap = true;
+			markIncomplete(reason);
+		};
 
 		for (const entry of history) {
-			const isRelevantHistory = entry.type === "movie" || entry.type === "episode";
-			const canonicalShowFallback =
-				entry.type === "episode" && entry.grandparentKeyFallback === true;
-			// The original blank-key branch ignored known Personal Media history.
-			// Recovery of a candidate key must not change that section policy.
+			if (entry.type !== "movie" && entry.type !== "episode") continue;
+			if (entry.librarySectionID && personalMediaSectionIds.has(entry.librarySectionID)) {
+				if (
+					hasConflict(entry) ||
+					entry.ratingKeyConflict ||
+					entry.grandparentKeyConflict ||
+					[entry.ratingKey, entry.parentRatingKey, entry.grandparentRatingKey].some(
+						(key) => key && currentLibraryRatingKeys.has(key),
+					)
+				)
+					unresolvedHistory("historyItemsWithoutUsableMediaKey");
+				continue;
+			}
+
+			const episode = entry.type === "episode";
+			const verified = verifiedHistoryParent(entry, parents);
+			const displayOnly =
+				!verified && (episode ? entry.grandparentKeyFallback : entry.ratingKeyFallback);
+			const pathOnly =
+				displayOnly || !!verified || (episode && entry.grandparentKeyDerived === true);
+			const itemRatingKey = verified ?? (episode ? entry.grandparentRatingKey : entry.ratingKey);
 			if (
-				canonicalShowFallback &&
-				entry.librarySectionID &&
-				personalMediaSectionIds.has(entry.librarySectionID)
+				verified === null ||
+				!validPlayTime(entry.viewedAt) ||
+				hasConflict(entry) ||
+				!itemRatingKey?.trim() ||
+				itemRatingKey === "0" ||
+				entry.ratingKeyConflict ||
+				(episode && entry.grandparentKeyConflict)
 			) {
+				unresolvedHistory("historyItemsWithoutUsableMediaKey");
 				continue;
 			}
-			const itemRatingKey = entry.type === "episode" ? entry.grandparentRatingKey : entry.ratingKey;
-			if (!itemRatingKey?.trim()) {
-				if (isRelevantHistory) {
-					// A movie/episode history row without a usable media key is only
-					// safe to ignore when it belongs to a known Personal Media
-					// section. Supported sections and unknown/missing section IDs
-					// must fail closed.
-					if (entry.librarySectionID && personalMediaSectionIds.has(entry.librarySectionID)) {
-						continue;
-					}
-					attributionRawHistory++;
-					attributionUnresolvedHistory++;
-					historyAttributionGap = true;
-					markIncomplete("historyItemsWithoutUsableMediaKey");
-				}
+			if (!currentLibraryRatingKeys.has(itemRatingKey)) {
+				if (pathOnly || !isPlexMediaKey(itemRatingKey))
+					unresolvedHistory("historyItemsWithoutUsableMediaKey");
+				else ignoredHistoricalItems++;
 				continue;
 			}
-			if (!isRelevantHistory) continue;
 
 			const username = accountMap.get(entry.accountID);
-			if (isRelevantHistory) {
-				if (!currentLibraryRatingKeys.has(itemRatingKey)) {
-					if (canonicalShowFallback) {
-						attributionRawHistory++;
-						attributionUnresolvedHistory++;
-						historyAttributionGap = true;
-						markIncomplete("historyItemsWithoutUsableMediaKey");
-					} else {
-						ignoredHistoricalItems++;
-					}
-					continue;
-				}
-				if (!username) {
-					attributionRawHistory++;
-					attributionUnresolvedHistory++;
-					historyAttributionGap = true;
-					markIncomplete("historyItemsWithUnknownAccounts");
-					continue;
-				}
-			}
-
-			const itemData = ratingKeyMap.get(itemRatingKey);
-			if (!itemData) {
-				if (isRelevantHistory) {
-					attributionRawHistory++;
-					attributionUnresolvedHistory++;
-					historyAttributionGap = true;
-					markIncomplete("currentHistoryItemsWithoutMappedMetadata");
-				}
+			if (!username) {
+				unresolvedHistory("historyItemsWithUnknownAccounts");
 				continue;
 			}
-
+			const itemData = ratingKeyMap.get(itemRatingKey);
+			// A key alone cannot bridge a different media type or section. A
+			// path-derived show must also identify its current section explicitly.
 			if (
-				canonicalShowFallback &&
-				(itemData.mediaType !== "series" ||
-					!entry.librarySectionID ||
+				!itemData ||
+				itemData.mediaType !== (episode ? "series" : "movie") ||
+				((pathOnly || entry.librarySectionID !== undefined) &&
 					entry.librarySectionID !== itemData.sectionId)
 			) {
-				attributionRawHistory++;
-				attributionUnresolvedHistory++;
-				historyAttributionGap = true;
-				markIncomplete("currentHistoryItemsWithoutMappedMetadata");
+				unresolvedHistory("currentHistoryItemsWithoutMappedMetadata");
 				continue;
 			}
 
 			const aggKey = `${itemData.mediaType}:${itemData.tmdbId}:${itemData.sectionId}${
 				options.preserveProviderDuplicates ? `:${itemData.ratingKey}` : ""
 			}`;
-			if (!username) {
-				attributionRawHistory++;
-				attributionUnresolvedHistory++;
-				historyAttributionGap = true;
-				markIncomplete("historyItemsWithUnknownAccounts");
-				continue;
-			}
 
-			if (canonicalShowFallback) {
+			if (verified) verifiedEpisodeHistory++;
+			if (displayOnly) {
 				// A corroborated path is positive evidence, not an exact history key.
+				recoveredHistoryKeys++;
 				historyAttributionGap = true;
 				markIncomplete("historyItemsWithoutUsableMediaKey");
 			}
 			const existing = aggregations.get(aggKey);
+			const plays = playsByRatingKey.get(itemData.ratingKey) ?? { count: 0, latest: 0 };
+			plays.count++;
+			plays.latest = Math.max(plays.latest, entry.viewedAt);
+			playsByRatingKey.set(itemData.ratingKey, plays);
 			attributionRawHistory++;
 			attributionResolvedHistory++;
 			if (existing) {
@@ -1729,14 +1788,43 @@ export async function collectPlexCacheLiveEvidence(
 			}
 		}
 
-		// Ensure all library items are in aggregations (even if unwatched)
-		for (const [_ratingKey, itemData] of ratingKeyMap) {
+		// The server owner's count and date can prove another play happened
+		// without identifying its viewer. Never transfer an older play's date
+		// to that unseen event, or infer absence for the remaining viewers.
+		let playbackItems = 0;
+		let unexplainedPlayback = 0;
+		const undatedTitles = new Set<string>();
+		const countsByTitle = new Map<string, number>();
+		for (const [ratingKey, itemData] of ratingKeyMap) {
 			const aggKey = `${itemData.mediaType}:${itemData.tmdbId}:${itemData.sectionId}${
 				options.preserveProviderDuplicates ? `:${itemData.ratingKey}` : ""
 			}`;
+			const invalidDate =
+				itemData.playbackConflict ||
+				(itemData.lastViewedAt !== null && !validPlayTime(itemData.lastViewedAt));
 			const itemLastWatchedAt =
-				itemData.lastViewedAt === null ? null : new Date(itemData.lastViewedAt * 1000);
+				itemData.lastViewedAt === null || invalidDate
+					? null
+					: new Date(itemData.lastViewedAt * 1000);
 			const existing = aggregations.get(aggKey);
+			const observed = playsByRatingKey.get(ratingKey);
+			const extraPlays = (itemData.viewCount ?? 0) > (observed?.count ?? 0);
+			const newerPlay =
+				itemLastWatchedAt && itemLastWatchedAt.getTime() > (observed?.latest ?? 0) * 1000;
+			if (observed || extraPlays || itemLastWatchedAt || invalidDate) playbackItems++;
+			if (extraPlays || newerPlay || invalidDate) {
+				historyAttributionGap = true;
+				unexplainedPlayback++;
+				if (!itemLastWatchedAt) undatedTitles.add(aggKey);
+			}
+			if (itemData.viewCount !== null) {
+				const previous = countsByTitle.get(aggKey);
+				if (previous !== undefined && (previous !== itemData.viewCount || previous > 0))
+					providerWatchCountsComplete = false;
+				countsByTitle.set(aggKey, itemData.viewCount);
+			}
+			if ((itemLastWatchedAt || invalidDate) && !itemData.viewCount)
+				providerWatchCountsComplete = false;
 			if (existing) {
 				if (itemData.viewCount !== null) {
 					existing.watchCount = Math.max(existing.watchCount, itemData.viewCount);
@@ -1773,6 +1861,13 @@ export async function collectPlexCacheLiveEvidence(
 					thumb: itemData.thumb,
 				});
 			}
+		}
+
+		// A dated copy cannot fill an undated play on another copy, even
+		// if it appeared last in the inventory response.
+		for (const key of undatedTitles) {
+			const aggregate = aggregations.get(key);
+			if (aggregate) aggregate.lastWatchedAt = null;
 		}
 
 		// 5. Get on-deck items and mark
@@ -1866,6 +1961,15 @@ export async function collectPlexCacheLiveEvidence(
 					? [{ reason: "missing-supported-mapping", count: attributionUnresolvedHistory }]
 					: [],
 		});
+		const playbackUnit = createDomainUnit({
+			scopeKey: CURRENT_VIEWERS_UNIT,
+			rawObserved: playbackItems,
+			sourceBindings: playbackItems - unexplainedPlayback,
+			canonicalEntities: playbackItems - unexplainedPlayback,
+			acceptedSkips: unexplainedPlayback
+				? [{ reason: "missing-supported-mapping", count: unexplainedPlayback }]
+				: [],
+		});
 		const onDeckUnit = createDomainUnit({
 			scopeKey: "plex:on-deck",
 			rawObserved: onDeckRelevantItems,
@@ -1935,7 +2039,7 @@ export async function collectPlexCacheLiveEvidence(
 						? "lower-bound"
 						: "unknown"
 					: "exact",
-				units: [attributionUnit],
+				units: historyAvailable ? [attributionUnit, playbackUnit] : [attributionUnit],
 			},
 			{
 				domain: "on-deck",
@@ -1966,6 +2070,7 @@ export async function collectPlexCacheLiveEvidence(
 				if (domain.domain === "watch-count" || domain.domain === "watch-attribution") {
 					domain.evidence = "unknown";
 					domain.valueSemantics = "unknown";
+					domain.units = domain.units.filter((u) => u.scopeKey !== CURRENT_VIEWERS_UNIT);
 				}
 			}
 		};
@@ -2005,6 +2110,14 @@ export async function collectPlexCacheLiveEvidence(
 					totalLibraryItems,
 					mappedLibraryItems,
 					ignoredHistoricalItems,
+					verifiedEpisodeHistory,
+					domainEvidence: Object.fromEntries(domains.map((d) => [d.domain, d.evidence])),
+					itemsWithUnexplainedPlayback: unexplainedPlayback,
+					historyKeyGaps: {
+						recovered: recoveredHistoryKeys,
+						unresolved:
+							(incompleteReasons.historyItemsWithoutUsableMediaKey ?? 0) - recoveredHistoryKeys,
+					},
 					incompleteReasons,
 					totalHistory: historyCount,
 					uniqueItems: aggregationsArray.length,
@@ -2109,7 +2222,7 @@ export async function collectPlexCacheLiveEvidence(
 				incompleteReasons,
 				errors,
 			},
-			"Plex cache: skipping eviction because the refreshed inventory was incomplete",
+			"Plex cache: collection has incomplete evidence",
 		);
 
 		if (

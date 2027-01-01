@@ -336,7 +336,9 @@ describe("#844 Jellyfin cleanup reporter proof", () => {
 			"RADARR",
 			requesterContext(["plex", "jellyfin"], {
 				seerrMap: new Map([["movie:42", [request("Bob")]]]),
-				plexMap: new Map([["movie:42", plexWatch({ watchedByUsers: [] })]]),
+				plexMap: new Map([
+					["movie:42", plexWatch({ watchCount: 0, lastWatchedAt: null, watchedByUsers: [] })],
+				]),
 				jellyfinMap: new Map([["movie:42", jellyfinWatch({ watchedByUsers: [] })]]),
 			}),
 		);

@@ -985,6 +985,29 @@ describe("Plex evidence repository", () => {
 			available: true,
 			targets: [expect.objectContaining({ mediaType: "movie", tmdbId: 42 })],
 		});
+		const old = fixture({
+			statuses: [current, current],
+			targets: [target],
+			rows: [
+				row({
+					mediaType: "movie",
+					tmdbId: 42,
+					sectionId: "movies",
+					ratingKey: "movie-42",
+					watchCount: 3,
+				}),
+			],
+		});
+		expect(
+			await loadTargetScopedPlexWatchCountMutationEvidenceBatch(old.prisma as never, {
+				userId: "user-1",
+				instanceId: "plex-1",
+				targets: [{ mediaType: "movie", tmdbId: 42 }],
+				now,
+				maxAgeMs: 3 * 60 * 60 * 1000,
+				requireViewerReconciliation: true,
+			}),
+		).toEqual({ available: false });
 	});
 
 	it("keeps an exact zero batch fact known while the legacy mutation reader remains unavailable", async () => {

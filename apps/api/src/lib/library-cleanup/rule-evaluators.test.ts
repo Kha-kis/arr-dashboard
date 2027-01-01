@@ -1041,16 +1041,145 @@ describe("plex_last_watched rule", () => {
 		expect(result).toBeNull();
 	});
 
-	it("never operator matches when no plex data exists", () => {
-		// With no plexMap at all, lookupPlexWatch returns null.
-		// The code checks `!watch || watch.lastWatchedAt === null` — null watch triggers "never".
+	it("does not infer never watched from absent Plex data", () => {
 		const result = evaluateSingleCondition(
 			makeCacheItem(),
 			"plex_last_watched",
 			{ operator: "never" },
 			baseCtx(), // no plexMap
 		);
-		expect(result).toBe("Never watched (per Plex)");
+		expect(result).toBeNull();
+	});
+
+	it.each([{ operator: "never" }, { operator: "older_than", days: 30 }])(
+		"withholds $operator cleanup and preserves retention for undated plays",
+		(parameters) => {
+			const item = makeCacheItem();
+			const rule = makeRule({
+				ruleType: "plex_last_watched",
+				parameters: JSON.stringify(parameters),
+			}) as LibraryCleanupRule;
+			const context = baseCtx({
+				plexMap: new Map([["movie:12345", { ...plexEntry, lastWatchedAt: null }]]),
+			});
+			expect(evaluateSingleCondition(item, rule.ruleType, parameters, context)).toBeNull();
+			expect(evaluateRuleState(item, rule, "RADARR", context).state).toBe("unknown");
+			expect(evaluateItemPolicyState(item, [rule], "RADARR", context).kind).toBe("no_match");
+			expect(
+				evaluateItemPolicyState(item, [{ ...rule, retentionMode: true }], "RADARR", context),
+			).toMatchObject({ kind: "retained", evidence: "unknown" });
+		},
+	);
+
+	it("does not hide an undated play behind an older dated play in another selected library", () => {
+		const dated = { ...plexEntry, sectionId: "1", sectionTitle: "Movies" };
+		const undated = { ...plexEntry, sectionId: "2", sectionTitle: "4K", lastWatchedAt: null };
+		const context = baseCtx({
+			plexMap: new Map([
+				["movie:12345", { ...plexEntry, watchCount: 4, sections: [dated, undated] }],
+			]),
+			plexSectionTitles: new Set(["Movies", "4K"]),
+		});
+		const rule = makeRule({
+			ruleType: "plex_last_watched",
+			parameters: JSON.stringify({ operator: "older_than", days: 30 }),
+		}) as LibraryCleanupRule;
+		for (const filter of [null, ["Movies", "4K"], ["4K"]]) {
+			const filtered = { ...rule, plexLibraryFilter: filter && JSON.stringify(filter) };
+			expect(evaluateRuleState(makeCacheItem(), filtered, "RADARR", context).state).toBe("unknown");
+		}
+		expect(
+			evaluateRuleState(
+				makeCacheItem(),
+				{ ...rule, plexLibraryFilter: JSON.stringify(["Movies"]) },
+				"RADARR",
+				context,
+			).state,
+		).toBe("true");
+	});
+
+	it.each([
+		["plex_watched_by", { operator: "excludes_all", userNames: ["alice"] }],
+		["plex_watched_by", { operator: "includes_any", userNames: ["alice"] }],
+		["user_retention", { operator: "watched_by_none", source: "plex" }],
+		["seerr_requester_not_watched", {}],
+		["seerr_requester_watched", {}],
+		[
+			"staleness_score",
+			{
+				operator: "greater_than",
+				threshold: 1,
+				weights: {
+					daysSinceLastWatch: 1,
+					inverseWatchCount: 0,
+					notOnDeck: 0,
+					lowUserRating: 0,
+					lowTmdbRating: 0,
+					sizeOnDisk: 0,
+				},
+			},
+		],
+	] as const)("withholds %s when the play has no viewer or time", (ruleType, parameters) => {
+		const item = makeCacheItem();
+		const rule = makeRule({
+			ruleType,
+			parameters: JSON.stringify(parameters),
+		}) as LibraryCleanupRule;
+		const context = baseCtx({
+			plexMap: new Map([
+				["movie:12345", { ...plexEntry, watchedByUsers: [], lastWatchedAt: null }],
+			]),
+			seerrMap: new Map([
+				[
+					"movie:12345",
+					[
+						{
+							requestId: 1,
+							status: 2,
+							requestedBy: "alice",
+							requestedByUserId: 1,
+							createdAt: "2026-01-15T00:00:00Z",
+							updatedAt: "2026-01-15T00:00:00Z",
+							modifiedBy: null,
+							is4k: false,
+						},
+					],
+				],
+			]),
+		});
+		expect(evaluateSingleConditionState(item, ruleType, parameters, context).state).toBe("unknown");
+		expect(evaluateSingleCondition(item, ruleType, parameters, context)).toBeNull();
+		expect(
+			evaluateItemPolicyState(item, [{ ...rule, retentionMode: true }], "RADARR", context),
+		).toMatchObject({ kind: "retained", evidence: "unknown" });
+	});
+
+	it("uses a known date independently of missing viewers", () => {
+		const context = baseCtx({
+			plexMap: new Map([["movie:12345", { ...plexEntry, watchedByUsers: [] }]]),
+		});
+		expect(
+			evaluateSingleConditionState(
+				makeCacheItem(),
+				"plex_last_watched",
+				{
+					operator: "older_than",
+					days: 30,
+				},
+				context,
+			).state,
+		).toBe("true");
+		expect(
+			evaluateSingleConditionState(
+				makeCacheItem(),
+				"plex_watched_by",
+				{
+					operator: "excludes_all",
+					userNames: ["alice"],
+				},
+				context,
+			).state,
+		).toBe("unknown");
 	});
 
 	it("never operator matches item with null lastWatchedAt", () => {
@@ -1059,6 +1188,7 @@ describe("plex_last_watched rule", () => {
 			...plexEntry,
 			lastWatchedAt: null,
 			watchCount: 0,
+			watchedByUsers: [],
 		});
 		const result = evaluateSingleCondition(
 			makeCacheItem(),
@@ -1075,6 +1205,7 @@ describe("plex_last_watched rule", () => {
 			...plexEntry,
 			lastWatchedAt: null,
 			watchCount: 0,
+			watchedByUsers: [],
 			addedAt: new Date("2025-01-01T00:00:00Z"), // ~14 months ago
 		});
 		const result = evaluateSingleCondition(

@@ -46,6 +46,7 @@ import {
 	readPlexGenerationTargetsForSelection,
 	verifyPersistedPlexGenerationTargets,
 } from "./plex-generation-target-ledger.js";
+import { playbackCoverage } from "./plex-history-identity.js";
 import { isCurrentPlexPositiveEpisodeParentProof } from "./plex-positive-episode-display-proof.js";
 import {
 	decodePlexPositiveEpisodeGenerationMetadata,
@@ -1406,6 +1407,8 @@ export async function loadTargetScopedPlexWatchCountMutationEvidence(
 export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 	prisma: PlexEvidencePrisma,
 	input: {
+		/** New Auto-Tag decisions must wait for a publication by the corrected collector. */
+		requireViewerReconciliation?: boolean;
 		userId: string;
 		instanceId: string;
 		targets: readonly { mediaType: "movie" | "series"; tmdbId: number }[];
@@ -1424,6 +1427,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			targets: Array<{
 				mediaType: "movie" | "series";
 				tmdbId: number;
+				tvdbId?: number | null;
 				coordinate: string;
 				sectionTitle: string;
 				observedValue: number;
@@ -1446,6 +1450,8 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 		const before = await readPlexGenerationStatus(prisma, instance.id);
 		const published = evaluatePublishedPlexGeneration(before, options);
 		if (!published.available || !hasCurrentV6TargetScopedWatchCountAuthority(published))
+			return { available: false };
+		if (input.requireViewerReconciliation && !playbackCoverage(published.metadata))
 			return { available: false };
 		if (validateExplicitStatusGenerationBinding(instance, before!)) return { available: false };
 		const status = projectPlexProviderObservationStatus({
@@ -1518,6 +1524,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 		const exact = [] as Array<{
 			mediaType: "movie" | "series";
 			tmdbId: number;
+			tvdbId?: number | null;
 			coordinate: string;
 			sectionTitle: string;
 			observedValue: number;
@@ -1561,6 +1568,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			exact.push({
 				mediaType: requestedTarget.mediaType,
 				tmdbId: requestedTarget.tmdbId,
+				...(input.requireViewerReconciliation ? { tvdbId: target.tvdbId } : {}),
 				coordinate: `${target.sectionId}:${target.ratingKey}`,
 				sectionTitle,
 				observedValue: row.watchCount,

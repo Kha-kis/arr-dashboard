@@ -58,6 +58,16 @@ const plexBooleanFlagSchema = z
 
 const plexUnixTimestampSchema = z.coerce.number().int().nonnegative().refine(Number.isSafeInteger);
 
+// Number(null), Number(false) and Number("") all produce a false "never played".
+// Missing or ill-formed optional data leaves that one fact unknown.
+const optionalPlayCount = z.preprocess((value) => {
+	const count = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+	return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}, z.number().optional());
+const optionalLastPlayed = optionalPlayCount.transform((value) =>
+	value && Number.isFinite(new Date(value * 1000).getTime()) ? value : undefined,
+);
+
 const plexUninitializedUnixTimestampSchema = z.preprocess(
 	(value) => (value === undefined || value === null || value === "" ? null : value),
 	plexUnixTimestampSchema.nullable(),
@@ -118,8 +128,8 @@ export const plexLibraryItemsResponseSchema = z.looseObject({
 					year: z.number().optional(),
 					userRating: z.number().optional(),
 					addedAt: z.number().optional(),
-					viewCount: plexUnixTimestampSchema.optional(),
-					lastViewedAt: plexUnixTimestampSchema.optional(),
+					viewCount: optionalPlayCount,
+					lastViewedAt: optionalLastPlayed,
 					thumb: z.string().optional(),
 					Guid: z.array(z.looseObject({ id: z.string() })).optional(),
 					Collection: z.array(z.looseObject({ tag: z.string() })).optional(),
@@ -200,6 +210,19 @@ export const plexLabelIdentitySchema = z.object({
 	guid: z.string().optional(),
 });
 
+const identityKey = z
+	.string()
+	.min(1)
+	.refine((value) => value === value.trim());
+const sectionIdentity = z.union([identityKey, z.number().int().positive().transform(String)]);
+
+/** Only use extra fields when the batched item supplies its own complete binding. */
+export const plexLibraryDetailSchema = plexLabelIdentitySchema.extend({
+	librarySectionID: sectionIdentity,
+	viewCount: optionalPlayCount,
+	lastViewedAt: optionalLastPlayed,
+});
+
 /** /library/metadata/{ids} bounded tag enrichment response. */
 export const plexMetadataTagsResponseSchema = z.looseObject({
 	MediaContainer: z.looseObject({
@@ -208,6 +231,8 @@ export const plexMetadataTagsResponseSchema = z.looseObject({
 			.array(
 				z.looseObject({
 					ratingKey: z.string().min(1),
+					viewCount: optionalPlayCount,
+					lastViewedAt: optionalLastPlayed,
 					Collection: z.array(z.looseObject({ tag: z.string() })).optional(),
 					Label: z.array(z.looseObject({ tag: z.string() })).optional(),
 				}),
@@ -258,22 +283,22 @@ export const plexLibraryGuidItemsResponseSchema = z.looseObject({
 });
 
 const plexTargetMetadataBaseSchema = z.looseObject({
-	ratingKey: z.string().trim().min(1),
-	guid: z.string().trim().min(1),
-	Guid: z.array(z.looseObject({ id: z.string().trim().min(1) })).min(1),
-	librarySectionID: z.coerce.string().trim().min(1),
+	ratingKey: identityKey,
+	guid: identityKey,
+	Guid: z.array(z.looseObject({ id: identityKey })).min(1),
+	librarySectionID: sectionIdentity,
 });
 
 const plexTargetMetadataIdentitySchema = z.union([
 	plexTargetMetadataBaseSchema.extend({
 		type: z.union([z.literal("movie"), z.literal("show")]),
-		parentRatingKey: z.string().trim().min(1).optional(),
-		grandparentRatingKey: z.string().trim().min(1).optional(),
+		parentRatingKey: identityKey.optional(),
+		grandparentRatingKey: identityKey.optional(),
 	}),
 	plexTargetMetadataBaseSchema.extend({
 		type: z.literal("episode"),
-		parentRatingKey: z.string().trim().min(1),
-		grandparentRatingKey: z.string().trim().min(1),
+		parentRatingKey: identityKey,
+		grandparentRatingKey: identityKey,
 	}),
 ]);
 
@@ -308,18 +333,24 @@ export const plexHistoryResponseSchema = z.looseObject({
 		Metadata: z
 			.array(
 				z.looseObject({
-					historyKey: z.string().min(1).optional(),
-					ratingKey: z.string().optional().default(""),
-					parentRatingKey: z.string().optional(),
-					parentKey: z.string().optional(),
-					grandparentRatingKey: z.string().optional(),
-					grandparentKey: z.string().optional(),
+					historyKey: z.string().trim().min(1).optional(),
+					key: z.string().nullish(),
+					ratingKey: z.string().nullish(),
+					parentRatingKey: z.string().nullish(),
+					parentKey: z.string().nullish(),
+					grandparentRatingKey: z
+						.string()
+						.nullish()
+						.transform((key) => (key === null ? "" : key)),
+					grandparentKey: z.string().nullish(),
 					title: z.string().optional().default(""),
 					grandparentTitle: z.string().optional(),
 					type: z.string(),
 					viewedAt: z.number(),
 					accountID: z.number(),
-					librarySectionID: z.coerce.string().optional(),
+					// Keep a malformed section distinct from an omitted one. A
+					// single unassignable event need not discard the entire page.
+					librarySectionID: sectionIdentity.catch("").optional(),
 				}),
 			)
 			.optional(),
@@ -440,7 +471,9 @@ export const plexAllLeavesResponseSchema = z.looseObject({
 			.array(
 				z.looseObject({
 					ratingKey: z.string(),
-					title: z.string().optional().default(""),
+					title: z.string().nullish(),
+					type: z.string().optional(),
+					grandparentRatingKey: z.string().optional(),
 					parentIndex: z.number().int().nonnegative().optional(),
 					index: z.number().int().positive().optional(),
 					viewCount: z.number().int().nonnegative().optional(),

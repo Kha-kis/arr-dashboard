@@ -1050,11 +1050,16 @@ function requesterFamilyHasCurrentItemEvidence(
 	item: CacheItemForEval,
 	family: WatchSourceFamily,
 	ctx: EvalContext,
+	requests: SeerrRequestInfo[],
 	plexLibraryFilter?: string[] | null,
 ): boolean {
-	return family === "plex"
-		? lookupPlexWatch(item, ctx.plexMap, plexLibraryFilter, ctx.plexSectionTitles) !== null
-		: lookupJellyfinWatch(item, ctx.jellyfinMap) !== null;
+	if (family !== "plex") return lookupJellyfinWatch(item, ctx.jellyfinMap) !== null;
+	const watch = lookupPlexWatch(item, ctx.plexMap, plexLibraryFilter, ctx.plexSectionTitles);
+	return (
+		watch !== null &&
+		(!hasUnattributedPlexPlay(watch) ||
+			requesterFamilyMatches(item, requests, family, ctx, plexLibraryFilter))
+	);
 }
 
 function requesterFamilyMatches(
@@ -1084,7 +1089,7 @@ function requesterEvidenceFamilies(
 	const complete = configuredRequesterWatchSourceFamilies(ctx).filter(
 		(family) =>
 			requesterFamilyIsComplete(family, ctx, failedSources) &&
-			requesterFamilyHasCurrentItemEvidence(item, family, ctx, plexLibraryFilter),
+			requesterFamilyHasCurrentItemEvidence(item, family, ctx, requests, plexLibraryFilter),
 	);
 	const matching = complete.filter((family) =>
 		requesterFamilyMatches(item, requests, family, ctx, plexLibraryFilter),
@@ -1132,6 +1137,10 @@ function evaluateSeerrRequesterNotWatched(
 	if (matched) return null;
 	const families = configuredRequesterWatchSourceFamilies(ctx);
 	if (families.length === 0) return null;
+	if (families.includes("plex")) {
+		const watch = lookupPlexWatch(item, ctx.plexMap, plexLibraryFilter, ctx.plexSectionTitles);
+		if (!watch || hasUnattributedPlexPlay(watch)) return null;
+	}
 	return `No requester watched the item in ${families.join(" or ")}`;
 }
 
@@ -1353,6 +1362,24 @@ function lookupPlexWatch(
 	};
 }
 
+type PlexPlayEvidence = Pick<PlexWatchInfo, "watchCount" | "lastWatchedAt" | "watchedByUsers">;
+
+// The provider can supply an explicit play count or date without a viewer.
+// A match in another section still proves presence, but cannot prove absence.
+function hasUnattributedPlexPlay(watch: PlexWatchInfo): boolean {
+	const unattributed = (entry: PlexPlayEvidence) =>
+		(entry.watchCount > 0 || entry.lastWatchedAt !== null) && entry.watchedByUsers.length === 0;
+	return unattributed(watch) || watch.sections.some(unattributed);
+}
+
+// An undated play may be newer than every dated play in the other selected
+// libraries. Neither an aggregate date nor an added date resolves that gap.
+function hasUndatedPlexPlay(watch: PlexWatchInfo): boolean {
+	const undated = (entry: PlexPlayEvidence) =>
+		entry.lastWatchedAt === null && (entry.watchCount > 0 || entry.watchedByUsers.length > 0);
+	return undated(watch) || watch.sections.some(undated);
+}
+
 /**
  * Plex Last Watched: flag items based on when they were last watched.
  * "never" operator flags items that have never been watched.
@@ -1366,15 +1393,11 @@ function evaluatePlexLastWatched(
 	plexLibraryFilter?: string[] | null,
 ): string | null {
 	const watch = lookupPlexWatch(item, ctx.plexMap, plexLibraryFilter, ctx.plexSectionTitles);
+	if (!watch || hasUndatedPlexPlay(watch)) return null;
 
 	if (params.operator === "never") {
-		if (!watch || watch.lastWatchedAt === null) {
-			return "Never watched (per Plex)";
-		}
-		return null;
+		return watch.lastWatchedAt === null ? "Never watched (per Plex)" : null;
 	}
-
-	if (!watch) return null;
 
 	if (watch.lastWatchedAt) {
 		const ageDays = (ctx.now.getTime() - watch.lastWatchedAt.getTime()) / (1000 * 60 * 60 * 24);
@@ -1546,7 +1569,7 @@ function evaluatePlexWatchedBy(
 		}
 	} else if (params.operator === "excludes_all") {
 		const noneWatched = targetNames.every((n) => !watchedBy.includes(n));
-		if (noneWatched) {
+		if (noneWatched && !hasUnattributedPlexPlay(watch)) {
 			return `Not watched by Plex user(s): ${params.userNames.join(", ")}`;
 		}
 	}
@@ -2115,6 +2138,7 @@ function evaluateUserRetention(
 
 	if (source === "plex" || source === "either") {
 		const plex = ctx.plexMap?.get(key);
+		if (plex && hasUnattributedPlexPlay(plex) && params.operator === "watched_by_none") return null;
 		if (plex?.watchedByUsers) {
 			for (const u of plex.watchedByUsers) watchedUsers.add(u.toLowerCase());
 		}
@@ -2182,6 +2206,7 @@ function evaluateStalenessScore(
 	const key = typeof tmdbId === "number" ? `${item.itemType}:${tmdbId}` : null;
 
 	const plex = key ? ctx.plexMap?.get(key) : undefined;
+	if (plex && w.daysSinceLastWatch !== 0 && hasUndatedPlexPlay(plex)) return null;
 
 	// 1. Days since last watch (365+ days = 100, 0 days = 0)
 	let daysSinceScore = 100;
@@ -2992,8 +3017,15 @@ function conditionEvidenceAvailable(
 				);
 			}
 			return providerKey !== null && plexWatch !== null;
+		case "plex_watched_by": {
+			if (providerKey === null || !plexWatch) return false;
+			if (!hasUnattributedPlexPlay(plexWatch)) return true;
+			const names = (parameters as PlexWatchedByParams).userNames;
+			return plexWatch.watchedByUsers.some((user) =>
+				names.some((name) => name.toLowerCase() === user.toLowerCase()),
+			);
+		}
 		case "plex_on_deck":
-		case "plex_watched_by":
 		case "plex_collection":
 		case "plex_label":
 			return providerKey !== null && plexWatch !== null;
@@ -3001,6 +3033,7 @@ function conditionEvidenceAvailable(
 			return (
 				providerKey !== null &&
 				plexWatch !== null &&
+				!hasUndatedPlexPlay(plexWatch) &&
 				(parameters.operator === "never" ||
 					plexWatch.lastWatchedAt !== null ||
 					plexWatch.addedAt !== null ||
@@ -3076,17 +3109,26 @@ function conditionEvidenceAvailable(
 		case "user_retention": {
 			if (providerKey === null) return false;
 			const source = (parameters.source as string | undefined) ?? "plex";
-			if (source === "plex") return plexWatch !== null;
 			if (source === "tautulli") return tautulliWatch !== null;
-			return plexWatch !== null && tautulliWatch !== null;
+			const watch = lookupPlexWatch(item, ctx.plexMap);
+			if (!plexWatch || !watch || (source !== "plex" && !tautulliWatch)) return false;
+			return (
+				!hasUnattributedPlexPlay(watch) ||
+				evaluateUserRetention(item, parameters as UserRetentionParams, ctx) !== null
+			);
 		}
-		case "staleness_score":
+		case "staleness_score": {
+			const watch = lookupPlexWatch(item, ctx.plexMap);
 			return (
 				data !== null &&
 				providerKey !== null &&
 				plexWatch !== null &&
+				watch !== null &&
+				((parameters as StalenessScoreParams).weights?.daysSinceLastWatch === 0 ||
+					!hasUndatedPlexPlay(watch)) &&
 				(!stalenessRequiresArrRating(parameters) || arrEvidence?.rating === true)
 			);
+		}
 		case "seerr_requester_watched":
 		case "seerr_requester_not_watched": {
 			if (!ctx.seerrMap || seerrKey === null) return false;
@@ -3096,7 +3138,7 @@ function conditionEvidenceAvailable(
 			const completeFamilies = families.filter(
 				(family) =>
 					requesterFamilyIsComplete(family, ctx, failedSources) &&
-					requesterFamilyHasCurrentItemEvidence(item, family, ctx, plexLibFilter),
+					requesterFamilyHasCurrentItemEvidence(item, family, ctx, requests, plexLibFilter),
 			);
 			const matchingFamilies = completeFamilies.filter((family) =>
 				requesterFamilyMatches(item, requests, family, ctx, plexLibFilter),

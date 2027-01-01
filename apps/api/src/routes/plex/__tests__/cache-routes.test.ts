@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlexClient } from "../../../lib/plex/plex-client.js";
 import { collectPlexNativeInventory } from "../../../lib/plex/plex-native-inventory.js";
 import { createInjectAuthenticated, setupAuthInjection } from "../../__tests__/test-helpers.js";
+import { sectionCatalogFixture } from "./section-catalog-fixture.js";
 
 const mocks = vi.hoisted(() => ({
 	refreshWithAttempt: vi.fn(),
@@ -156,6 +157,123 @@ describe("POST /api/plex/cache/:instanceId/refresh publication authority", () =>
 		]);
 		expect(JSON.stringify(diagnostics)).not.toContain("private-user-canary");
 	});
+
+	it("reports verified coverage by domain and separates recovered keys from unresolved history", async () => {
+		const { status, prisma, metadata, publishMetadata } = sectionCatalogFixture();
+		const attribution = metadata.coverageReceipt.domains.find(
+			(d) => d.domain === "watch-attribution",
+		)!;
+		Object.assign(attribution, { evidence: "positive-only", valueSemantics: "lower-bound" });
+		Object.assign(attribution.units[0]!, {
+			rawObserved: 10,
+			expectedRawCount: 10,
+			sourceBindings: 4,
+			canonicalEntities: 4,
+			acceptedSkips: [{ reason: "missing-supported-mapping", count: 6 }],
+		});
+		Object.assign(metadata, {
+			partialReasons: [
+				{ code: "currentHistoryItemsWithoutMappedMetadata", count: 2 },
+				{ code: "currentItemsWithoutTmdbMetadata", count: 1 },
+				{ code: "historyItemsWithUnknownAccounts", count: 1 },
+				{ code: "historyItemsWithoutUsableMediaKey", count: 5 },
+			],
+		});
+		publishMetadata();
+		const real = await vi.importActual<
+			typeof import("../../../lib/plex/plex-evidence-repository.js")
+		>("../../../lib/plex/plex-evidence-repository.js");
+		const observations = await real.loadUserGenerationObservations(prisma as never, {
+			userId: "user-1",
+		});
+		expect(observations[0]?.available).toBe(true);
+		mocks.loadUserGenerationObservations.mockResolvedValue(observations);
+		vi.mocked(app.prisma.cacheRefreshStatus.findMany).mockResolvedValue([status] as never);
+		const read = async () =>
+			(await createInjectAuthenticated(app)("GET", "/api/plex/cache/health")).json().items[0];
+		const item = await read();
+		expect(item).toMatchObject({ lastResult: "partial", itemCount: null, observedItemCount: 1 });
+		expect(item.plexCoverage).toEqual({
+			libraryInventory: "complete",
+			mapping: "positive-only",
+			watchCount: "complete",
+			watchAttribution: "positive-only",
+			onDeck: "complete",
+			libraryItems: 2,
+			mappedItems: 1,
+			historyKeyGaps: { recovered: 2, unresolved: 3 },
+		});
+		expect(JSON.stringify(item)).not.toMatch(
+			/targetDigest|section:1|synthetic|machine-1|historyItems/,
+		);
+		for (const drift of [
+			{ generationId: "other" },
+			{ identityGeneration: 33 },
+			{ connectionGeneration: 33 },
+			{ generationMetadata: "{}" },
+			{ lastAttemptResult: "in_progress" },
+			{ itemCount: 99 },
+		]) {
+			vi.mocked(app.prisma.cacheRefreshStatus.findMany).mockResolvedValue([
+				{ ...status, ...drift },
+			] as never);
+			expect((await read()).plexCoverage).toBeUndefined();
+		}
+	});
+
+	it.each([false, true])(
+		"reports all-unlinked history only from a settled observation (moving %s)",
+		async (moving) => {
+			const { status, prisma, metadata, publishMetadata } = sectionCatalogFixture();
+			const attribution = metadata.coverageReceipt.domains.find(
+				(d) => d.domain === "watch-attribution",
+			)!;
+			Object.assign(attribution, { evidence: "unknown", valueSemantics: "unknown" });
+			const events = attribution.units[0]!;
+			Object.assign(events, {
+				rawObserved: 3,
+				expectedRawCount: 3,
+				sourceBindings: 0,
+				canonicalEntities: 0,
+				acceptedSkips: [{ reason: "missing-supported-mapping", count: 3 }],
+			});
+			attribution.units.push({
+				...events,
+				scopeKey: "plex:current-viewers:v1",
+				expectedRawCount: 1,
+				rawObserved: 1,
+				acceptedSkips: [{ reason: "missing-supported-mapping", count: 1 }],
+			});
+			if (moving) {
+				const count = metadata.coverageReceipt.domains.find((d) => d.domain === "watch-count")!;
+				Object.assign(count, { evidence: "unknown", valueSemantics: "unknown" });
+				attribution.units.pop();
+			}
+			Object.assign(metadata, {
+				partialReasons: [
+					{ code: "currentItemsWithoutTmdbMetadata", count: 1 },
+					{ code: "historyItemsWithoutUsableMediaKey", count: 3 },
+				],
+			});
+			publishMetadata();
+			const real = await vi.importActual<
+				typeof import("../../../lib/plex/plex-evidence-repository.js")
+			>("../../../lib/plex/plex-evidence-repository.js");
+			const observations = await real.loadUserGenerationObservations(prisma as never, {
+				userId: "user-1",
+			});
+			expect(observations[0]?.available).toBe(true);
+			mocks.loadUserGenerationObservations.mockResolvedValue(observations);
+			vi.mocked(app.prisma.cacheRefreshStatus.findMany).mockResolvedValue([status] as never);
+			const item = (await createInjectAuthenticated(app)("GET", "/api/plex/cache/health")).json()
+				.items[0];
+			expect(item.plexCoverage.watchAttribution).toBe("unknown");
+			expect(item.plexCoverage.historyKeyGaps).toEqual(
+				moving ? undefined : { recovered: 0, unresolved: 3 },
+			);
+			expect(item.plexCoverage.itemsWithUnexplainedPlayback).toBe(moving ? undefined : 1);
+		},
+	);
 
 	it("fences health status and progress reads by the authenticated owner", async () => {
 		const response = await createInjectAuthenticated(app)("GET", "/api/plex/cache/health");

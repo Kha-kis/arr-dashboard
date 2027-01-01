@@ -14,6 +14,7 @@ import {
 	isCurrentAuthoritativePlexEvidence,
 	PlexAuthorityService,
 } from "../../lib/plex/plex-authority-service.js";
+import { projectPlexCacheCoverage } from "../../lib/plex/plex-coverage-summary.js";
 import { requirePlexClient } from "../../lib/plex/plex-helpers.js";
 import {
 	getPublishedEpisodeGenerationObservation,
@@ -160,8 +161,14 @@ export async function registerCacheRoutes(app: FastifyInstance, _opts: FastifyPl
 			where: { instanceId: { in: instanceIds }, instance: { userId } },
 		});
 		const plexEvidenceByStatus = new Map();
+		const observations = new Map<
+			string,
+			Awaited<ReturnType<typeof loadUserGenerationObservations>>[number]
+		>();
 		for (const entry of await loadUserGenerationObservations(app.prisma, { userId })) {
-			if (entry.instanceId) plexEvidenceByStatus.set(`${entry.instanceId}:plex`, entry.evidence);
+			if (!entry.instanceId) continue;
+			plexEvidenceByStatus.set(`${entry.instanceId}:plex`, entry.evidence);
+			observations.set(entry.instanceId, entry);
 		}
 		for (const instance of instances) {
 			const status = statuses.find(
@@ -214,6 +221,20 @@ export async function registerCacheRoutes(app: FastifyInstance, _opts: FastifyPl
 			plexEvidenceByStatus,
 			progressByStatus,
 		);
+		for (const item of items) {
+			if (
+				item.cacheType !== "plex" ||
+				item.isStale ||
+				(item.lastResult !== "success" && item.lastResult !== "partial")
+			)
+				continue;
+			const entry = observations.get(item.instanceId);
+			const status = statuses.find(
+				(s) => s.instanceId === item.instanceId && s.cacheType === "plex",
+			);
+			const coverage = entry && status && projectPlexCacheCoverage(status, entry);
+			if (coverage) item.plexCoverage = coverage;
+		}
 		const response: CacheHealthResponse = { items };
 		return reply.send(response);
 	});

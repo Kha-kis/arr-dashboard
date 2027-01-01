@@ -27,6 +27,25 @@ afterEach(() => {
 });
 
 describe("PlexClient target metadata", () => {
+	it.each([
+		{ librarySectionID: [7] },
+		{ librarySectionID: null },
+		{ librarySectionID: false },
+		{ ratingKey: " 9" },
+		{ parentRatingKey: " 8 " },
+	])("does not coerce a malformed episode binding %#", async (change) => {
+		const row = metadata("9", {
+			type: "episode",
+			guid: "plex://episode/9",
+			librarySectionID: 7,
+			parentRatingKey: "8",
+			grandparentRatingKey: "7",
+			...change,
+		});
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ Metadata: [row] })));
+		const plex = new PlexClient("http://plex.test", "token", log);
+		await expect(plex.getTargetMetadataBatch(["9"])).rejects.toThrow();
+	});
 	it("reads up to 100 target metadata records in one comma-separated request", async () => {
 		const ratingKeys = Array.from({ length: 100 }, (_, index) => `movie-${index + 1}`);
 		const fetchMock = vi

@@ -17,6 +17,7 @@ import {
 } from "../provider-observation/native-inventory.js";
 import { getStoredHttpAuthHeaders } from "../services/http-auth.js";
 import { parseUpstreamOrThrow, UpstreamValidationError } from "../validation/parse-upstream.js";
+import { historyBindingsDigest } from "./plex-history-identity.js";
 import {
 	plexAccountsResponseSchema,
 	plexActivitiesResponseSchema,
@@ -26,6 +27,7 @@ import {
 	plexHistoryResponseSchema,
 	plexIdentityResponseSchema,
 	plexLabelIdentitySchema,
+	plexLibraryDetailSchema,
 	plexLibraryGuidItemsResponseSchema,
 	plexLibraryItemsResponseSchema,
 	plexLibraryMediaItemsResponseSchema,
@@ -76,6 +78,10 @@ export interface PlexGuid {
 }
 
 export interface PlexLibraryItem {
+	/** Every credible TMDB candidate on a contradictory inventory binding. */
+	rejectedMappings?: number[];
+	/** Conflicting playback can disprove a zero even without enrichment. */
+	playbackConflict?: true;
 	ratingKey: string;
 	title: string;
 	type: string; // "movie" | "show"
@@ -140,10 +146,19 @@ export class PlexSeriesNotFoundError extends Error {
 export interface PlexHistoryItem {
 	historyKey?: string;
 	ratingKey: string;
+	/** A same-level movie path is positive evidence only. */
+	ratingKeyFallback?: true;
+	ratingKeyConflict?: true;
 	parentRatingKey?: string;
 	grandparentRatingKey?: string;
 	/** True only for a blank direct show ID recovered from a canonical same-level key. */
 	grandparentKeyFallback?: true;
+	/** Ordinary Plex history may omit the direct field and supply a show path. */
+	grandparentKeyDerived?: true;
+	/** Explicitly blank show plus a /children path. Check conflicts only. */
+	grandparentKeyHint?: string;
+	/** Never credit a row whose direct and path identities disagree. */
+	grandparentKeyConflict?: true;
 	title: string;
 	grandparentTitle?: string;
 	type: string; // "movie" | "episode" | "track"
@@ -279,6 +294,96 @@ export function plexExternalIds(
 	return normalizeNativeInventoryExternalIds({ tmdb, tvdb });
 }
 
+type LibraryDetail = NonNullable<
+	z.infer<typeof plexMetadataTagsResponseSchema>["MediaContainer"]["Metadata"]
+>[number];
+type SectionItem = NonNullable<
+	z.infer<typeof plexLibraryItemsResponseSchema>["MediaContainer"]["Metadata"]
+>[number];
+
+// Retain candidates even when a malformed detail would fail the strict
+// enrichment schema. Otherwise another row could look like the only copy.
+function candidateGuids(item: SectionItem | LibraryDetail | undefined) {
+	const ids: string[] = [];
+	if (typeof item?.guid === "string") ids.push(item.guid);
+	if (Array.isArray(item?.Guid))
+		for (const entry of item.Guid) {
+			if (typeof entry?.id === "string") ids.push(entry.id);
+		}
+	return ids.map((id) => id.trim().toLowerCase());
+}
+
+/** The initial inventory and its verification already read details for
+ * labels. Join by the requested key, never by position, title or year. */
+function libraryFields(sectionId: string, item: SectionItem, raw?: LibraryDetail) {
+	const fields: Pick<
+		PlexLibraryItem,
+		"Guid" | "viewCount" | "lastViewedAt" | "rejectedMappings" | "playbackConflict"
+	> = {
+		Guid: item.Guid?.map(({ id }) => ({ id })),
+		viewCount: item.viewCount,
+		lastViewedAt: item.lastViewedAt,
+	};
+	const ids = [...candidateGuids(item), ...candidateGuids(raw)];
+	const tmdb = ids.filter((id) => id.startsWith("tmdb:"));
+	const candidates = new Set<number>();
+	for (const id of tmdb) {
+		const match = /^tmdb:\/\/([1-9]\d*)$/.exec(id);
+		const number = normalizeNativeExternalId(match?.[1]);
+		if (number) candidates.add(number);
+	}
+	const conflicts = ["imdb:", "tvdb:", "tmdb:"].some(
+		(scheme) => new Set(ids.filter((id) => id.startsWith(scheme))).size > 1,
+	);
+	if (
+		conflicts ||
+		(tmdb.length && candidates.size !== 1) ||
+		(raw?.type !== undefined && raw.type !== item.type) ||
+		(raw?.librarySectionID !== undefined && String(raw.librarySectionID) !== sectionId) ||
+		(item.librarySectionID !== undefined && String(item.librarySectionID) !== sectionId) ||
+		(item.guid !== undefined && typeof item.guid !== "string") ||
+		(raw?.guid !== undefined && typeof raw.guid !== "string") ||
+		(item.guid && raw?.guid && item.guid !== raw.guid) ||
+		(raw?.Guid !== undefined &&
+			(!Array.isArray(raw.Guid) || raw.Guid.some((g) => typeof g?.id !== "string" || !g.id.trim())))
+	) {
+		return { rejectedMappings: [...candidates].sort((a, b) => a - b) };
+	}
+	const parsed = raw && plexLibraryDetailSchema.safeParse(raw);
+	if (parsed?.success) {
+		const detail = parsed.data;
+		const detailed = detail.Guid.filter((g) => /^tmdb:/i.test(g.id.trim()));
+		if (detailed.length === 1 && candidates.size === 1) {
+			if (!fields.Guid?.some(({ id }) => /^tmdb:/i.test(id.trim()))) {
+				fields.Guid = [...(fields.Guid ?? []), { id: detailed[0]!.id.trim().toLowerCase() }];
+			}
+			fields.viewCount ??= detail.viewCount;
+			fields.lastViewedAt ??= detail.lastViewedAt;
+		}
+	}
+	// Failure to confirm an ID does not rule it out as a second copy.
+	if (
+		(item.type === "movie" || item.type === "show") &&
+		candidates.size &&
+		!plexExternalIds(fields.Guid).tmdb?.length
+	) {
+		return { rejectedMappings: [...candidates] };
+	}
+	// A detail can contradict the list even if it cannot supply new facts.
+	if (
+		(raw?.viewCount !== undefined && raw.viewCount !== (fields.viewCount ?? 0)) ||
+		(raw?.lastViewedAt !== undefined && raw.lastViewedAt !== fields.lastViewedAt)
+	) {
+		return {
+			...fields,
+			playbackConflict: true as const,
+			viewCount: undefined,
+			lastViewedAt: undefined,
+		};
+	}
+	if (fields.viewCount === 0 && fields.lastViewedAt !== undefined) fields.viewCount = undefined;
+	return fields;
+}
 function validNativeInventoryContainer<T extends { ratingKey: string }>(
 	container: { offset: number; size: number; totalSize: number; Metadata?: T[] },
 	startIndex: number,
@@ -317,19 +422,13 @@ function logPlexNativePageTiming(
 
 type PlexNativeReadPhase = "request" | "fetch" | "body" | "validation" | "normalization";
 
-/**
- * Extract a ratingKey from a Plex path like "/library/metadata/65486".
- * The history API returns `grandparentKey` (full path) instead of
- * `grandparentRatingKey` (plain ID), so we need this fallback parser.
- */
-function extractRatingKey(path: string | undefined): string | undefined {
-	if (!path) return undefined;
-	const match = path.match(/\/library\/metadata\/(\d+)/);
-	return match?.[1];
+/** Only exact same-level paths, including Plex's ordinary children endpoint. */
+function extractRatingKey(path: string | undefined | null): string | undefined {
+	return path?.match(/^\/library\/metadata\/([1-9]\d*)(?:\/children)?$/)?.[1];
 }
 
-/** A history grandparent path may stand in for a blank direct show ID only in this exact form. */
-function canonicalHistoryShowId(path: string | undefined): string | undefined {
+/** A history path may stand in for a blank direct ID only in this exact form. */
+function canonicalHistoryMediaId(path: string | undefined | null): string | undefined {
 	return path?.match(/^\/library\/metadata\/([1-9]\d*)$/)?.[1];
 }
 
@@ -590,10 +689,8 @@ export class PlexClient {
 				year: m.year,
 				userRating: m.userRating,
 				addedAt: m.addedAt,
-				viewCount: m.viewCount,
-				lastViewedAt: m.lastViewedAt,
+				...libraryFields(sectionId, m, tags.get(m.ratingKey)?.detail),
 				thumb: m.thumb,
-				Guid: m.Guid?.map((g) => ({ id: g.id })),
 				Collection: tags.get(m.ratingKey)?.Collection?.map((c) => ({ tag: c.tag })),
 				Label: tags.get(m.ratingKey)?.Label?.map((l) => ({ tag: l.tag })),
 			})),
@@ -853,7 +950,11 @@ export class PlexClient {
 	) {
 		const tags = new Map<
 			string,
-			{ Collection?: Array<{ tag: string }>; Label?: Array<{ tag: string }> }
+			{
+				Collection?: Array<{ tag: string }>;
+				Label?: Array<{ tag: string }>;
+				detail?: LibraryDetail;
+			}
 		>();
 		let nextOffset = 0;
 		let failed = false;
@@ -865,7 +966,7 @@ export class PlexClient {
 				nextOffset += METADATA_TAG_BATCH_SIZE;
 				try {
 					const chunk = ratingKeys.slice(offset, offset + METADATA_TAG_BATCH_SIZE);
-					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1${target ? "&includeGuids=1" : ""}`;
+					const path = `/library/metadata/${chunk.map(encodeURIComponent).join(",")}?includeCollections=1&includeLabels=1&includeGuids=1`;
 					const data = await this.request(path, { schema: plexMetadataTagsResponseSchema });
 					const metadata = data.MediaContainer.Metadata ?? [];
 					if (data.MediaContainer.size !== metadata.length || metadata.length !== chunk.length) {
@@ -896,6 +997,7 @@ export class PlexClient {
 							}
 						}
 						tags.set(item.ratingKey, {
+							...(!target ? { detail: item } : {}),
 							...(item.Collection
 								? { Collection: item.Collection.map(({ tag }) => ({ tag })) }
 								: {}),
@@ -1319,26 +1421,47 @@ export class PlexClient {
 					throw new Error("Plex history returned a duplicate row while paging");
 				}
 				if (item.historyKey) seenHistoryRows.add(item.historyKey);
+				const metadataKey = canonicalHistoryMediaId(item.key);
+				const directKey = item.ratingKey ?? "";
+				const movieFallback = item.type === "movie" && !directKey.trim() ? metadataKey : undefined;
+				const pathSeasonId = item.type === "episode" ? extractRatingKey(item.parentKey) : undefined;
+				const keyConflict =
+					(!!directKey.trim() && !!metadataKey && directKey !== metadataKey) ||
+					(!!item.parentRatingKey?.trim() &&
+						!!pathSeasonId &&
+						item.parentRatingKey !== pathSeasonId);
 				const canonicalShowId =
-					item.type === "episode" ? canonicalHistoryShowId(item.grandparentKey) : undefined;
+					item.type === "episode" ? canonicalHistoryMediaId(item.grandparentKey) : undefined;
 				const directShowId = item.grandparentRatingKey;
 				const blankDirectShowId = directShowId !== undefined && directShowId.trim() === "";
 				const useCanonicalShowId = blankDirectShowId && canonicalShowId !== undefined;
-				const showId = useCanonicalShowId
-					? canonicalShowId
-					: (directShowId ?? extractRatingKey(item.grandparentKey));
+				const pathShowId =
+					item.type === "episode" ? extractRatingKey(item.grandparentKey) : undefined;
+				const conflict =
+					!!directShowId?.trim() && pathShowId !== undefined && pathShowId !== directShowId;
+				const showId = useCanonicalShowId ? canonicalShowId : (directShowId ?? pathShowId);
 				if (
 					stats &&
-					((item.type === "movie" && !item.ratingKey?.trim()) ||
-						(item.type === "episode" && (!showId?.trim() || useCanonicalShowId)))
+					((item.type === "movie" && (!directKey.trim() || keyConflict)) ||
+						(item.type === "episode" &&
+							(!showId?.trim() || useCanonicalShowId || conflict || keyConflict)))
 				)
 					stats.keyGaps++;
 				allItems.push({
 					historyKey: item.historyKey,
-					ratingKey: item.ratingKey,
-					parentRatingKey: item.parentRatingKey ?? extractRatingKey(item.parentKey),
+					ratingKey: movieFallback ?? directKey,
+					...(movieFallback ? { ratingKeyFallback: true as const } : {}),
+					...(keyConflict ? { ratingKeyConflict: true as const } : {}),
+					parentRatingKey: item.parentRatingKey?.trim() ? item.parentRatingKey : pathSeasonId,
 					grandparentRatingKey: showId,
 					...(useCanonicalShowId ? { grandparentKeyFallback: true as const } : {}),
+					...(blankDirectShowId && !useCanonicalShowId && pathShowId
+						? { grandparentKeyHint: pathShowId }
+						: {}),
+					...(directShowId === undefined && pathShowId
+						? { grandparentKeyDerived: true as const }
+						: {}),
+					...(conflict ? { grandparentKeyConflict: true as const } : {}),
 					title: item.title,
 					grandparentTitle: item.grandparentTitle,
 					type: item.type,
@@ -1365,25 +1488,9 @@ export class PlexClient {
 			},
 			true,
 		);
-		const signatures = (items: readonly PlexHistoryItem[]) =>
-			items
-				.map((item) =>
-					JSON.stringify([
-						item.historyKey,
-						item.ratingKey,
-						item.parentRatingKey ?? null,
-						item.grandparentRatingKey ?? null,
-						item.grandparentKeyFallback === true,
-						item.type,
-						item.viewedAt,
-						item.accountID,
-						item.librarySectionID ?? null,
-					]),
-				)
-				.sort();
 		if (
 			verification.length !== history.length ||
-			JSON.stringify(signatures(verification)) !== JSON.stringify(signatures(history))
+			historyBindingsDigest(verification) !== historyBindingsDigest(history)
 		) {
 			throw new Error("Plex history changed before its complete snapshot could be verified");
 		}
@@ -1460,6 +1567,14 @@ export class PlexClient {
 		);
 		const seenCoordinates = new Set<string>();
 		return items.map((item) => {
+			if (
+				!item.ratingKey.trim() ||
+				item.ratingKey === showRatingKey ||
+				(item.type !== undefined && item.type !== "episode") ||
+				(item.grandparentRatingKey !== undefined && item.grandparentRatingKey !== showRatingKey)
+			) {
+				throw new Error("Plex allLeaves returned a conflicting episode identity");
+			}
 			if (item.parentIndex === undefined || item.index === undefined) {
 				throw new Error(`Plex episode ${item.ratingKey} did not provide a complete coordinate`);
 			}
@@ -1470,7 +1585,10 @@ export class PlexClient {
 			seenCoordinates.add(coordinate);
 			return {
 				ratingKey: item.ratingKey,
-				title: item.title,
+				// The display label is optional. Identity still requires a unique key and coordinate.
+				title: item.title?.trim()
+					? item.title
+					: `S${String(item.parentIndex).padStart(2, "0")}E${String(item.index).padStart(2, "0")}`,
 				seasonNumber: item.parentIndex,
 				episodeNumber: item.index,
 				viewCount: item.viewCount ?? 0,
@@ -1521,7 +1639,10 @@ export class PlexClient {
 	 * records are returned as unavailable; an unexpected or duplicate record is
 	 * unsafe to bind and fails the whole batch.
 	 */
-	async getTargetMetadataBatch(ratingKeys: readonly string[]): Promise<PlexTargetMetadata[]> {
+	async getTargetMetadataBatch(
+		ratingKeys: readonly string[],
+		signal?: AbortSignal,
+	): Promise<PlexTargetMetadata[]> {
 		const requested = [...ratingKeys];
 		if (requested.length === 0) return [];
 		if (
@@ -1534,7 +1655,7 @@ export class PlexClient {
 
 		const data = await this.request(
 			`/library/metadata/${requested.map(encodeURIComponent).join(",")}?includeGuids=1`,
-			{ schema: plexTargetMetadataResponseSchema },
+			{ schema: plexTargetMetadataResponseSchema, signal },
 		);
 		const expected = new Set(requested);
 		const seen = new Set<string>();
