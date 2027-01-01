@@ -2,11 +2,15 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { NotFoundError, RadarrClient, ReadarrClient, SonarrClient } from "arr-sdk";
 import { expect, it, vi } from "vitest";
+import { queueDownloadKey } from "../import-receipt.js";
 import {
+	buildQueueSnapshot,
 	QueueObservationError,
 	readCompleteQueue,
 	readCurrentQueueItem,
 	readSonarrSourceQueue,
+	resolveArrSourceFromSnapshot,
+	usesListQueueObservation,
 } from "../queue-observation.js";
 
 it.each([
@@ -289,4 +293,73 @@ it("classifies item-identity-invalid, queue-limit-exceeded, source-identity-unav
 	);
 	expect(readarrErr).toBeInstanceOf(QueueObservationError);
 	expect((readarrErr as QueueObservationError).category).toBe("queue-changed");
+});
+
+it("indexes queue snapshots, sorts shared-download siblings, and rejects duplicate or invalid IDs", () => {
+	const sharedRow = { id: 30, downloadId: "A".repeat(40), protocol: "torrent" as const };
+	const otherRow = { id: 20, downloadId: "b".repeat(40), protocol: "torrent" as const };
+	const sharedKey = queueDownloadKey(sharedRow);
+	const otherKey = queueDownloadKey(otherRow);
+	const snapshot = buildQueueSnapshot([
+		sharedRow,
+		{ id: 10, downloadId: "a".repeat(40), protocol: "torrent" as const },
+		otherRow,
+	]);
+
+	expect(snapshot.byId.get(20)?.id).toBe(20);
+	const resolved = resolveArrSourceFromSnapshot(snapshot, "SONARR", 30, sharedKey);
+	expect(resolved?.target.id).toBe(30);
+	expect(resolved?.siblings.map((item) => item.id)).toEqual([10, 30]);
+	// Mutating the returned array must not corrupt the cached snapshot.
+	resolved?.siblings.pop();
+	expect(
+		resolveArrSourceFromSnapshot(snapshot, "SONARR", 30, sharedKey)?.siblings.map(
+			(item) => item.id,
+		),
+	).toEqual([10, 30]);
+
+	// Missing target or drifted downloadKey returns undefined.
+	expect(resolveArrSourceFromSnapshot(snapshot, "SONARR", 99, sharedKey)).toBeUndefined();
+	expect(resolveArrSourceFromSnapshot(snapshot, "SONARR", 30, otherKey)).toBeUndefined();
+
+	// Invalid targetId or missing downloadKey fails closed with source-identity-unavailable.
+	for (const [badId, badKey] of [
+		[30, null],
+		[0, sharedKey],
+	] as const) {
+		try {
+			resolveArrSourceFromSnapshot(snapshot, "RADARR", badId, badKey);
+			expect.unreachable("expected source-identity-unavailable error");
+		} catch (err) {
+			expect(err).toBeInstanceOf(QueueObservationError);
+			expect((err as QueueObservationError).category).toBe("source-identity-unavailable");
+		}
+	}
+
+	// Duplicate IDs fail closed with pagination-invalid; non-positive IDs fail with item-identity-invalid.
+	try {
+		buildQueueSnapshot([
+			{ id: 10, downloadId: "dl-a", protocol: "usenet" },
+			{ id: 10, downloadId: "dl-b", protocol: "usenet" },
+		]);
+		expect.unreachable("expected duplicate ID error");
+	} catch (err) {
+		expect(err).toBeInstanceOf(QueueObservationError);
+		expect((err as QueueObservationError).category).toBe("pagination-invalid");
+	}
+	try {
+		buildQueueSnapshot([{ id: 0, downloadId: "dl-a", protocol: "usenet" }]);
+		expect.unreachable("expected invalid ID error");
+	} catch (err) {
+		expect(err).toBeInstanceOf(QueueObservationError);
+		expect((err as QueueObservationError).category).toBe("item-identity-invalid");
+	}
+
+	expect(usesListQueueObservation("SONARR")).toBe(true);
+	expect(usesListQueueObservation("RADARR")).toBe(true);
+	expect(usesListQueueObservation("LIDARR")).toBe(true);
+	expect(usesListQueueObservation("READARR")).toBe(false);
+	expect(
+		usesListQueueObservation("READARR", { includeAuthor: true, includeUnknownAuthorItems: true }),
+	).toBe(true);
 });

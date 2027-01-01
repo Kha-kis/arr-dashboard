@@ -47,11 +47,16 @@ import {
 	type RawQueueItem,
 } from "./queue-item-utils.js";
 import {
+	buildQueueSnapshot,
 	QueueObservationError,
+	type QueueObservationSnapshot,
 	queueItemFingerprint,
 	readArrSourceQueue,
 	readCompleteQueue,
 	readCurrentQueueItem,
+	resolveArrSourceFromSnapshot,
+	type SonarrSourceQueueObservation,
+	usesListQueueObservation,
 } from "./queue-observation.js";
 import { withQueuePageMetrics } from "./queue-page-metrics.js";
 import { normalizeDownloadId, resolveQuiAwareGateReasons } from "./qui-gate.js";
@@ -935,9 +940,49 @@ async function executeQueueCleanerWithGuard(
 			// A diagnostic failure must not interrupt the deferral.
 		}
 	};
+	type PreStrikeBatchContext = {
+		snapshotState:
+			| { status: "unloaded" }
+			| { status: "loaded"; snapshot: QueueObservationSnapshot }
+			| { status: "failed"; error: unknown };
+		tagLabelsState:
+			| { status: "unloaded" }
+			| { status: "loaded"; labels: ReadonlyMap<number, string> | null };
+	};
+	const loadBatchSnapshot = async (
+		batchContext: PreStrikeBatchContext,
+	): Promise<QueueObservationSnapshot> => {
+		if (batchContext.snapshotState.status === "loaded") {
+			return batchContext.snapshotState.snapshot;
+		}
+		if (batchContext.snapshotState.status === "failed") {
+			throw batchContext.snapshotState.error;
+		}
+		try {
+			const snapshot = buildQueueSnapshot(
+				await readCompleteQueue(client, instance.service, queueOptions),
+			);
+			batchContext.snapshotState = { status: "loaded", snapshot };
+			return snapshot;
+		} catch (error) {
+			batchContext.snapshotState = { status: "failed", error };
+			throw error;
+		}
+	};
+	const loadBatchTagLabels = async (
+		batchContext: PreStrikeBatchContext,
+	): Promise<ReadonlyMap<number, string> | null> => {
+		if (batchContext.tagLabelsState.status === "loaded") {
+			return batchContext.tagLabelsState.labels;
+		}
+		const labels = await readArrTagLabelMap(client, whitelistPatterns);
+		batchContext.tagLabelsState = { status: "loaded", labels };
+		return labels;
+	};
 	const revalidate = async (
 		candidate: CleanerResultItem,
 		preparedOperationId?: string,
+		batchContext?: PreStrikeBatchContext,
 	): Promise<RawQueueItem | null> => {
 		const defer = () => {
 			safetyDeferrals++;
@@ -973,20 +1018,42 @@ async function executeQueueCleanerWithGuard(
 			}
 			stage = "queue-observation";
 			const observed = queueItemMap.get(candidate.id);
-			const currentSourceObservation =
-				queueOptions && parentService
-					? await readArrSourceQueue(
+			const observedDownloadKey = observed ? queueDownloadKey(observed) : null;
+			let currentSourceObservation: SonarrSourceQueueObservation | null = null;
+			let current: RawQueueItem | undefined;
+			if (queueOptions && parentService) {
+				if (batchContext) {
+					if (!Number.isSafeInteger(candidate.id) || candidate.id <= 0 || !observedDownloadKey) {
+						throw new QueueObservationError(
+							"source-identity-unavailable",
+							`${arrServiceLabel(parentService)} source identity is unavailable; cleanup deferred.`,
+						);
+					}
+					const snapshot = await loadBatchSnapshot(batchContext);
+					currentSourceObservation =
+						resolveArrSourceFromSnapshot(
+							snapshot,
+							parentService,
+							candidate.id,
+							observedDownloadKey,
+						) ?? null;
+				} else {
+					currentSourceObservation =
+						(await readArrSourceQueue(
 							client,
 							parentService,
 							candidate.id,
-							observed ? queueDownloadKey(observed) : null,
+							observedDownloadKey,
 							queueOptions,
-						)
-					: null;
-			const current =
-				queueOptions && parentService
-					? currentSourceObservation?.target
-					: await readCurrentQueueItem(client, instance.service, candidate.id);
+						)) ?? null;
+				}
+				current = currentSourceObservation?.target;
+			} else if (batchContext && usesListQueueObservation(instance.service, queueOptions)) {
+				const snapshot = await loadBatchSnapshot(batchContext);
+				current = snapshot.byId.get(candidate.id);
+			} else {
+				current = await readCurrentQueueItem(client, instance.service, candidate.id);
+			}
 			const observedFingerprint = observed ? queueItemFingerprint(observed) : null;
 			const currentFingerprint = current ? queueItemFingerprint(current) : null;
 			if (
@@ -1008,7 +1075,9 @@ async function executeQueueCleanerWithGuard(
 				return defer();
 			}
 			if (currentSourceObservation && parentService) {
-				const currentTagLabels = await readArrTagLabelMap(client, whitelistPatterns);
+				const currentTagLabels = batchContext
+					? await loadBatchTagLabels(batchContext)
+					: await readArrTagLabelMap(client, whitelistPatterns);
 				const currentSourceKey = queueDownloadKey(current);
 				const initialEvidence = currentSourceKey
 					? initialSourcePolicy?.evidenceBySourceKey.get(currentSourceKey)
@@ -1119,9 +1188,15 @@ async function executeQueueCleanerWithGuard(
 		}
 	};
 	if (!config.dryRunMode) {
+		// Pre-strike validation lazily reuses one witnessed queue snapshot and tag-label map across
+		// list-based providers; every destructive removal and auto-import still revalidates fresh.
+		const preStrikeBatch: PreStrikeBatchContext = {
+			snapshotState: { status: "unloaded" },
+			tagLabelsState: { status: "unloaded" },
+		};
 		const currentMatches: CleanerResultItem[] = [];
 		for (const candidate of matched) {
-			if (await revalidate(candidate)) currentMatches.push(candidate);
+			if (await revalidate(candidate, undefined, preStrikeBatch)) currentMatches.push(candidate);
 		}
 		matched.length = 0;
 		matched.push(...currentMatches);
