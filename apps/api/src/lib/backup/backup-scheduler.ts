@@ -16,7 +16,6 @@ import {
 	RetiredConfigReadError,
 	type TickWrapper,
 } from "../scheduler-registry/scheduler-registry.js";
-import { getErrorMessage } from "../utils/error-message.js";
 import { getAppVersion } from "../utils/version.js";
 import { BackupService, scheduledRetentionPlan } from "./backup-service.js";
 import { isRestoreRuntimeContention } from "./restore-runtime-admission.js";
@@ -30,7 +29,7 @@ export class BackupScheduler {
 	private pendingChecks = new Set<Promise<void>>();
 	private shutdownPromise: Promise<void> | null = null;
 	private backupService: BackupService;
-	private isRunning = false;
+	private runningDueAt?: Date;
 	private backupAttempt = 0;
 	private notifyFn?: (payload: NotificationPayload) => Promise<void>;
 	private trackTick: TickWrapper;
@@ -149,7 +148,7 @@ export class BackupScheduler {
 	private async checkAndRunBackup(signal = this.scheduledReads.signal) {
 		// A competing check may finish during either proof, even if it fails to
 		// persist nextRunAt. Never turn this older check into a second backup.
-		const wasRunning = this.isRunning;
+		const wasRunning = this.runningDueAt !== undefined;
 		const attempt = this.backupAttempt;
 		let entered = false;
 		const check = async () => {
@@ -185,7 +184,7 @@ export class BackupScheduler {
 
 	private async checkAndRunBackupGuarded(signal: AbortSignal) {
 		// In-flight guard: prevent overlapping backup runs
-		if (this.isRunning) {
+		if (this.runningDueAt) {
 			this.logger.debug("Backup already running, skipping this check");
 			return;
 		}
@@ -212,8 +211,8 @@ export class BackupScheduler {
 				return;
 			}
 
-			// Set running flag before executing backup
-			this.isRunning = true;
+			// Pin the persisted occurrence before executing any backup work.
+			this.runningDueAt = settings.nextRunAt;
 			this.backupAttempt++;
 
 			this.logger.info(
@@ -226,27 +225,29 @@ export class BackupScheduler {
 			);
 
 			try {
-				// Run the backup
-				await this.runScheduledBackup(settings.retentionCount);
+				// Completing bookkeeping after a restart must not move the
+				// recorded backup (or its next due date) to the restart time.
+				const lastRunAt = (await this.runScheduledBackup(settings.retentionCount)) ?? now;
 
 				// Calculate next run time
 				const nextRunAt = this.calculateNextRunTime(
 					settings.intervalType as "HOURLY" | "DAILY" | "WEEKLY",
 					settings.intervalValue,
+					lastRunAt,
 				);
 
 				// Update settings with last run and next run times
 				await this.prisma.backupSettings.update({
-					where: { id: 1 },
+					where: { id: 1, nextRunAt: settings.nextRunAt, enabled: true },
 					data: {
-						lastRunAt: now,
+						lastRunAt,
 						nextRunAt,
 					},
 				});
 
 				this.logger.info(
 					{
-						lastRunAt: now.toISOString(),
+						lastRunAt: lastRunAt.toISOString(),
 						nextRunAt: nextRunAt.toISOString(),
 					},
 					"Scheduled backup completed",
@@ -266,8 +267,8 @@ export class BackupScheduler {
 					this.logger.debug({ err }, "Backup completed notification dispatch failed");
 				});
 			} finally {
-				// Always reset the running flag, even if backup fails
-				this.isRunning = false;
+				// Release this occurrence, including on an interrupted write.
+				this.runningDueAt = undefined;
 			}
 		} catch (error) {
 			if (error instanceof RetiredConfigReadError) throw error;
@@ -276,7 +277,8 @@ export class BackupScheduler {
 			await this.notifyFn?.({
 				eventType: "BACKUP_FAILED",
 				title: "Scheduled backup failed",
-				body: getErrorMessage(error),
+				// Filesystem errors can include private paths and publication receipts.
+				body: "Check backup storage and the server logs for details.",
 				url: "/settings?tab=backups",
 			}).catch((err) => {
 				this.logger.debug({ err }, "Backup failed notification dispatch failed");
@@ -291,10 +293,14 @@ export class BackupScheduler {
 		try {
 			// Create the backup with version from root package.json
 			const appVersion = getAppVersion();
-			await this.backupService.createBackup(appVersion, "scheduled");
+			const published = await this.backupService.createBackup(appVersion, "scheduled", {
+				scheduledFor: this.runningDueAt,
+			});
 
 			// Clean up old backups
-			await this.cleanupOldBackups(retentionCount);
+			await this.cleanupOldBackups(retentionCount, published.id);
+			await this.backupService.verifyScheduledPublication(published);
+			return new Date(published.timestamp);
 		} catch (error) {
 			this.logger.error({ err: error }, "Failed to run scheduled backup");
 			throw error;
@@ -304,11 +310,19 @@ export class BackupScheduler {
 	/**
 	 * Clean up old scheduled backups based on retention count
 	 */
-	private async cleanupOldBackups(retentionCount: number) {
+	private async cleanupOldBackups(retentionCount: number, publishedId?: string) {
 		try {
 			const allBackups = await this.backupService.listBackups("retention");
 			const { totalScheduled, toDelete } = scheduledRetentionPlan(allBackups, retentionCount);
 
+			// Do not discard the only evidence for a still-due occurrence, even
+			// if a future-dated archive would displace it before acknowledgement.
+			if (
+				publishedId &&
+				(!allBackups.some((entry) => entry.id === publishedId) ||
+					toDelete.some((entry) => entry.id === publishedId))
+			)
+				return;
 			if (toDelete.length > 0) {
 				this.logger.info(
 					{
@@ -346,9 +360,8 @@ export class BackupScheduler {
 	private calculateNextRunTime(
 		intervalType: "HOURLY" | "DAILY" | "WEEKLY",
 		intervalValue: number,
+		now = new Date(),
 	): Date {
-		const now = new Date();
-
 		switch (intervalType) {
 			case "HOURLY":
 				return new Date(now.getTime() + intervalValue * 60 * 60 * 1000);

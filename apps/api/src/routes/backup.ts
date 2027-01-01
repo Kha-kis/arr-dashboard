@@ -1,11 +1,10 @@
-import fs from "node:fs/promises";
 import {
 	type BackupFileInfo,
 	type BackupSettings,
 	createBackupRequestSchema,
 	type ListBackupsResponse,
-	type RestoreBackupResponse,
 	RESTORE_UPLOAD_BODY_LIMIT,
+	type RestoreBackupResponse,
 	restoreBackupFromFileRequestSchema,
 	restoreBackupRequestSchema,
 	restoreStatusResponseSchema,
@@ -13,8 +12,8 @@ import {
 } from "@arr/shared";
 import type { FastifyPluginCallback, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { BackupPasswordConfigurationError, BackupService } from "../lib/backup/backup-service.js";
 import { decodeRestoreUpload } from "../lib/backup/backup-restore-input.js";
+import { BackupPasswordConfigurationError, BackupService } from "../lib/backup/backup-service.js";
 import {
 	RestoreHttpRejectionError,
 	runRestoreHttpController,
@@ -275,7 +274,7 @@ const backupRoutes: FastifyPluginCallback = (app, _opts, done) => {
 		const { id } = validateRequest(idParams, request.params);
 
 		const backupService = getBackupService();
-		const backup = await backupService.getBackupByIdInternal(id);
+		const backup = await backupService.getBackupDownload(id);
 
 		if (!backup) {
 			return reply.status(404).send({ error: "Backup not found" });
@@ -292,12 +291,10 @@ const backupRoutes: FastifyPluginCallback = (app, _opts, done) => {
 			"Backup downloaded",
 		);
 
-		// Read the file and send it
-		const fileBuffer = await fs.readFile(backup.path);
 		return reply
 			.header("Content-Type", "application/octet-stream")
 			.header("Content-Disposition", `attachment; filename="${safeFilename}"`)
-			.send(fileBuffer);
+			.send(backup.bytes);
 	});
 
 	/**
