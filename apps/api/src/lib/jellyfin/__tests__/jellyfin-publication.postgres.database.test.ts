@@ -479,6 +479,43 @@ it("publishes both inline tables atomically and proves only the exact lost reply
 				const partial = offset === 2500;
 				if (partial)
 					await prisma.$executeRaw`UPDATE "jellyfin_episode_observation_stage" SET "seriesId"='unmapped' WHERE "runId"=${runId} AND "jellyfinId"='episode-1'`;
+				if (offset === 1000) {
+					// Simulate stale unpublished rows left by an interrupted pre-inline worker preparation.
+					const staleDigest = createHash("sha256")
+						.update(JSON.stringify(["jellyfin-user", "viewer-0"]))
+						.digest("hex");
+					await prisma.jellyfinNativeWatchRow.create({
+						data: {
+							instanceId,
+							runId,
+							userKeyDigest: staleDigest,
+							libraryId: "library-1",
+							jellyfinId: "episode-0",
+							seriesId: "series-1",
+							seasonNumber: 1,
+							episodeNumber: 1,
+							played: true,
+							playCount: 99,
+							lastPlayedAt: null,
+							observedAt: claimTime,
+							...provenance,
+						},
+					});
+					await prisma.jellyfinNativeWatchScopeReceipt.create({
+						data: {
+							instanceId,
+							runId,
+							userKeyDigest: staleDigest,
+							libraryId: "library-1",
+							expectedRawCount: 3,
+							observedRawCount: 99,
+							exact: false,
+							contentFingerprint: "0".repeat(64),
+							observedAt: claimTime,
+							...provenance,
+						},
+					});
+				}
 				let proposed: InlineEpisodeProposal | undefined;
 				let entries = 0;
 				const publishOnce = () =>

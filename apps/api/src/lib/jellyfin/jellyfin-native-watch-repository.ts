@@ -852,8 +852,21 @@ export async function publishNativeWatchGeneration(
 		if (postgres) throw new Error("Inline publication already has an active watch pointer");
 		return;
 	}
+	if (prior?.previousRunId === input.runId)
+		throw new Error("Native watch publication cannot reuse a retained previous run");
 	if (prior && prior.activeObservedAt > input.observedAt)
 		throw new Error("Native watch publication is older than the active generation");
+	// An interrupted pre-inline (e.g., v2.25.4 worker) preparation for this same
+	// unpublished run can leave staged watch rows or scope receipts behind.
+	// Clearing only this unpublished run's rows inside the guarded publication
+	// transaction avoids a unique-constraint failure (SQLSTATE 23505) without
+	// touching the active or previous generation.
+	await tx.jellyfinNativeWatchRow.deleteMany({
+		where: { instanceId: input.instanceId, runId: input.runId },
+	});
+	await tx.jellyfinNativeWatchScopeReceipt.deleteMany({
+		where: { instanceId: input.instanceId, runId: input.runId },
+	});
 	if (postgres) {
 		await writePostgresWatches(tx, input, input.candidates);
 	} else {

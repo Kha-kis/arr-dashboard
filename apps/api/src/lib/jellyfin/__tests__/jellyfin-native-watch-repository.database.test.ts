@@ -1354,4 +1354,229 @@ try {
 		await cleanupCompletedJellyfinEpisodeArtifacts(prisma, "jellyfin-instance");
 		expect(await prisma.jellyfinEpisodeObservationStage.count()).toBe(0);
 	});
+
+	it("replaces stale unpublished staged rows and receipts for the same run without touching active or other-instance rows", async () => {
+		const prisma = await database();
+		await seedCompletedRun(prisma, "old-run", "old-generation");
+		await prisma.$transaction((tx) =>
+			publishNativeWatchGeneration(tx, publication("old-run", "old-generation")),
+		);
+
+		await seedCompletedRun(prisma, "new-run", "new-generation");
+		const fresh = publication("new-run", "new-generation");
+		const staleObservedAt = new Date(now.getTime() - 60_000);
+		await prisma.jellyfinNativeWatchRow.create({
+			data: {
+				instanceId: fresh.instanceId,
+				runId: fresh.runId,
+				...fresh.candidates[0]!,
+				playCount: 99,
+				observedAt: staleObservedAt,
+				connectionGeneration: fresh.connectionGeneration,
+				identityGeneration: fresh.identityGeneration,
+			},
+		});
+		await prisma.jellyfinNativeWatchRow.create({
+			data: {
+				instanceId: fresh.instanceId,
+				runId: fresh.runId,
+				...fresh.candidates[0]!,
+				jellyfinId: "stale-extra-episode",
+				episodeNumber: 99,
+				playCount: 42,
+				observedAt: staleObservedAt,
+				connectionGeneration: fresh.connectionGeneration,
+				identityGeneration: fresh.identityGeneration,
+			},
+		});
+		await prisma.jellyfinNativeWatchScopeReceipt.create({
+			data: {
+				instanceId: fresh.instanceId,
+				runId: fresh.runId,
+				...fresh.receipts[0]!,
+				observedRawCount: 99,
+				exact: false,
+				observedAt: staleObservedAt,
+				connectionGeneration: fresh.connectionGeneration,
+				identityGeneration: fresh.identityGeneration,
+			},
+		});
+
+		await prisma.serviceInstance.create({
+			data: {
+				id: "other-instance",
+				userId: "owner",
+				service: "JELLYFIN",
+				label: "Other Jellyfin",
+				baseUrl: "http://other-jellyfin.local:8096",
+				encryptedApiKey: "cipher",
+				encryptionIv: "iv",
+				expectedIdentity: "other-server",
+				identityStatus: "VERIFIED",
+				connectionGeneration: 1,
+				identityGeneration: 1,
+			},
+		});
+		await prisma.jellyfinNativeWatchRow.create({
+			data: {
+				instanceId: "other-instance",
+				runId: fresh.runId,
+				...fresh.candidates[0]!,
+				playCount: 77,
+				observedAt: staleObservedAt,
+				connectionGeneration: 1,
+				identityGeneration: 1,
+			},
+		});
+		await prisma.jellyfinNativeWatchScopeReceipt.create({
+			data: {
+				instanceId: "other-instance",
+				runId: fresh.runId,
+				...fresh.receipts[0]!,
+				observedRawCount: 77,
+				exact: false,
+				observedAt: staleObservedAt,
+				connectionGeneration: 1,
+				identityGeneration: 1,
+			},
+		});
+
+		await prisma.$transaction((tx) => publishNativeWatchGeneration(tx, fresh));
+
+		expect(
+			await prisma.jellyfinNativeWatchPublication.findUnique({
+				where: { instanceId: fresh.instanceId },
+			}),
+		).toMatchObject({ activeRunId: "new-run", previousRunId: "old-run" });
+		const newRows = await prisma.jellyfinNativeWatchRow.findMany({
+			where: { instanceId: fresh.instanceId, runId: "new-run" },
+		});
+		expect(newRows).toHaveLength(1);
+		expect(newRows[0]).toMatchObject({
+			jellyfinId: fresh.candidates[0]!.jellyfinId,
+			playCount: fresh.candidates[0]!.playCount,
+			observedAt: fresh.observedAt,
+		});
+		const newReceipts = await prisma.jellyfinNativeWatchScopeReceipt.findMany({
+			where: { instanceId: fresh.instanceId, runId: "new-run" },
+		});
+		expect(newReceipts).toHaveLength(1);
+		expect(newReceipts[0]).toMatchObject({
+			observedRawCount: 1,
+			exact: true,
+			observedAt: fresh.observedAt,
+		});
+		expect(
+			await prisma.jellyfinNativeWatchRow.count({
+				where: { instanceId: fresh.instanceId, runId: "old-run" },
+			}),
+		).toBe(1);
+		expect(
+			await prisma.jellyfinNativeWatchScopeReceipt.count({
+				where: { instanceId: fresh.instanceId, runId: "old-run" },
+			}),
+		).toBe(1);
+		expect(
+			await prisma.jellyfinNativeWatchRow.findMany({
+				where: { instanceId: "other-instance", runId: fresh.runId },
+			}),
+		).toMatchObject([{ playCount: 77 }]);
+		expect(
+			await prisma.jellyfinNativeWatchScopeReceipt.findMany({
+				where: { instanceId: "other-instance", runId: fresh.runId },
+			}),
+		).toMatchObject([{ observedRawCount: 77, exact: false }]);
+	});
+
+	it("rejects reusing a retained previous run without deleting its rows or receipts", async () => {
+		const prisma = await database();
+		await seedCompletedRun(prisma, "old-run", "old-generation");
+		await prisma.$transaction((tx) =>
+			publishNativeWatchGeneration(tx, publication("old-run", "old-generation")),
+		);
+		await seedCompletedRun(prisma, "active-run", "active-generation");
+		await prisma.$transaction((tx) =>
+			publishNativeWatchGeneration(tx, publication("active-run", "active-generation")),
+		);
+
+		await expect(
+			prisma.$transaction((tx) =>
+				publishNativeWatchGeneration(tx, publication("active-run", "active-generation"), true),
+			),
+		).rejects.toThrow(/already has an active watch pointer/i);
+		expect(await prisma.jellyfinNativeWatchRow.count({ where: { runId: "active-run" } })).toBe(1);
+		expect(
+			await prisma.jellyfinNativeWatchScopeReceipt.count({ where: { runId: "active-run" } }),
+		).toBe(1);
+
+		await prisma.cacheRefreshStatus.update({
+			where: {
+				instanceId_cacheType: { instanceId: "jellyfin-instance", cacheType: "jellyfin_episode" },
+			},
+			data: { generationId: "old-generation" },
+		});
+
+		await expect(
+			prisma.$transaction((tx) =>
+				publishNativeWatchGeneration(tx, {
+					...publication("old-run", "old-generation"),
+					observedAt: new Date(now.getTime() + 60_000),
+				}),
+			),
+		).rejects.toThrow(/cannot reuse a retained previous run/i);
+
+		expect(
+			await prisma.jellyfinNativeWatchPublication.findUnique({
+				where: { instanceId: "jellyfin-instance" },
+			}),
+		).toMatchObject({ activeRunId: "active-run", previousRunId: "old-run" });
+		expect(await prisma.jellyfinNativeWatchRow.count({ where: { runId: "old-run" } })).toBe(1);
+		expect(
+			await prisma.jellyfinNativeWatchScopeReceipt.count({ where: { runId: "old-run" } }),
+		).toBe(1);
+	});
+
+	it("rolls back stale-staging reset atomically if publication fails mid-transaction", async () => {
+		const prisma = await database();
+		await seedCompletedRun(prisma, "old-run", "old-generation");
+		await prisma.$transaction((tx) =>
+			publishNativeWatchGeneration(tx, publication("old-run", "old-generation")),
+		);
+		await seedCompletedRun(prisma, "new-run", "new-generation");
+		const failing = publication("new-run", "new-generation");
+		const staleObservedAt = new Date(now.getTime() - 60_000);
+		await prisma.jellyfinNativeWatchRow.create({
+			data: {
+				instanceId: failing.instanceId,
+				runId: failing.runId,
+				...failing.candidates[0]!,
+				playCount: 99,
+				observedAt: staleObservedAt,
+				connectionGeneration: failing.connectionGeneration,
+				identityGeneration: failing.identityGeneration,
+			},
+		});
+		const first = failing.candidates[0]!;
+		failing.candidates = [first, first];
+
+		await expect(
+			prisma.$transaction((tx) => publishNativeWatchGeneration(tx, failing)),
+		).rejects.toThrow();
+
+		expect(
+			await prisma.jellyfinNativeWatchPublication.findUnique({
+				where: { instanceId: failing.instanceId },
+			}),
+		).toMatchObject({ activeRunId: "old-run" });
+		expect(
+			await prisma.jellyfinNativeWatchRow.findMany({
+				where: { instanceId: failing.instanceId, runId: "new-run" },
+			}),
+		).toMatchObject([{ playCount: 99 }]);
+		expect(
+			await prisma.jellyfinNativeWatchRow.count({
+				where: { instanceId: failing.instanceId, runId: "old-run" },
+			}),
+		).toBe(1);
+	});
 });
