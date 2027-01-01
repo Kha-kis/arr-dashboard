@@ -265,7 +265,7 @@ test("only verified edits to allowlisted prose use documentation mode", () => {
 test("SQLite shards own only SQLite and native PostgreSQL runs once", () => {
 	assert.deepEqual(jobs["api-sqlite"].strategy, {
 		"fail-fast": false,
-		matrix: { shardIndex: [1, 2, 3, 4], shardTotal: [4] },
+		matrix: { shardIndex: [1, 2, 3, 4, 5, 6], shardTotal: [6] },
 	});
 	const sqlite = step("api-sqlite", "Run API SQLite shard");
 	assert.equal(
@@ -320,6 +320,27 @@ test("duration weighting covers the entire discovered SQLite set once in four no
 	);
 	assert.throws(() => partitionSqliteTests([...files, files[0]], weights, 4), /duplicate/i);
 	assert.throws(() => partitionSqliteTests(files.slice(0, 3), weights, 4), /nonempty/i);
+});
+
+test("the hosted SQLite matrix partitions all discovered files once with one shared plan", async () => {
+	const { partitionSqliteTests } = await import("../apps/api/scripts/sqlite-ci-sequencer.mjs");
+	const { selectApiTestPhases } = await import("../apps/api/scripts/api-test-phases.mjs");
+	const { shardIndex, shardTotal } = jobs["api-sqlite"].strategy.matrix;
+	const files = Array.from({ length: 17 }, (_, i) => `src/fixture-${i}.test.ts`);
+	const weights = new Map([
+		[files[0], 40_000],
+		[files[1], 39_000],
+	]);
+	const plan = partitionSqliteTests(files, weights, shardTotal[0]);
+	assert.deepEqual(plan, partitionSqliteTests([...files].reverse(), weights, shardTotal[0]));
+	const selected = shardIndex.flatMap((index) => {
+		const shard = `${index}/${shardTotal[0]}`;
+		const args = ["--phase=sqlite", `--balanced-sqlite-shard=${shard}`];
+		assert.equal(selectApiTestPhases(args, "1").balancedSqliteShard, shard);
+		assert.ok(plan[index - 1].length > 0);
+		return plan[index - 1];
+	});
+	assert.deepEqual(selected.sort(), [...files].sort());
 });
 
 test("the SQLite timing seed is optional and malformed data fails closed", async () => {
