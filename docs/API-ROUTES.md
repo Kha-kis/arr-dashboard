@@ -1154,14 +1154,32 @@ transaction refuses the newer allowance.
    `{"action":"challenge"}`. If HTTP 409 includes `deploymentApproval`,
    complete the extra approval step below first. On HTTP 200, keep the
    returned `challengeId` private.
-   In the intended Sonarr server's own settings, create the exact returned
-   `tag` as an unused tag. Do not assign it to media. Use the server you
-   intended to move to, independently of the saved Dashboard address.
-3. Before `expiresAt` (at most five minutes), POST to the same route with
+   Use the API on the Sonarr server you intended to move to. Verify its
+   address independently of Dashboard and keep any configured URL base when
+   appending `/api/v3/tag`. Send the Sonarr API key in the `X-Api-Key`
+   header and keep it private.
+   Prefer HTTPS. Plain HTTP can expose the API key on untrusted networks.
+   If you use HTTP, send these requests only over a trusted local network
+   or through a protected tunnel. Do not follow redirects with the key attached.
+   - Use `GET /api/v3/tag` to check that the label is absent. If it already
+     exists, leave it alone and request a fresh challenge.
+   - Send `POST /api/v3/tag` with `Content-Type: application/json` and
+     `{"label":"<exact tag from the challenge>"}`. Note the returned tag ID
+     and verify that a fresh GET lists that ID with the exact label before
+     confirming. If creation or verification is uncertain, stop and inspect
+     the tag list before taking further action. Leave the tag unassigned.
+3. Before `expiresAt` (at most five minutes), sign in to Dashboard and send
+   `POST /api/hunting/sonarr-recovery/:instanceId` to Dashboard with
+   the JSON below. Use the Dashboard session and send the Sonarr
+   `X-Api-Key` only to Sonarr. Keep the `challengeId` in Dashboard requests.
    `{"action":"confirm","challengeId":"<returned ID>","confirm":"re-enroll-sonarr"}`.
    Dashboard reads Sonarr status and tags, checks the saved binding again
-   and makes no change to Sonarr. Remove the temporary tag in Sonarr after
-   the attempt.
+   and makes no change to Sonarr. After the attempt, return to the Sonarr
+   server you verified independently in step 2. Check for the matching ID
+   and label. Use `DELETE /api/v3/tag/<id>` on that Sonarr server only for
+   the new, still-unused tag you verified above. Check that it is absent
+   afterward. If the tag is in use or the result is unclear, leave it for
+   review.
 4. HTTP 200 with `state: "HELD"`, `queued: false` and `nextEligibleAt` starts
    a quiet period of at least one hour. No search is queued. Prior spend and
    search claims remain in place. A later move needs separate review.
@@ -1194,11 +1212,14 @@ signed-in administrator and the deployment operator must both approve a
    `arr-dashboard` service's `environment` section. Restart Dashboard with
    the same data. For Docker, recreate the container with the updated
    environment and existing mounts. Never send the value in an API request.
-3. Send `{"action":"challenge"}` to the same recovery endpoint after startup.
+3. After startup, use the signed-in Dashboard session to send
+   `POST /api/hunting/sonarr-recovery/:instanceId` with `{"action":"challenge"}`.
    Approval permits a fresh tag challenge only. Complete confirmation before
    either deadline. A changed account, target, policy or allowance can
    invalidate approval. A missing or invalid value cannot unlock recovery.
-4. Remove the temporary tag and the environment variable after the attempt.
+4. After the attempt, follow recovery step 3 for cleanup on the independently
+   verified Sonarr server. Delete only the new tag with the matching ID and
+   label if it is still unused. Remove the environment variable from Dashboard.
    Restart with the setting removed. Check status before any further action.
    After success the first ordinary attempt after restart starts a new quiet
    hour. If approval expired or the state changed, review the cause before
