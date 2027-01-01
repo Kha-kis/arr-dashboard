@@ -32,6 +32,14 @@ import type { PrismaClient } from "../../lib/prisma.js";
 import type { Encryptor } from "../auth/encryption.js";
 import { withCleanupMaintenanceGuard } from "../library-cleanup/cleanup-maintenance-gate.js";
 import { loggers } from "../logger.js";
+import {
+	ArchiveChangedError,
+	isPublishedRun,
+	readCompleteArchive,
+	sameArchive,
+	scheduledFilename,
+	scheduledOccurrence,
+} from "./backup-archive.js";
 import { encryptBackupData } from "./backup-crypto.js";
 import { exportDatabase } from "./backup-database.js";
 import {
@@ -45,6 +53,7 @@ import {
 	readStoredRestoreEnvelope,
 } from "./backup-restore-input.js";
 import {
+	MAX_RESTORE_PAYLOAD_BYTES,
 	type PreparedRestoreData,
 	prepareRestoreData,
 	type RestoreDestinationContext,
@@ -96,17 +105,6 @@ async function verifyBackupDirectory(
 	}
 }
 
-function sameScheduledFile(a: BigIntStats, b: BigIntStats) {
-	return (
-		a.dev === b.dev &&
-		a.ino === b.ino &&
-		a.birthtimeNs === b.birthtimeNs &&
-		a.ctimeNs === b.ctimeNs &&
-		a.mtimeNs === b.mtimeNs &&
-		a.size === b.size
-	);
-}
-
 function newestFirst(a: BackupFileInfo, b: BackupFileInfo) {
 	return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
 }
@@ -121,7 +119,62 @@ export function scheduledRetentionPlan(backups: readonly BackupFileInfo[], reten
 		throw new BackupScanError();
 	}
 	const scheduled = backups.filter((backup) => backup.type === "scheduled").sort(newestFirst);
+	// Two publications for a single due time cannot stand in for two weeks.
+	const occurrences = new Set<string>();
+	for (const backup of scheduled) {
+		const occurrence = scheduledOccurrence(backup.filename);
+		if (!occurrence) continue;
+		if (occurrences.has(occurrence)) throw new BackupScanError();
+		occurrences.add(occurrence);
+	}
 	return { totalScheduled: scheduled.length, toDelete: scheduled.slice(retentionCount) };
+}
+
+// Inspect only this due occurrence. Unrelated unreadable archives must
+// prevent pruning, but must not suppress a new scheduled backup.
+async function inspectOccurrence(directory: string, due: Date, key: string) {
+	const root = path.dirname(directory);
+	const rootBefore = await fs.stat(root, { bigint: true });
+	const before = await fs.stat(directory, { bigint: true });
+	const names = async () =>
+		(await fs.readdir(directory)).filter((name) => isPublishedRun(name, due, key));
+	const candidates = new Map<string, BigIntStats>();
+	let published: { info: BackupFileInfo; identity: BigIntStats } | undefined;
+	for (const filename of await names()) {
+		const file = path.join(directory, filename);
+		const identity = await scheduledFile(file);
+		candidates.set(filename, identity);
+		if (!(await readCompleteArchive(file, identity, "publish"))) continue;
+		if (published) throw new BackupScanError();
+		published = {
+			identity,
+			info: {
+				id: generateBackupId(file),
+				type: "scheduled",
+				filename,
+				size: Number(identity.size),
+				timestamp: parseTimestampFromFilename(filename, due),
+			},
+		};
+	}
+
+	async function verify() {
+		const current = await names();
+		if (current.length !== candidates.size || current.some((name) => !candidates.has(name)))
+			throw new BackupScanError();
+		for (const [name, identity] of candidates)
+			if (!sameArchive(identity, await scheduledFile(path.join(directory, name))))
+				throw new BackupScanError();
+		await verifyBackupDirectory(directory, before, true);
+		await verifyBackupDirectory(root, rootBefore, true);
+	}
+	await verify();
+	if (!published && candidates.size >= 2) {
+		throw new Error(
+			"Scheduled backup and retry were incomplete. Check storage and reschedule backups.",
+		);
+	}
+	return { published, verify };
 }
 
 function absentIfMissing(error: unknown): undefined {
@@ -130,6 +183,8 @@ function absentIfMissing(error: unknown): undefined {
 }
 
 type CreateBackupOptions = {
+	/** Persisted due time, stable across scheduler restarts. */
+	scheduledFor?: Date;
 	includeTrashBackups?: boolean;
 	excludeOperationalHistory?: boolean;
 	historyRetentionLimit?: number;
@@ -488,6 +543,20 @@ export class BackupService {
 		// 1. Ensure backups directory exists
 		await ensureBackupsDirectory(this.backupsDir);
 
+		const due = type === "scheduled" ? options.scheduledFor : undefined;
+		const typeDir = path.join(this.backupsDir, type);
+		if (due) await fs.mkdir(typeDir, { recursive: true });
+		const scheduledSecrets = due ? await readSecrets(this.secretsPath) : undefined;
+		const attempt =
+			due && scheduledSecrets
+				? await inspectOccurrence(typeDir, due, scheduledSecrets.encryptionKey)
+				: undefined;
+		if (attempt?.published) {
+			const { info, identity } = attempt.published;
+			this.scheduledFiles.set(info, identity);
+			return info;
+		}
+
 		// 2. Export all database data. Non-manual backups (scheduled + update) skip
 		// disposable operational history by default, while exportDatabase always
 		// retains nonterminal rollback/undeploy coordination and its snapshots.
@@ -519,8 +588,8 @@ export class BackupService {
 			);
 		}
 
-		// 3. Read secrets file
-		const secrets = await readSecrets(this.secretsPath);
+		// 3. Use the same installation secrets for the receipt and export.
+		const secrets = scheduledSecrets ?? (await readSecrets(this.secretsPath));
 
 		// 4. Estimate backup size by sampling rows per table and multiplying by row count.
 		// The previous estimator used a flat 1KB-per-record assumption, which silently
@@ -561,6 +630,9 @@ export class BackupService {
 				secrets,
 			};
 			const backupJson = JSON.stringify(backup);
+			// The estimate can miss an unsampled row or multi-byte UTF-8.
+			if (Buffer.byteLength(backupJson, "utf8") > MAX_RESTORE_PAYLOAD_BYTES)
+				throw new Error("Backup exceeds the Restore size limit");
 			encryptedEnvelope = await encryptBackupData(backupJson, password);
 			// Both `backup` and `backupJson` go out of scope here, eligible for GC
 			// before the envelope JSON allocation below.
@@ -572,21 +644,40 @@ export class BackupService {
 
 		// 9. Generate filename from the captured timestamp.
 		const filenameStem = `arr-dashboard-backup-${timestamp.replace(/[:.]/g, "-")}`;
-		const filename = `${filenameStem}.json`;
+		const filename = due
+			? scheduledFilename(filenameStem, due, envelopeJson, secrets.encryptionKey)
+			: `${filenameStem}.json`;
 
 		// 10. Determine backup path (organized by type)
-		const typeDir = path.join(this.backupsDir, type);
-		await fs.mkdir(typeDir, { recursive: true });
+		if (!due) await fs.mkdir(typeDir, { recursive: true });
 		let backupPath = path.join(typeDir, filename);
 
 		// 11. Save encrypted backup to file with restrictive permissions (owner read/write only)
 		// Use 'wx' flag to fail if file already exists (prevents accidental overwrite)
 		// Retry with random suffix on timestamp collision to improve resilience
-		let attempt = 0;
+		await attempt?.verify();
+		let collision = 0;
 		let finalPath = backupPath;
-		while (attempt < 5) {
+		while (collision < 5) {
 			try {
-				await fs.writeFile(finalPath, envelopeJson, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+				if (due) {
+					// A restrictive umask may clear owner access. Set permissions
+					// on the exclusive handle before any bytes can be published.
+					const handle = await fs.open(finalPath, "wx", 0o600);
+					try {
+						await handle.chmod(0o600);
+						await fs.writeFile(handle, envelopeJson, "utf8");
+						await handle.sync();
+					} finally {
+						await handle.close();
+					}
+				} else {
+					await fs.writeFile(finalPath, envelopeJson, {
+						encoding: "utf-8",
+						mode: 0o600,
+						flag: "wx",
+					});
+				}
 				break; // Success
 			} catch (error) {
 				// If file exists and we have retries left, add random suffix and retry
@@ -594,12 +685,13 @@ export class BackupService {
 					error &&
 					typeof error === "object" &&
 					"code" in error &&
+					!due &&
 					error.code === "EEXIST" &&
-					attempt < 4
+					collision < 4
 				) {
 					const suffix = crypto.randomBytes(4).toString("hex");
 					finalPath = path.join(typeDir, `${filenameStem}-${suffix}.json`);
-					attempt++;
+					collision++;
 				} else {
 					// Re-throw on other errors or if retries exhausted
 					throw error;
@@ -610,10 +702,14 @@ export class BackupService {
 
 		// Fallback: explicitly set permissions to ensure they're enforced
 		// This handles cases where the file system doesn't support mode during creation
-		await fs.chmod(backupPath, 0o600);
+		if (!due) await fs.chmod(backupPath, 0o600);
 
 		// 12. Get file stats
 		const stats = await fs.stat(backupPath);
+		const identity = due ? await scheduledFile(backupPath) : undefined;
+		if (identity && !(await readCompleteArchive(backupPath, identity, "publish"))) {
+			throw new Error("Scheduled backup is incomplete");
+		}
 
 		// 13. Create backup info (excluding internal path from public response)
 		const backupInfo: BackupFileInfo = {
@@ -624,7 +720,15 @@ export class BackupService {
 			size: stats.size,
 		};
 
+		if (identity) this.scheduledFiles.set(backupInfo, identity);
 		return backupInfo;
+	}
+
+	/** Never acknowledge a publication that disappeared during cleanup. */
+	async verifyScheduledPublication(backup: BackupFileInfo) {
+		const before = this.scheduledFiles.get(backup);
+		const file = path.join(this.backupsDir, "scheduled", backup.filename);
+		if (!before || !sameArchive(before, await scheduledFile(file))) throw new BackupScanError();
 	}
 
 	/**
@@ -646,10 +750,12 @@ export class BackupService {
 	private async listBackupsInternal(
 		purpose: "read" | "retention" | "delete",
 		verifyPruneMembership = false,
+		download?: { id: string; bytes?: Buffer },
 	): Promise<ScannedBackup[]> {
 		const backups: ScannedBackup[] = [];
 		const types: BackupType[] = ["manual", "scheduled", "update"];
 		const directories = new Map<string, BigIntStats>();
+		const scheduledFiles = new Map<string, BigIntStats>();
 		const absentDirectories: string[] = [];
 		let scheduledDirectory: { path: string; names: Set<string> } | undefined;
 
@@ -699,11 +805,34 @@ export class BackupService {
 						throw new BackupScanError();
 					}
 
+					// Recheck even an excluded fragment before pruning. It may
+					// become complete without changing its parent directory.
+					if (identity) scheduledFiles.set(backupPath, identity);
+					const id = generateBackupId(backupPath);
+					if (download && download.id !== id) continue;
+					try {
+						const before = identity ?? (await fs.lstat(backupPath, { bigint: true }));
+						const complete = await readCompleteArchive(
+							backupPath,
+							before,
+							download ? "download" : "inspect",
+						);
+						if (!complete) continue;
+						if (download && complete.bytes) {
+							if (download.bytes) throw new BackupScanError();
+							download.bytes = complete.bytes;
+						}
+					} catch (error) {
+						if (purpose !== "read") throw error;
+						if (!(error instanceof ArchiveChangedError)) absentIfMissing(error);
+						continue;
+					}
+
 					// Parse timestamp from filename instead of decrypting the file
 					const timestamp = parseTimestampFromFilename(filename, stats.mtime);
 
 					backups.push({
-						id: generateBackupId(backupPath),
+						id,
 						filename,
 						type,
 						timestamp,
@@ -734,13 +863,8 @@ export class BackupService {
 
 			backups.sort(newestFirst);
 			// A fallback timestamp can change the cutoff without touching the parent.
-			for (const backup of backups) {
-				if (
-					backup.identity &&
-					!sameScheduledFile(backup.identity, await scheduledFile(backup.path))
-				) {
-					throw new BackupScanError();
-				}
+			for (const [file, identity] of scheduledFiles) {
+				if (!sameArchive(identity, await scheduledFile(file))) throw new BackupScanError();
 			}
 			// Recheck every directory that established scheduled-only ownership.
 			if (scheduledDirectory) {
@@ -780,6 +904,14 @@ export class BackupService {
 		return backups.find((b) => b.id === id) || null;
 	}
 
+	/** Send the exact bytes checked during discovery. Never reopen the path. */
+	async getBackupDownload(id: string) {
+		const download: { id: string; bytes?: Buffer } = { id };
+		const backups = await this.listBackupsInternal("read", false, download);
+		const backup = backups.find((entry) => entry.id === id);
+		return backup && download.bytes ? { filename: backup.filename, bytes: download.bytes } : null;
+	}
+
 	/**
 	 * Delete a backup by ID
 	 */
@@ -810,7 +942,7 @@ export class BackupService {
 				retention.selected.id !== id ||
 				!original ||
 				!backup.identity ||
-				!sameScheduledFile(original, backup.identity)
+				!sameArchive(original, backup.identity)
 			) {
 				throw new BackupScanError();
 			}

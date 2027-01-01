@@ -61,6 +61,9 @@ export interface PreparedRestoreData {
 	readonly publicationBlockers: readonly "label-sync-worker-state-untranslated"[];
 }
 const MAX_BYTES = 200 * 1024 * 1024;
+
+export { MAX_BYTES as MAX_RESTORE_PAYLOAD_BYTES };
+
 const preparedValues = new WeakSet<object>();
 // Authenticated historical ciphertext/action evidence, retained solely for
 // conservation. Never contains envelope secrets, sessions or decrypted values.
@@ -133,6 +136,19 @@ function envelopeCopy(value: unknown): EncryptedBackupEnvelope {
 		cipherText: value.cipherText,
 	};
 }
+/** Structural check for stored archives. Only Restore authenticates the payload. */
+export function isCompleteBackupEnvelope(value: unknown, omittedBase64 = 0): boolean {
+	try {
+		const { cipherText } = envelopeCopy(value);
+		const padding = cipherText.endsWith("==") ? 2 : cipherText.endsWith("=") ? 1 : 0;
+		return ((cipherText.length + omittedBase64) / 4) * 3 - padding <= MAX_BYTES;
+	} catch (error) {
+		if (error instanceof RestorePreparationError && error.category === "invalid-envelope")
+			return false;
+		throw error;
+	}
+}
+
 function records(value: unknown): Row[] {
 	if (value === undefined) return [];
 	if (!Array.isArray(value)) fail("invalid-backup");
