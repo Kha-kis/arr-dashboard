@@ -1154,14 +1154,25 @@ transaction refuses the newer allowance.
    `{"action":"challenge"}`. If HTTP 409 includes `deploymentApproval`,
    complete the extra approval step below first. On HTTP 200, keep the
    returned `challengeId` private.
-   In the intended Sonarr server's own settings, create the exact returned
-   `tag` as an unused tag. Do not assign it to media. Use the server you
-   intended to move to, independently of the saved Dashboard address.
+   Use the API on the Sonarr server you intended to move to. Verify its
+   address independently of Dashboard and keep any configured URL base when
+   appending `/api/v3/tag`. Send the Sonarr API key in the `X-Api-Key`
+   header and keep it private.
+   - Use `GET /api/v3/tag` to check that the label is absent. If it already
+     exists, leave it alone and request a fresh challenge.
+   - Send `POST /api/v3/tag` with `Content-Type: application/json` and
+     `{"label":"<exact tag from the challenge>"}`. Note the returned tag ID
+     and verify that a fresh GET lists that ID with the exact label before
+     confirming. If creation or verification is uncertain, stop and inspect
+     the tag list before taking further action. Leave the tag unassigned.
 3. Before `expiresAt` (at most five minutes), POST to the same route with
    `{"action":"confirm","challengeId":"<returned ID>","confirm":"re-enroll-sonarr"}`.
    Dashboard reads Sonarr status and tags, checks the saved binding again
-   and makes no change to Sonarr. Remove the temporary tag in Sonarr after
-   the attempt.
+   and makes no change to Sonarr. After the attempt, check the same server
+   for the matching ID and label. Use `DELETE /api/v3/tag/<id>` only for
+   the new, still-unused tag you verified above. Check that it is absent
+   afterward. If the tag is in use or the result is unclear, leave it for
+   review.
 4. HTTP 200 with `state: "HELD"`, `queued: false` and `nextEligibleAt` starts
    a quiet period of at least one hour. No search is queued. Prior spend and
    search claims remain in place. A later move needs separate review.
