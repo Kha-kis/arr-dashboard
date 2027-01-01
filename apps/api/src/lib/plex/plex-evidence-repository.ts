@@ -1178,6 +1178,66 @@ export async function loadInstanceEvidence(
 	}
 }
 
+const UNPUBLISHED_PARENT_REFRESH_WAIT_MAX_AGE_MS = 15 * 60 * 1000;
+
+function isFreshUnpublishedParentRefresh(
+	status: {
+		lastRefreshedAt: Date;
+		lastAttemptAt: Date | null;
+		lastAttemptErrorMessage: string | null;
+	},
+	now: Date,
+): boolean {
+	if (status.lastAttemptErrorMessage !== null) return false;
+	if (
+		!(status.lastAttemptAt instanceof Date) ||
+		!Number.isFinite(status.lastAttemptAt.getTime()) ||
+		!(status.lastRefreshedAt instanceof Date) ||
+		!Number.isFinite(status.lastRefreshedAt.getTime()) ||
+		!Number.isFinite(now.getTime())
+	) {
+		return false;
+	}
+	const attemptedAtMs = status.lastAttemptAt.getTime();
+	const nowMs = now.getTime();
+	return (
+		attemptedAtMs >= status.lastRefreshedAt.getTime() &&
+		attemptedAtMs <= nowMs &&
+		nowMs - attemptedAtMs <= UNPUBLISHED_PARENT_REFRESH_WAIT_MAX_AGE_MS
+	);
+}
+
+function settleUnavailableEpisodeParentEvidence(
+	instance: PlexEvidenceInstance,
+	status: Awaited<ReturnType<typeof readPlexGenerationStatus>>,
+	published: Extract<ReturnType<typeof evaluatePublishedPlexGeneration>, { available: false }>,
+	now: Date,
+): UnavailablePlexInstanceEvidence {
+	if (
+		status &&
+		published.evidence.reasonCodes.length === 1 &&
+		published.evidence.reasonCodes[0] === "unpublished_generation" &&
+		published.evidence.attemptState === "in_progress"
+	) {
+		const binding = validateExplicitStatusGenerationBinding(instance, status);
+		if (binding) return unavailableForBinding(binding, status);
+		if (!isFreshUnpublishedParentRefresh(status, now)) {
+			return {
+				...published,
+				providerStatus: {
+					availability: "unavailable",
+					evidence: "unknown",
+					observedAt: null,
+					ageSeconds: null,
+					latestAttempt: "idle",
+					reasonCodes: ["no-publication"],
+				},
+			};
+		}
+	}
+	return published;
+}
+
 /**
  * Deliberately narrow V5/V4 access seam. It exposes only observed Show-parent
  * rows; callers must still verify the bound target ledger before interpreting
@@ -1198,9 +1258,13 @@ export async function loadPositiveEpisodeParentEvidence(
 			return unavailable("identity_generation_mismatch");
 
 		const options = withDefaultFreshness(input);
+		const now = options.now ?? new Date();
+		const evalOptions = { ...options, now };
 		const before = await readPlexGenerationStatus(prisma, instance.id);
-		const publishedBefore = evaluatePublishedPlexGeneration(before, options);
-		if (!publishedBefore.available) return publishedBefore;
+		const publishedBefore = evaluatePublishedPlexGeneration(before, evalOptions);
+		if (!publishedBefore.available) {
+			return settleUnavailableEpisodeParentEvidence(instance, before, publishedBefore, now);
+		}
 		if (!hasCurrentEpisodeParentReaderAuthority(publishedBefore)) {
 			return mutationUnavailable(publishedBefore);
 		}
@@ -1218,8 +1282,10 @@ export async function loadPositiveEpisodeParentEvidence(
 			listPlexCacheRows(prisma, instance.id),
 		]);
 		const after = await readPlexGenerationStatus(prisma, instance.id);
-		const publishedAfter = evaluatePublishedPlexGeneration(after, options);
-		if (!publishedAfter.available) return publishedAfter;
+		const publishedAfter = evaluatePublishedPlexGeneration(after, evalOptions);
+		if (!publishedAfter.available) {
+			return settleUnavailableEpisodeParentEvidence(instance, after, publishedAfter, now);
+		}
 		if (!hasCurrentEpisodeParentReaderAuthority(publishedAfter)) {
 			return mutationUnavailable(publishedAfter);
 		}

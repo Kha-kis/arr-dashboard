@@ -24,6 +24,7 @@ import {
 	reconcileInterruptedProviderCacheRefreshAttempts,
 } from "../../services/provider-cache-status.js";
 import type { ProviderPublicationAuthority } from "../../services/provider-identity-guard.js";
+import { PlexAuthorityService } from "../plex-authority-service.js";
 import {
 	createPlexEpisodeWorkItemRunner,
 	type OwnedPlexRefreshContext,
@@ -326,5 +327,220 @@ describe("Plex parent-wait claim continuation", () => {
 		expect(await prisma.plexEpisodeObservationStage.findMany({ where: { runId: run.id } })).toEqual(
 			savedRows,
 		);
+	}, 120_000);
+
+	it("waits on a first unpublished parent refresh via real PlexAuthorityService and fails closed on stale, ordered, future-dated, errored, obsolete, or failed parent attempts", async () => {
+		const prisma = await database();
+		const parentClaim = await claimProviderCacheRefreshAttempt(prisma, "plex", authority);
+		expect(parentClaim.status).toBe("acquired");
+		if (parentClaim.status !== "acquired") throw new Error("expected parent claim");
+
+		const runner = createPlexEpisodeWorkItemRunner({
+			createParentAuthority: (deps) => new PlexAuthorityService(deps),
+			createClient: () => {
+				throw new Error("pending parent must prevent provider I/O");
+			},
+		});
+		const loadInstance = () =>
+			prisma.serviceInstance.findUniqueOrThrow({ where: { id: authority.id } });
+		const loadEpisodeStatus = () =>
+			prisma.cacheRefreshStatus.findUniqueOrThrow({
+				where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex_episode" } },
+			});
+		const log = { warn: vi.fn(), error: vi.fn() } as never;
+
+		const waiting = await runner({
+			prisma,
+			log,
+			encryptor: { decrypt: () => "plaintext" },
+			instance: await loadInstance(),
+		});
+		expect(waiting).toMatchObject({
+			state: "running",
+			retryCategory: "parent-refresh-in-progress",
+		});
+		const retainedAttempt = (
+			waiting as typeof waiting & {
+				continuationAttempt?: { attemptedAt: Date; resultMarker: string };
+			}
+		).continuationAttempt;
+		expect(retainedAttempt).toBeDefined();
+		expect(await loadEpisodeStatus()).toMatchObject({
+			lastAttemptResult: retainedAttempt!.resultMarker,
+			lastAttemptErrorMessage: null,
+		});
+
+		// A competing non-owning caller must not gain continuation ownership or alter the claim.
+		const competing = await runner({
+			prisma,
+			log,
+			encryptor: { decrypt: () => "plaintext" },
+			instance: await loadInstance(),
+		});
+		expect(competing).toMatchObject({
+			state: "running",
+			retryCategory: "parent-refresh-in-progress",
+		});
+		expect(competing).not.toHaveProperty("continuationAttempt");
+		expect(await loadEpisodeStatus()).toMatchObject({
+			lastAttemptResult: retainedAttempt!.resultMarker,
+			lastAttemptErrorMessage: null,
+		});
+
+		// Stale/orphaned unpublished in-progress parent (> 15m old) must fail closed and release the episode claim.
+		const staleTimestamp = new Date(Date.now() - 16 * 60_000);
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: { lastRefreshedAt: staleTimestamp, lastAttemptAt: staleTimestamp },
+		});
+		expect(
+			await runner(
+				{
+					prisma,
+					log,
+					encryptor: { decrypt: () => "plaintext" },
+					instance: await loadInstance(),
+				},
+				retainedAttempt,
+			),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+		expect(await loadEpisodeStatus()).toMatchObject({
+			lastAttemptResult: "error",
+			lastAttemptErrorMessage: "coverage-incomplete",
+		});
+
+		// lastAttemptAt earlier than lastRefreshedAt must fail closed.
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: {
+				lastRefreshedAt: parentClaim.attempt.attemptedAt,
+				lastAttemptAt: new Date(parentClaim.attempt.attemptedAt.getTime() - 1_000),
+			},
+		});
+		expect(
+			await runner({
+				prisma,
+				log,
+				encryptor: { decrypt: () => "plaintext" },
+				instance: await loadInstance(),
+			}),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+
+		// Future-dated in-progress parent attempt must fail closed.
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: { lastAttemptAt: new Date(Date.now() + 60_000) },
+		});
+		expect(
+			await runner({
+				prisma,
+				log,
+				encryptor: { decrypt: () => "plaintext" },
+				instance: await loadInstance(),
+			}),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+
+		// Error-messaged in-progress parent attempt must fail closed.
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: {
+				lastAttemptAt: parentClaim.attempt.attemptedAt,
+				lastAttemptErrorMessage: "corrupted-in-progress",
+			},
+		});
+		expect(
+			await runner({
+				prisma,
+				log,
+				encryptor: { decrypt: () => "plaintext" },
+				instance: await loadInstance(),
+			}),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+
+		// Restore valid fresh in-progress parent, then verify transition to failed parent terminates a waiting episode claim.
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: { lastAttemptErrorMessage: null },
+		});
+		const waitingAgain = await runner({
+			prisma,
+			log,
+			encryptor: { decrypt: () => "plaintext" },
+			instance: await loadInstance(),
+		});
+		const secondRetained = (
+			waitingAgain as typeof waitingAgain & {
+				continuationAttempt?: { attemptedAt: Date; resultMarker: string };
+			}
+		).continuationAttempt;
+		expect(waitingAgain).toMatchObject({
+			state: "running",
+			retryCategory: "parent-refresh-in-progress",
+		});
+		expect(secondRetained).toBeDefined();
+		expect(
+			await finishPlexCacheRefreshAttemptFailure(
+				prisma,
+				"plex",
+				"provider-unavailable",
+				authority,
+				parentClaim.attempt,
+				log,
+			),
+		).toBe("recorded");
+		expect(
+			await runner(
+				{
+					prisma,
+					log,
+					encryptor: { decrypt: () => "plaintext" },
+					instance: await loadInstance(),
+				},
+				secondRetained,
+			),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+		expect(await loadEpisodeStatus()).toMatchObject({
+			lastAttemptResult: "error",
+			lastAttemptErrorMessage: "coverage-incomplete",
+		});
+
+		// Restore fresh in-progress parent, then verify both connectionGeneration and identityGeneration mismatches fail closed.
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: {
+				lastAttemptResult: parentClaim.attempt.resultMarker,
+				lastAttemptAt: parentClaim.attempt.attemptedAt,
+				lastAttemptErrorMessage: null,
+			},
+		});
+		await prisma.serviceInstance.update({
+			where: { id: authority.id },
+			data: { connectionGeneration: authority.connectionGeneration + 1 },
+		});
+		expect(
+			await runner({
+				prisma,
+				log,
+				encryptor: { decrypt: () => "plaintext" },
+				instance: await loadInstance(),
+			}),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
+
+		await prisma.cacheRefreshStatus.update({
+			where: { instanceId_cacheType: { instanceId: authority.id, cacheType: "plex" } },
+			data: { connectionGeneration: authority.connectionGeneration + 1 },
+		});
+		await prisma.serviceInstance.update({
+			where: { id: authority.id },
+			data: { identityGeneration: authority.identityGeneration + 1 },
+		});
+		expect(
+			await runner({
+				prisma,
+				log,
+				encryptor: { decrypt: () => "plaintext" },
+				instance: await loadInstance(),
+			}),
+		).toMatchObject({ state: "failed", retryCategory: "parent-refresh-unavailable" });
 	}, 120_000);
 });

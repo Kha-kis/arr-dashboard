@@ -274,10 +274,11 @@ export function normalizePlexAttemptState(result: string | null | undefined): Pl
 function unavailableForStatus(
 	reasonCode: PlexCoverageReasonCode,
 	status: PublishedPlexStatus,
+	now?: Date,
 ): PublishedPlexGenerationResult {
 	const result = unavailable(reasonCode);
 	result.evidence.attemptState = normalizePlexAttemptState(status.lastAttemptResult);
-	result.providerStatus = projectPlexProviderObservationStatus({ status });
+	result.providerStatus = projectPlexProviderObservationStatus({ status, now });
 	return result;
 }
 
@@ -1173,20 +1174,20 @@ export function evaluatePublishedPlexGeneration(
 	options: { now?: Date; maxAgeMs?: number } = {},
 ): PublishedPlexGenerationResult {
 	if (!status) return unavailable("missing_status");
+	const now = options.now ?? new Date();
 	if (status.lastResult !== "success")
-		return unavailableForStatus("unpublished_generation", status);
+		return unavailableForStatus("unpublished_generation", status, now);
 	if (typeof status.generationId !== "string" || status.generationId.trim() === "") {
-		return unavailableForStatus("missing_generation_id", status);
+		return unavailableForStatus("missing_generation_id", status, now);
 	}
 	if (!Number.isSafeInteger(status.itemCount) || status.itemCount < 0) {
-		return unavailableForStatus("invalid_item_count", status);
+		return unavailableForStatus("invalid_item_count", status, now);
 	}
 	const decoded = decodePlexGenerationMetadata(status.generationMetadata);
-	if (!decoded.ok) return unavailableForStatus(decoded.reasonCode, status);
+	if (!decoded.ok) return unavailableForStatus(decoded.reasonCode, status, now);
 	if (decoded.metadata.itemCount !== null && decoded.metadata.itemCount !== status.itemCount) {
-		return unavailableForStatus("row_count_mismatch", status);
+		return unavailableForStatus("row_count_mismatch", status, now);
 	}
-	const now = options.now ?? new Date();
 	const attempt = evaluatePlexLatestAttemptTrust(status, now);
 	const publishedAt = status.lastRefreshedAt.getTime();
 	if (!Number.isFinite(publishedAt) || publishedAt > now.getTime()) {
@@ -1236,7 +1237,7 @@ export function evaluatePublishedPlexGeneration(
 		(decoded.metadata.version === 5 || decoded.metadata.version === 6) &&
 		Date.parse(decoded.metadata.coverageReceipt.observedAt) !== publishedAt
 	) {
-		const result = unavailableForStatus("metadata_invalid", status);
+		const result = unavailableForStatus("metadata_invalid", status, now);
 		result.evidence.attemptState = attempt.attemptState;
 		return result;
 	}

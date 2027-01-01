@@ -371,22 +371,41 @@ function parentRefreshPendingProgress(): PlexEpisodeRunProgress {
 function isCurrentParentRefreshPending(parents: PlexParentReadResult): boolean {
 	if (parents.available || !parents.evidence) return false;
 	const { evidence } = parents;
-	const publishedGeneration = evidence.publishedGeneration;
-	return (
+	if (
+		evidence.authority !== "unavailable" ||
+		evidence.attemptState !== "in_progress" ||
+		evidence.publicationLevel !== "unavailable" ||
+		evidence.completeness !== "unknown" ||
+		evidence.reasonCodes.length !== 1
+	) {
+		return false;
+	}
+	if (
 		evidence.availability === "last-known" &&
-		evidence.authority === "unavailable" &&
-		evidence.attemptState === "in_progress" &&
-		evidence.publicationLevel === "unavailable" &&
-		evidence.completeness === "unknown" &&
-		evidence.reasonCodes.length === 1 &&
-		evidence.reasonCodes[0] === "latest_attempt_in_progress" &&
-		publishedGeneration !== undefined &&
-		publishedGeneration.generationId.trim() !== "" &&
-		(publishedGeneration.publicationLevel === "authoritative" ||
-			publishedGeneration.publicationLevel === "positive-only") &&
-		Number.isFinite(Date.parse(publishedGeneration.publishedAt)) &&
-		Number.isSafeInteger(publishedGeneration.itemCount) &&
-		publishedGeneration.itemCount >= 0
+		evidence.reasonCodes[0] === "latest_attempt_in_progress"
+	) {
+		const publishedGeneration = evidence.publishedGeneration;
+		return (
+			publishedGeneration !== undefined &&
+			publishedGeneration.generationId.trim() !== "" &&
+			(publishedGeneration.publicationLevel === "authoritative" ||
+				publishedGeneration.publicationLevel === "positive-only") &&
+			Number.isFinite(Date.parse(publishedGeneration.publishedAt)) &&
+			Number.isSafeInteger(publishedGeneration.itemCount) &&
+			publishedGeneration.itemCount >= 0
+		);
+	}
+	// First-ever or post-failure parent collection with no published generation yet:
+	// wait only when the bound provider status explicitly proves a current running attempt.
+	return (
+		evidence.availability === "unavailable" &&
+		evidence.reasonCodes[0] === "unpublished_generation" &&
+		evidence.publishedGeneration === undefined &&
+		parents.providerStatus?.availability === "unavailable" &&
+		parents.providerStatus.latestAttempt === "running" &&
+		parents.providerStatus.reasonCodes.length === 2 &&
+		parents.providerStatus.reasonCodes[0] === "no-publication" &&
+		parents.providerStatus.reasonCodes[1] === "refresh-running"
 	);
 }
 
