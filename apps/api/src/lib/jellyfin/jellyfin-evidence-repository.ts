@@ -997,15 +997,19 @@ async function materializeOwnedJellyfinObservation(
 		decodedEpisode.metadata.publicationLevel === "authoritative";
 	let inlineProof: { contentFingerprint: string; rowFingerprint?: string } | undefined;
 	try {
-		// Only exact inline v2 publications have the complete canonical inventory.
-		// Preserve the generic cap for legacy, partial and generation-scoped reads.
+		// A full scan proves the published set, not the missing coordinates.
+		// Only display can use it for V3 positives beyond the portable reader cap.
 		const readInline =
 			instance.service === "JELLYFIN" &&
 			status &&
 			status.itemCount >= 10_000 &&
 			decodedEpisode?.ok &&
-			decodedEpisode.metadata.version === 2 &&
-			decodedEpisode.metadata.publicationLevel === "authoritative" &&
+			((decodedEpisode.metadata.version === 2 &&
+				decodedEpisode.metadata.publicationLevel === "authoritative") ||
+				(input.mode === "display" &&
+					status.itemCount > JELLYFIN_EVIDENCE_MAX_ROWS &&
+					decodedEpisode.metadata.version === 3 &&
+					decodedEpisode.metadata.publicationLevel === "positive-only")) &&
 			decodedEpisode.metadata.itemCount === status.itemCount
 				? (tx.readInlineEpisodes ?? inlineEpisodeReaderFor(tx))
 				: undefined;
