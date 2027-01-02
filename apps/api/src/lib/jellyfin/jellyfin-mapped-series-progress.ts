@@ -64,6 +64,7 @@ function indexObservations(
 		if (prior === undefined) nativeIdentities.set(row.jellyfinId, row);
 		else if (prior !== null && !sameNativeCoordinate(prior, row))
 			nativeIdentities.set(row.jellyfinId, null);
+		else if (prior !== null && row.played === true) nativeIdentities.set(row.jellyfinId, row);
 
 		if (byId.has(row.jellyfinId) || typeof row.played !== "boolean") valid = false;
 		byId.set(row.jellyfinId, row);
@@ -128,6 +129,7 @@ export function retainCurrentJellyfinMappedSeriesBindings(
 export function deriveJellyfinMappedSeriesProgress(input: {
 	bindings: readonly Binding[];
 	scopes: readonly JellyfinMappedSeriesScope[];
+	conflictingPlayIds?: ReadonlySet<string>;
 }): ReadonlyMap<number, readonly JellyfinSeriesProgressCoordinate[]> {
 	const result = new Map<number, readonly JellyfinSeriesProgressCoordinate[]>();
 	const bindings = uniqueBindings(input.bindings);
@@ -212,7 +214,18 @@ export function deriveJellyfinMappedSeriesProgress(input: {
 		// A changed library can still prove nonempty shows whose rows agree.
 		// Keep unobserved shows unknown until the entire membership agrees.
 		if (rows.length === 0 && librariesWithMembershipChanges.has(libraryId)) continue;
-		if (rows.some((row) => nativeIdentities.get(row.jellyfinId) === null)) continue;
+		// A play elsewhere can disprove a local negative for the same item.
+		// Only the bound library can supply credit, even for a matching series.
+		if (
+			rows.some((row) => {
+				const native = nativeIdentities.get(row.jellyfinId);
+				return (
+					!native ||
+					(!row.played && (native.played || input.conflictingPlayIds?.has(row.jellyfinId)))
+				);
+			})
+		)
+			continue;
 
 		rows.sort(
 			(left, right) =>

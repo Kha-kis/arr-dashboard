@@ -1805,6 +1805,7 @@ async function evaluateJellyfinEpisodeRun(
 		// An unavailable mapping in either pass/user cannot corroborate a positive
 		// observation for that identity. Other independently verified IDs remain usable.
 		const excludedIds = new Set<string>();
+		const conflictingPlayIds = new Set<string>();
 		const exclusionsByUnit = new Map<string, Set<string>>();
 		const repeatsByUnit = new Map<
 			string,
@@ -1813,6 +1814,9 @@ async function evaluateJellyfinEpisodeRun(
 		for (const row of exclusions) {
 			const repeated = parseRepeatedEpisode(row.reason);
 			if (repeated) {
+				// Both passes stage only the first copy. A conflicting repeat
+				// proves at least one play even if that copy was unwatched.
+				if (repeated.conflicts) conflictingPlayIds.add(row.jellyfinId);
 				const repeats = repeatsByUnit.get(row.unitId) ?? new Map();
 				repeats.set(row.jellyfinId, repeated);
 				repeatsByUnit.set(row.unitId, repeats);
@@ -2620,6 +2624,7 @@ async function evaluateJellyfinEpisodeRun(
 							currentCatalog.bindings,
 						).filter(({ seriesId }) => !ambiguousPositiveSeriesIds.has(seriesId)),
 						scopes: mappedScopes,
+						conflictingPlayIds,
 					})
 				: undefined;
 		const nativeProjectionFinishedAt = performance.now();

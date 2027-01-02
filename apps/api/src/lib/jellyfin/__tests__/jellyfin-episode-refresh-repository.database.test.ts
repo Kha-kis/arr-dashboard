@@ -6159,6 +6159,7 @@ async function replaceRunWithV3Scopes(
 		Array<{ jellyfinId: string; played: boolean; playCount: number; lastPlayedAt: Date | null }>
 	>,
 	attemptedAt: Date,
+	retainPrior = false,
 ) {
 	const parent = await prisma.cacheRefreshStatus.findUniqueOrThrow({
 		where: { instanceId_cacheType: { instanceId: "jellyfin-1", cacheType: "jellyfin" } },
@@ -6206,9 +6207,11 @@ async function replaceRunWithV3Scopes(
 		parentLibraryDependencyFingerprint: dependency,
 		catalogProvenance: catalog,
 	});
-	await prisma.providerObservationRun.deleteMany({
-		where: { instanceId: "jellyfin-1", cacheType: "jellyfin_episode" },
-	});
+	if (!retainPrior) {
+		await prisma.providerObservationRun.deleteMany({
+			where: { instanceId: "jellyfin-1", cacheType: "jellyfin_episode" },
+		});
+	}
 	const parentGenerationId = jellyfinEpisodeCatalogGenerationKey(catalog)!;
 	const run = await createOrLoadObservationRun(prisma, {
 		authority: {
@@ -8911,6 +8914,389 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 			).resolves.toMatchObject({ available: false, mutationAvailable: false });
 		},
 	);
+
+	it.each([
+		"new same item",
+		"new other edition",
+		"new repeat in collect",
+		"new repeat in verify",
+		"new agreeing repeat",
+		"legacy same item",
+		"legacy other edition",
+		"legacy second page same item",
+		"legacy second page other edition",
+		"previous same item",
+		"previous other edition",
+		"legacy missing row",
+		"legacy changed play",
+		"legacy changed version",
+		"legacy inexact",
+		"legacy oversized",
+		"legacy over budget",
+		"legacy changed identity",
+		"legacy lookup failure",
+		"previous lookup failure",
+		"legacy transaction failure",
+		"previous transaction failure",
+	] as const)("checks cross-library progress after staging cleanup (%s)", async (scenario) => {
+		const prisma = await database();
+		const seed = await completeFinalizerFixture(prisma);
+		await prisma.jellyfinCache.create({
+			data: {
+				...(await prisma.jellyfinCache.findFirstOrThrow()),
+				id: undefined,
+				jellyfinId: "series-2",
+				tmdbId: 43,
+				libraryId: "library-2",
+				libraryName: "Other Library",
+			},
+		});
+		await rewriteAuthoritativeParent(prisma);
+		const instance = await prisma.serviceInstance.update({
+			where: { id: "jellyfin-1" },
+			data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+		});
+		const scopes = [...seed.scopes, { userId: "user-2", userName: "Bob", libraryId: "library-2" }];
+		// Retain a different edition only with trustworthy historical evidence.
+		const different = scenario.endsWith("other edition");
+		const separate =
+			different ||
+			["legacy inexact", "legacy over budget", "legacy changed identity"].includes(scenario);
+		const repeat = scenario.includes("repeat");
+		const keepsRatio = different || scenario === "new agreeing repeat";
+		const publish = async (attempt: typeof seed.attempt, later: boolean) => {
+			const now = attempt.attemptedAt;
+			const item = (jellyfinId: string, played = true) => ({
+				jellyfinId,
+				played,
+				playCount: played ? 1 : 0,
+				lastPlayedAt: played ? now : null,
+			});
+			const { run } = await replaceRunWithV3Scopes(
+				prisma,
+				scopes,
+				{
+					"user-1": [
+						item("episode-1"),
+						item("local", later),
+						...(later ? [item("collision")] : []),
+					],
+					"user-2": [
+						item("unrelated"),
+						...(later ? [] : [item(separate ? "other" : "local", !repeat)]),
+					],
+				},
+				now,
+				later,
+			);
+			await prisma.jellyfinEpisodeObservationStage.updateMany({
+				where: { runId: run.id, jellyfinId: "unrelated" },
+				data: { seriesId: "series-2" },
+			});
+			if (repeat) {
+				// Finish a shifted page through the real stager. The first copy
+				// survives on the stage; the repeat is recorded separately.
+				const phase = scenario.endsWith("collect") ? "collect" : "verify";
+				const unit = await prisma.providerObservationUnit.update({
+					where: {
+						id: (
+							await prisma.providerObservationUnit.findFirstOrThrow({
+								where: { runId: run.id, scopeKey: `${phase}:user-2:library-2` },
+							})
+						).id,
+					},
+					data: { state: "pending", completedAt: null, expectedRawCount: 3, completedPages: 1 },
+				});
+				await prisma.providerObservationRun.update({
+					where: { id: run.id },
+					data: {
+						state: "running",
+						completedUnits: { decrement: 1 },
+						completedWork: { decrement: unit.expectedTargets },
+					},
+				});
+				const claim = await claimObservationUnit(prisma, {
+					runId: run.id,
+					now,
+					claimToken: "foreign-repeat",
+				});
+				expect(claim).toMatchObject({ phase, cursor: 2 });
+				await expect(
+					stageJellyfinEpisodePage(
+						prisma,
+						claim!,
+						scopes[1]!,
+						{
+							startIndex: 2,
+							totalRecordCount: 3,
+							items: [
+								{
+									id: "local",
+									type: "Episode",
+									name: "Second",
+									seriesId: "series-1",
+									seasonNumber: 1,
+									episodeNumber: 2,
+									played: !keepsRatio,
+									playCount: null,
+									lastPlayedDate: null,
+								},
+							],
+						},
+						now,
+					),
+				).resolves.toBe(true);
+				await expect(
+					prisma.jellyfinEpisodeObservationExclusion.findFirstOrThrow({ where: { runId: run.id } }),
+				).resolves.toMatchObject({
+					pass: phase,
+					reason: keepsRatio ? "repeated-episode:1:agrees" : "repeated-episode:1:conflicts",
+				});
+			}
+			const input = { prisma, userId: "user-1", instance, runId: run.id, scopes, attempt, now };
+			const prepared = await prepareJellyfinEpisodeRun(input);
+			if (prepared.kind !== "ready") throw new Error("Expected a partial V4 publication");
+			expect(prepared.coveredShowTmdbIds).toBeNull();
+			expect(prepared.publishedRows.map((row) => row.jellyfinId).sort()).toEqual([
+				"episode-1",
+				"unrelated",
+			]);
+			if (scenario.startsWith("new") || later)
+				expect(prepared.mappedSeriesProgress?.has(42) ?? false).toBe(!later && keepsRatio);
+			const staged = await stagePreparedCommit(prisma, input, prepared);
+			await prepareNativeWatchGeneration(prisma, {
+				...staged.nativePublication!,
+				userId: input.userId,
+				preparationToken: staged.episodePreparationToken,
+			});
+			await expect(
+				prisma.$transaction((tx) =>
+					commitPreparedJellyfinEpisodeRun(
+						tx,
+						{ ...input, testHooks: { commitClock: () => now } },
+						staged,
+					),
+				),
+			).resolves.toEqual({ published: true, itemCount: 2 });
+			await cleanupPublishedJellyfinEpisodeArtifacts(prisma, instance.id, run.id);
+			expect(await prisma.jellyfinEpisodeObservationStage.count({ where: { runId: run.id } })).toBe(
+				0,
+			);
+			return run.id;
+		};
+		const generationId = await publish(seed.attempt, false);
+		const observedAt = seed.attempt.attemptedAt;
+		if (!scenario.startsWith("new")) {
+			// Pre-fix receipts had no item IDs and could seal a false 1/2. Keep
+			// the original digest format independent of the current encoder.
+			const receipt = await prisma.jellyfinEpisodeGenerationShowReceipt.findFirstOrThrow({
+				where: { instanceId: instance.id, generationId, showTmdbId: 42 },
+			});
+			const tuples = [
+				[1, 1, 1],
+				[1, 2, 0],
+			];
+			const digest = hash([
+				"jellyfin-mapped-progress-v1",
+				instance.id,
+				generationId,
+				42,
+				instance.connectionGeneration,
+				instance.identityGeneration,
+				observedAt,
+				receipt.contentFingerprint,
+				tuples,
+			]);
+			await prisma.jellyfinEpisodeGenerationShowReceipt.update({
+				where: { id: receipt.id },
+				data: {
+					mappedProgressJson: JSON.stringify([
+						scenario === "legacy changed version" ? 2 : 1,
+						digest,
+						tuples,
+					]),
+				},
+			});
+		}
+		if (scenario.startsWith("legacy second page")) {
+			// Fill page one ahead of *both* scopes' original observations. A
+			// second page distinguishes a conflicting play from another edition.
+			const { id: _id, ...first } = await prisma.jellyfinNativeWatchRow.findFirstOrThrow({
+				where: { runId: generationId },
+				orderBy: { userKeyDigest: "asc" },
+			});
+			await prisma.jellyfinNativeWatchRow.createMany({
+				data: Array.from({ length: 2048 }, (_, index) => ({
+					...first,
+					jellyfinId: `00-${index}`,
+					seriesId: "not-requested",
+					episodeNumber: index + 1,
+					played: false,
+					playCount: 0,
+					lastPlayedAt: null,
+				})),
+			});
+			const where = { runId: generationId, userKeyDigest: first.userKeyDigest };
+			const rows = await prisma.jellyfinNativeWatchRow.findMany({
+				where,
+				orderBy: { jellyfinId: "asc" },
+			});
+			expect(
+				await prisma.jellyfinNativeWatchScopeReceipt.updateMany({
+					where,
+					data: {
+						expectedRawCount: rows.length,
+						observedRawCount: rows.length,
+						contentFingerprint: hash(
+							rows.map((r) => [
+								r.jellyfinId,
+								r.seriesId,
+								r.seasonNumber,
+								r.episodeNumber,
+								r.played,
+								r.playCount,
+								r.lastPlayedAt,
+							]),
+						),
+					},
+				}),
+			).toEqual({ count: 1 });
+		}
+		if (scenario === "legacy inexact" || scenario === "legacy over budget") {
+			await prisma.jellyfinNativeWatchScopeReceipt.updateMany({
+				where: { runId: generationId, libraryId: "library-2" },
+				data:
+					scenario === "legacy inexact"
+						? { exact: false }
+						: { expectedRawCount: 100_000, observedRawCount: 100_000 },
+			});
+		}
+		if (scenario === "legacy changed identity") {
+			await prisma.jellyfinNativeWatchRow.updateMany({
+				where: { runId: generationId, libraryId: "library-2" },
+				data: { identityGeneration: { increment: 1 } },
+			});
+		}
+		const foreign = { runId: generationId, libraryId: "library-2", jellyfinId: "local" };
+		if (scenario === "legacy oversized")
+			expect(
+				await prisma.jellyfinNativeWatchRow.updateMany({
+					where: foreign,
+					data: { seriesId: "x".repeat(1024 * 1024) },
+				}),
+			).toEqual({ count: 1 });
+		if (scenario === "legacy missing row")
+			expect(await prisma.jellyfinNativeWatchRow.deleteMany({ where: foreign })).toEqual({
+				count: 1,
+			});
+		if (scenario === "legacy changed play")
+			expect(
+				await prisma.jellyfinNativeWatchRow.updateMany({ where: foreign, data: { played: false } }),
+			).toEqual({ count: 1 });
+		const previous = scenario.startsWith("previous");
+		const now = new Date(observedAt.getTime() + 60_000);
+		if (previous) {
+			const next = { attemptedAt: now, resultMarker: "in_progress:second-attempt" };
+			await prisma.cacheRefreshStatus.update({
+				where: { instanceId_cacheType: { instanceId: instance.id, cacheType: "jellyfin_episode" } },
+				data: { lastAttemptAt: now, lastAttemptResult: next.resultMarker },
+			});
+			const activeRunId = await publish(next, true);
+			await expect(
+				prisma.jellyfinNativeWatchPublication.findUniqueOrThrow({
+					where: { instanceId: instance.id },
+				}),
+			).resolves.toMatchObject({
+				activeRunId,
+				previousRunId: generationId,
+				previousObservedAt: observedAt,
+			});
+		}
+		const fixture = databases.find((entry) => entry.prisma === prisma)!;
+		await prisma.$disconnect();
+		const cold = createTestPrismaClient(join(fixture.directory, "test.db"));
+		fixture.prisma = cold;
+		const instances = [{ id: instance.id, label: "Synthetic", service: "JELLYFIN" as const }];
+		const sqlReads: string[] = [];
+		const originalPrepare = Database.prototype.prepare;
+		const spy = vi.spyOn(Database.prototype, "prepare").mockImplementation(function (
+			this: Database.Database,
+			sql,
+		) {
+			if (/^(?:SELECT|WITH)\s/i.test(sql.trim())) {
+				if (sql.includes("jellyfin_native_watch_rows")) {
+					sqlReads.push("native");
+					if (scenario.endsWith("lookup failure")) throw new Error("Optional legacy read failed");
+				}
+				if (sql.includes("jellyfin_native_watch_scope_receipts")) sqlReads.push("scopes");
+			}
+			return originalPrepare.call(this, sql);
+		});
+		// An interactive transaction may expire after the last optional
+		// query returns. Losing the result must not repeat the expensive read.
+		const transactions = cold as unknown as {
+			$transaction: (...args: unknown[]) => Promise<unknown>;
+		};
+		const transaction = transactions.$transaction.bind(cold);
+		const lateFailure = scenario.endsWith("transaction failure")
+			? vi.spyOn(transactions, "$transaction").mockImplementation(async (...args) => {
+					const before = sqlReads.length;
+					const result = await transaction(...args);
+					if (sqlReads.slice(before).includes("native"))
+						throw new Error("Optional legacy snapshot expired");
+					return result;
+				})
+			: null;
+		const display = await readOwnedJellyfinLibraryAndEpisodeDisplaySources({
+			prisma: cold,
+			userId: "user-1",
+			instances,
+			showTmdbIds: [42, 43],
+			now,
+		}).finally(() => {
+			lateFailure?.mockRestore();
+			spy.mockRestore();
+		});
+		if (scenario.startsWith("new") || scenario === "legacy changed version")
+			expect(sqlReads).toEqual([]);
+		if (scenario === "legacy inexact" || scenario === "legacy over budget")
+			expect(sqlReads).toEqual(["scopes"]);
+		if (scenario.endsWith("failure")) expect.soft(sqlReads).toEqual(["scopes", "native"]);
+		if (scenario.startsWith("legacy second page"))
+			expect(sqlReads).toEqual(["scopes", "native", "native"]);
+		const { progress } = projectJellyfinSeriesProgress(instances, display.episodes, [42, 43]);
+		expect(progress[43]).toMatchObject(
+			repeat ? { watched: 1 } : { status: "mapped", watched: 1, total: 1, percent: 100 },
+		);
+		expect(progress[42]).toMatchObject(
+			keepsRatio
+				? {
+						status: previous ? "mapped-last-known" : "mapped",
+						watched: 1,
+						total: 2,
+						percent: 50,
+						observedAt: observedAt.toISOString(),
+						...(previous && { currentWatchedLowerBound: 1 }),
+					}
+				: {
+						status: "partial",
+						watched: 1,
+						total: null,
+						percent: null,
+						watchedSemantics: "lower-bound",
+					},
+		);
+		await expect(
+			readOwnedJellyfinObservation({
+				prisma: cold,
+				userId: "user-1",
+				instanceId: instance.id,
+				cacheType: "jellyfin_episode",
+				mode: "mutation",
+				now,
+			}),
+		).resolves.toMatchObject({ available: false, mutationAvailable: false });
+	});
 
 	it.each(["clean", "two-editions", "changed-coordinate"] as const)(
 		"verifies the entire two-library episode publication on a cold read (%s)",

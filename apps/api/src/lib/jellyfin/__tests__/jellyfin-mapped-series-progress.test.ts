@@ -158,6 +158,47 @@ describe("deriveJellyfinMappedSeriesProgress", () => {
 		]);
 	});
 
+	it.each(["before", "after", "collect only", "verify only"] as const)(
+		"withholds a mapped negative contradicted by another library's play (%s)",
+		(order) => {
+			const played = { ...a2, played: true };
+			const local = scope([a1, a2, b1]);
+			const other = {
+				...scope(
+					order === "verify only" ? [] : [played],
+					order === "collect only" ? [] : [played],
+					"user-b",
+					"library-c",
+				),
+				complete: order === "before" || order === "after",
+			};
+			const result = deriveJellyfinMappedSeriesProgress({
+				bindings: [bindingA, bindingB],
+				scopes: order === "before" ? [other, local] : [local, other],
+			});
+
+			expect([...result]).toEqual([[202, [{ seasonNumber: 1, episodeNumber: 1, watched: true }]]]);
+		},
+	);
+
+	it("keeps the bound edition's progress and ORs plays only within its library", () => {
+		const otherEdition = { ...a2, jellyfinId: "different", played: true };
+		const other = scope([otherEdition, a2], [a2, otherEdition], "user-b", "library-c");
+		const local = scope([a1, a2]);
+		expect(
+			deriveJellyfinMappedSeriesProgress({ bindings: [bindingA], scopes: [local, other] }).get(101),
+		).toEqual(aCoordinates);
+		const played = { ...a2, played: true };
+		const otherPlay = scope([played], [played], "user-b", "library-c");
+		const verifiedLocal = scope([played], [played], "user-c");
+		expect(
+			deriveJellyfinMappedSeriesProgress({
+				bindings: [bindingA],
+				scopes: [local, otherPlay, verifiedLocal],
+			}).get(101),
+		).toEqual(aCoordinates.map((row) => ({ ...row, watched: true })));
+	});
+
 	it("rejects distinct native episode IDs at the same canonical coordinate across users", () => {
 		const otherCopy = { ...b1, jellyfinId: "other-b1" };
 		const result = deriveJellyfinMappedSeriesProgress({
