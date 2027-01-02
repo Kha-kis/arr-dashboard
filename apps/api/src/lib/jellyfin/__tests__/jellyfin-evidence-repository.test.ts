@@ -1,6 +1,7 @@
 import { setImmediate as turn } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServiceInstance } from "../../prisma.js";
+import { readCompleteInlineEpisodes } from "../jellyfin-episode-inline-evidence.js";
 import { fingerprintJellyfinEpisodeParentDependency } from "../jellyfin-episode-parent-dependency.js";
 import type {
 	CacheStatus,
@@ -2217,13 +2218,13 @@ describe("V3 catalog-compatible episode reader", () => {
 		}
 		return encodeJellyfinLibraryGenerationMetadata(metadata);
 	}
-	function v3Metadata() {
+	function v3Metadata(published = episodes) {
 		const original = parentMetadata(originalRows);
 		return JSON.stringify({
 			...JSON.parse(
 				v2PositiveOnlyEpisodeMetadata(
 					makeInstance(),
-					episodes,
+					published,
 					"original-parent",
 					fingerprintJellyfinLibraryGenerationMetadata(JSON.parse(original)),
 				),
@@ -2271,6 +2272,99 @@ describe("V3 catalog-compatible episode reader", () => {
 			now,
 		});
 	}
+	it("reads all 100001 surviving V3 positives for display only and rechecks the publication", {
+		timeout: 30_000,
+	}, async () => {
+		const rows = Array.from({ length: 100_001 }, (_, i) =>
+			episodeRow({
+				id: String(i).padStart(6, "0"),
+				jellyfinId: `item-${i}`,
+				seasonNumber: Math.floor(i / 1000) + 1,
+				episodeNumber: (i % 1000) + 1,
+			}),
+		);
+		const published = status("jellyfin_episode", v3Metadata(rows), rows.length);
+		const parent = status("jellyfin", parentMetadata(originalRows), 1);
+		const pages = Array.from({ length: Math.ceil(rows.length / 500) }, (_, i) =>
+			rows.slice(i * 500, (i + 1) * 500),
+		);
+		const fixture = makePrisma({
+			rows: originalRows,
+			episodePages: pages,
+			statuses: { jellyfin: parent, jellyfin_episode: published },
+		});
+		let page = 0;
+		const query = vi.fn(async () =>
+			page++ === 0
+				? [{ found: rows.length, ends: pages.map((items) => items.at(-1)) }]
+				: [{ payload: JSON.stringify(pages[page - 2]) }],
+		);
+		const reader = vi.fn((instanceId: string, userId: string, count: number, mutation: boolean) =>
+			readCompleteInlineEpisodes(
+				{ $queryRaw: query } as never,
+				instanceId,
+				userId,
+				count,
+				mutation,
+			),
+		);
+		fixture.tx.readInlineEpisodes = reader;
+		const input = {
+			prisma: fixture.prisma,
+			userId: "user-1",
+			instanceId: "jellyfin-1",
+			cacheType: "jellyfin_episode" as const,
+			now,
+		};
+		const display = await readOwnedJellyfinObservation({ ...input, mode: "display" });
+		expect(display?.available).toBe(true);
+		expect(display?.providerStatus).toMatchObject({
+			evidence: "positive-only",
+			availability: "partial",
+		});
+		expect(display?.mutationAvailable).toBe(false);
+		expect(display?.authority).toBeNull();
+		expect(display?.rows).toHaveLength(rows.length);
+		expect(display?.rows.at(-1)).toEqual(rows.at(-1));
+		expect(reader).toHaveBeenCalledWith(input.instanceId, input.userId, rows.length, false);
+		expect(query).toHaveBeenCalledTimes(pages.length + 1);
+		expect(fixture.jellyfinEpisodeCache.findMany).not.toHaveBeenCalled();
+		expect(fixture.prisma.$transaction).toHaveBeenCalledTimes(2);
+
+		const mutation = await readOwnedJellyfinObservation({ ...input, mode: "mutation" });
+		expect(mutation).toMatchObject({
+			available: false,
+			rows: [],
+			mutationAvailable: false,
+			authority: null,
+		});
+		expect(reader).toHaveBeenCalledTimes(1);
+
+		// Reuse the full scan to isolate the two checks after materialization.
+		const scan = await reader.mock.results[0]!.value;
+		const statuses = { jellyfin: parent, jellyfin_episode: published };
+		const changed = makePrisma({ rows: originalRows, statuses });
+		changed.tx.readInlineEpisodes = async () => scan;
+		let transactions = 0;
+		changed.prisma.$transaction = async (read) => {
+			transactions++;
+			const result = await read(changed.tx);
+			statuses.jellyfin_episode = { ...published, generationId: "newer" };
+			return result;
+		};
+		const stale = await readOwnedJellyfinObservation({
+			...input,
+			prisma: changed.prisma,
+			mode: "display",
+		});
+		expect(transactions).toBe(2);
+		expect(stale).toMatchObject({ available: false, rows: [], authority: null });
+
+		fixture.tx.readInlineEpisodes = async () => ({ ...scan, contentFingerprint: "0".repeat(64) });
+		const corrupt = await readOwnedJellyfinObservation({ ...input, mode: "display" });
+		expect(corrupt).toMatchObject({ available: false, rows: [], authority: null });
+	});
+
 	it("retains original positive observations across an unrelated catalog addition", async () => {
 		const rows = [
 			...originalRows,

@@ -193,22 +193,27 @@ function generation(scope: Provenance) {
 	};
 }
 
-export async function writePostgresEpisodes(tx: Tx, scope: Provenance, rows: readonly Episode[]) {
+export function createPostgresEpisodeProjector(scope: Provenance) {
 	const provenance = generation(scope);
+	return (row: Episode, id: string) => ({
+		id,
+		...provenance,
+		showTmdbId: integer(row.showTmdbId),
+		seasonNumber: integer(row.seasonNumber),
+		episodeNumber: integer(row.episodeNumber),
+		jellyfinId: row.jellyfinId,
+		title: row.title,
+		watched: flag(row.watched),
+		watchedByUsers: row.watchedByUsers,
+		lastWatchedAt: row.lastWatchedAt === null ? null : timestamp(row.lastWatchedAt),
+	});
+}
+
+export async function writePostgresEpisodes(tx: Tx, scope: Provenance, rows: readonly Episode[]) {
+	const project = createPostgresEpisodeProjector(scope);
 	await packets(
 		rows,
-		(row) => ({
-			id: randomUUID(),
-			...provenance,
-			showTmdbId: integer(row.showTmdbId),
-			seasonNumber: integer(row.seasonNumber),
-			episodeNumber: integer(row.episodeNumber),
-			jellyfinId: row.jellyfinId,
-			title: row.title,
-			watched: flag(row.watched),
-			watchedByUsers: row.watchedByUsers,
-			lastWatchedAt: row.lastWatchedAt === null ? null : timestamp(row.lastWatchedAt),
-		}),
+		(row) => project(row, randomUUID()),
 		(payload) =>
 			tx.$executeRaw(Prisma.sql`
  INSERT INTO "jellyfin_episode_cache" ("id","instanceId","showTmdbId","seasonNumber","episodeNumber","jellyfinId","title","watched","watchedByUsers","lastWatchedAt","connectionGeneration","identityGeneration")

@@ -39,6 +39,10 @@ import {
 } from "./jellyfin-episode-catalog-provenance.js";
 import type { JellyfinEpisodeEvidenceConflict } from "./jellyfin-episode-finalizer-worker-transport.js";
 import {
+	fitsInlineEpisodeReadBudget,
+	inlineEpisodeReaderFor,
+} from "./jellyfin-episode-inline-evidence.js";
+import {
 	fingerprintJellyfinEpisodeParentDependency,
 	JELLYFIN_EPISODE_PARENT_KEY_PREFIX,
 	jellyfinEpisodeParentGenerationKey,
@@ -55,6 +59,7 @@ import {
 	type JellyfinEpisodeReplayState,
 	parseJellyfinEpisodeScope as parseScope,
 } from "./jellyfin-episode-replay-state.js";
+import { JELLYFIN_EVIDENCE_MAX_ROWS } from "./jellyfin-evidence-repository.js";
 import {
 	decodeJellyfinEpisodeGenerationMetadata,
 	decodeJellyfinLibraryGenerationMetadata,
@@ -1800,6 +1805,7 @@ async function evaluateJellyfinEpisodeRun(
 		// An unavailable mapping in either pass/user cannot corroborate a positive
 		// observation for that identity. Other independently verified IDs remain usable.
 		const excludedIds = new Set<string>();
+		const conflictingPlayIds = new Set<string>();
 		const exclusionsByUnit = new Map<string, Set<string>>();
 		const repeatsByUnit = new Map<
 			string,
@@ -1808,6 +1814,9 @@ async function evaluateJellyfinEpisodeRun(
 		for (const row of exclusions) {
 			const repeated = parseRepeatedEpisode(row.reason);
 			if (repeated) {
+				// Both passes stage only the first copy. A conflicting repeat
+				// proves at least one play even if that copy was unwatched.
+				if (repeated.conflicts) conflictingPlayIds.add(row.jellyfinId);
 				const repeats = repeatsByUnit.get(row.unitId) ?? new Map();
 				repeats.set(row.jellyfinId, repeated);
 				repeatsByUnit.set(row.unitId, repeats);
@@ -1980,6 +1989,10 @@ async function evaluateJellyfinEpisodeRun(
 			: collect;
 		const itemIds = new Map<string, string>();
 		const coordinates = new Map<string, string>();
+		const positiveItemByNativeCoordinate = new Map<string, string>();
+		const ambiguousPositiveCoordinates = new Set<string>();
+		const ambiguousPositiveSeriesIds = new Set<string>();
+		const duplicateCoordinateUnitIds = new Set<string>();
 		const sourceCoordinateByItemId = new Map<string, { coordinate: string; unitId: string }>();
 		if (isV3Run) {
 			const positiveItemIds = new Set(positivePublicationCandidates.map((row) => row.jellyfinId));
@@ -2008,22 +2021,35 @@ async function evaluateJellyfinEpisodeRun(
 			const pause = checkpoint?.();
 			if (pause) await pause;
 			const key = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
-			const coordinate = `${row.userKeyDigest}\u0000${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
-			const priorUnitId = itemIds.get(key) ?? coordinates.get(coordinate);
-			if (priorUnitId)
-				return await rejectReplay([priorUnitId, row.unitId], "duplicate-publication-candidate");
-			if (!isV3Run) {
-				const sourceCoordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
+			const priorItemUnitId = itemIds.get(key);
+			if (priorItemUnitId)
+				return await rejectReplay([priorItemUnitId, row.unitId], "duplicate-publication-candidate");
+			const nativeCoordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
+			if (isV3Run) {
+				// Distinct watched editions collide across all users and libraries.
+				// Repeated observations of the same ID by different users are safe.
+				const priorId = positiveItemByNativeCoordinate.get(nativeCoordinate);
+				if (priorId === undefined)
+					positiveItemByNativeCoordinate.set(nativeCoordinate, row.jellyfinId);
+				else if (priorId !== row.jellyfinId) ambiguousPositiveCoordinates.add(nativeCoordinate);
+			} else {
+				const coordinate = `${row.userKeyDigest}\u0000${nativeCoordinate}`;
+				const priorCoordinateUnitId = coordinates.get(coordinate);
+				if (priorCoordinateUnitId)
+					return await rejectReplay(
+						[priorCoordinateUnitId, row.unitId],
+						"duplicate-publication-candidate",
+					);
+				coordinates.set(coordinate, row.unitId);
 				const prior = sourceCoordinateByItemId.get(row.jellyfinId);
-				if (prior && prior.coordinate !== sourceCoordinate)
+				if (prior && prior.coordinate !== nativeCoordinate)
 					return await invalidate("source-identity-conflict");
 				sourceCoordinateByItemId.set(row.jellyfinId, {
-					coordinate: sourceCoordinate,
+					coordinate: nativeCoordinate,
 					unitId: row.unitId,
 				});
 			}
 			itemIds.set(key, row.unitId);
-			coordinates.set(coordinate, row.unitId);
 		}
 		if (checkpoint) await checkpoint(true);
 		if (
@@ -2087,6 +2113,7 @@ async function evaluateJellyfinEpisodeRun(
 		let exactV3Mapping = true;
 		const exactCanonicalCoordinates = new Set<string>();
 		const canonicalByNativeId = new Map<string, string>();
+		const nativeIdByCanonicalCoordinate = new Map<string, string>();
 		if (exactV3Identity) {
 			for (const row of collect) {
 				const pause = checkpoint?.();
@@ -2108,6 +2135,12 @@ async function evaluateJellyfinEpisodeRun(
 					break;
 				}
 				canonicalByNativeId.set(row.jellyfinId, nativeCanonicalIdentity);
+				const priorNativeId = nativeIdByCanonicalCoordinate.get(nativeCanonicalIdentity);
+				if (priorNativeId !== undefined && priorNativeId !== row.jellyfinId) {
+					exactV3Mapping = false;
+					break;
+				}
+				nativeIdByCanonicalCoordinate.set(nativeCanonicalIdentity, row.jellyfinId);
 				const coordinate = `${row.userKeyDigest}\u0000${showTmdbId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				if (exactCanonicalCoordinates.has(coordinate)) {
 					exactV3Mapping = false;
@@ -2139,6 +2172,7 @@ async function evaluateJellyfinEpisodeRun(
 			});
 		if (checkpoint) await checkpoint(true);
 		const exactV3Passes =
+			ambiguousPositiveCoordinates.size === 0 &&
 			exactV3Cardinality &&
 			exactV3Mapping &&
 			(await hasV3ExactNativeIdentityConsistency([...collect, ...verify], checkpoint)) &&
@@ -2171,6 +2205,22 @@ async function evaluateJellyfinEpisodeRun(
 		for (const row of publicationCandidates) {
 			const pause = checkpoint?.();
 			if (pause) await pause;
+			if (
+				!exactV3Publication &&
+				isV3Run &&
+				ambiguousPositiveCoordinates.size > 0 &&
+				ambiguousPositiveCoordinates.has(
+					`${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`,
+				)
+			) {
+				// A collision in a different library still contradicts this series'
+				// denominator, even if only an unplayed edition has a catalog binding.
+				ambiguousPositiveSeriesIds.add(row.seriesId);
+				// Collect every participant after discovering all collisions. A
+				// selected replay may repeat the first ID rather than introduce it.
+				duplicateCoordinateUnitIds.add(row.unitId);
+				continue;
+			}
 			const showTmdbId = mapped.get(
 				isV3Run
 					? `${scopesByUnitId.get(row.unitId)?.libraryId ?? ""}\u0000${row.seriesId}`
@@ -2230,6 +2280,30 @@ async function evaluateJellyfinEpisodeRun(
 			publishedRows.push({ ...row, watchedByUsers: JSON.stringify([...row.names].sort()) });
 			publishedCoordinates.add(`${row.showTmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`);
 		}
+		if (ambiguousPositiveCoordinates.size > 0) {
+			// Never replace a readable generation with a partial inline set that
+			// exceeds both available readers. Prepared V4 has separate storage.
+			const needsLargeReader =
+				mode === "publish" && publishedRows.length > JELLYFIN_EVIDENCE_MAX_ROWS;
+			const readable =
+				!needsLargeReader ||
+				(checkpoint &&
+					inlineEpisodeReaderFor(tx) &&
+					(await fitsInlineEpisodeReadBudget(
+						{
+							instanceId: instance.id,
+							connectionGeneration: run.connectionGeneration,
+							identityGeneration: run.identityGeneration,
+						},
+						publishedRows,
+						checkpoint,
+					)));
+			if (publishedRows.length === 0 || !readable)
+				return await rejectReplay(
+					[...duplicateCoordinateUnitIds],
+					"duplicate-publication-candidate",
+				);
+		}
 		if (checkpoint) await checkpoint(true);
 		const hasMissingMappings = [...coverageByUnit.values()].some(
 			(coverage) => coverage.missingMappings > 0,
@@ -2250,7 +2324,14 @@ async function evaluateJellyfinEpisodeRun(
 				for (const row of stagesByUnit.get(unit.id) ?? []) {
 					const pause = checkpoint?.();
 					if (pause) await pause;
-					if (excludedIds.has(row.jellyfinId)) continue;
+					if (
+						excludedIds.has(row.jellyfinId) ||
+						(ambiguousPositiveCoordinates.size > 0 &&
+							ambiguousPositiveCoordinates.has(
+								`${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`,
+							))
+					)
+						continue;
 					const tmdbId = mapped.get(
 						`${scopesByUnitId.get(unit.id)?.libraryId ?? ""}\0${row.seriesId}`,
 					);
@@ -2541,8 +2622,9 @@ async function evaluateJellyfinEpisodeRun(
 						bindings: retainCurrentJellyfinMappedSeriesBindings(
 							originalCatalog.bindings,
 							currentCatalog.bindings,
-						),
+						).filter(({ seriesId }) => !ambiguousPositiveSeriesIds.has(seriesId)),
 						scopes: mappedScopes,
+						conflictingPlayIds,
 					})
 				: undefined;
 		const nativeProjectionFinishedAt = performance.now();

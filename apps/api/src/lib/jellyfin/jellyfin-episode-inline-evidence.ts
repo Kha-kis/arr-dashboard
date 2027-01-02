@@ -6,7 +6,10 @@ import {
 } from "./jellyfin-display-work.js";
 import type { JellyfinEpisodeRow } from "./jellyfin-evidence-repository.js";
 import { projectJellyfinEpisodeRow } from "./jellyfin-generation-metadata.js";
-import { canUsePostgresPublication } from "./jellyfin-publication-postgres.js";
+import {
+	canUsePostgresPublication,
+	createPostgresEpisodeProjector,
+} from "./jellyfin-publication-postgres.js";
 
 const MAX_EPISODES = 300_000;
 const MAX_BYTES = 128 * 1024 * 1024;
@@ -19,6 +22,28 @@ const LONG_ESCAPES = Array.from({ length: 31 }, (_, i) => String.fromCharCode(i 
 	.join("");
 export class InlineEpisodeLimitError extends Error {}
 
+type InlineEpisodeScope = Parameters<typeof createPostgresEpisodeProjector>[0];
+
+/** Charge the same compact JSON as the reader, including the stored UUID,
+ * commas and brackets. Never materialize the whole publication as a string. */
+export async function fitsInlineEpisodeReadBudget(
+	scope: InlineEpisodeScope,
+	rows: readonly Omit<JellyfinEpisodeRow, "id" | keyof InlineEpisodeScope>[],
+	checkpoint: () => Promise<void> | undefined,
+) {
+	if (rows.length > MAX_EPISODES) return false;
+	const project = createPostgresEpisodeProjector(scope);
+	const uuid = "00000000-0000-0000-0000-000000000000";
+	let remaining = MAX_BYTES - rows.length - Math.ceil(rows.length / PAGE_SIZE);
+	for (const row of rows) {
+		remaining -= Buffer.byteLength(JSON.stringify(project(row, uuid)));
+		if (remaining < 0) return false;
+		const pause = checkpoint();
+		if (pause) await pause;
+	}
+	return true;
+}
+
 type Cursor = Pick<JellyfinEpisodeRow, "showTmdbId" | "seasonNumber" | "episodeNumber">;
 function compareCoordinate(a: Cursor, b: Cursor) {
 	return (
@@ -29,7 +54,8 @@ function compareCoordinate(a: Cursor, b: Cursor) {
 }
 
 /**
- * Only complete PostgreSQL inline generations use this scan. The unique
+ * Read the entire PostgreSQL inline publication, including display-only
+ * positives. Completeness of the upstream inventory is a separate check. The unique
  * per-instance integer coordinate index is also the canonical fingerprint
  * order. Never paginate mutable inline rows outside the caller's transaction.
  */

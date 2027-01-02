@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { evidenceFingerprint } from "../../evidence-fingerprint.js";
 import {
+	fitsInlineEpisodeReadBudget,
 	InlineEpisodeLimitError,
 	readCompleteInlineEpisodes,
 } from "../jellyfin-episode-inline-evidence.js";
@@ -31,6 +32,20 @@ function scan(pages: unknown[][], expected: number) {
 	return readCompleteInlineEpisodes({ $queryRaw: query } as never, "one", "owner", expected, true);
 }
 describe("bounded exact inline generation", () => {
+	it("checks the encoded display budget before replacing a readable inline publication", async () => {
+		const scope = { instanceId: "one", connectionGeneration: 1, identityGeneration: 1 };
+		const row = { ...item(1), title: '界"\n'.repeat(150) };
+		const check = () => undefined;
+		const rows = Array(100_001).fill(row);
+		expect(await fitsInlineEpisodeReadBudget(scope, rows, check)).toBe(true);
+		// The title fits as JS characters, but exceeds the cap in escaped UTF-8.
+		row.title = '界"\n'.repeat(180);
+		expect(await fitsInlineEpisodeReadBudget(scope, rows, check)).toBe(false);
+		expect(await fitsInlineEpisodeReadBudget(scope, Array(300_001).fill(item(1)), check)).toBe(
+			false,
+		);
+	});
+
 	it("conserves both fingerprints with tied coordinates across a page and mixed IDs", async () => {
 		const rows = page(0, 501);
 		const actual = await scan([rows.slice(0, 500), rows.slice(500)], 501);

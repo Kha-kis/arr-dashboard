@@ -25,9 +25,10 @@ function validCoordinate(value: unknown): value is number {
 function fingerprint(
 	context: JellyfinMappedProgressContext,
 	coordinates: readonly CoordinateTuple[],
+	version: 1 | 2,
 ) {
 	return evidenceFingerprint([
-		"jellyfin-mapped-progress-v1",
+		`jellyfin-mapped-progress-v${version}`,
 		context.instanceId,
 		context.generationId,
 		context.showTmdbId,
@@ -66,25 +67,34 @@ export function encodeJellyfinMappedProgressReceipt(
 		episodeNumber,
 		watched ? 1 : 0,
 	]);
-	return validTuples(tuples) ? JSON.stringify([1, fingerprint(context, tuples), tuples]) : null;
+	// V2 has checked both passes for contradicting plays across library scopes.
+	return validTuples(tuples) ? JSON.stringify([2, fingerprint(context, tuples, 2), tuples]) : null;
 }
 
 export function decodeJellyfinMappedProgressReceipt(
 	context: JellyfinMappedProgressContext,
 	json: string,
-): JellyfinSeriesProgressCoordinate[] | null {
+): { version: 1 | 2; coordinates: JellyfinSeriesProgressCoordinate[] } | null {
 	if (json.length > MAX_JELLYFIN_MAPPED_PROGRESS_JSON_LENGTH) return null;
 	try {
 		const payload: unknown = JSON.parse(json);
-		if (!Array.isArray(payload) || payload.length !== 3 || payload[0] !== 1) return null;
-		const [, digest, tuples] = payload;
-		if (!Array.isArray(tuples) || !validTuples(tuples) || digest !== fingerprint(context, tuples))
+		if (!Array.isArray(payload) || payload.length !== 3) return null;
+		const [version, digest, tuples] = payload;
+		if (
+			(version !== 1 && version !== 2) ||
+			!Array.isArray(tuples) ||
+			!validTuples(tuples) ||
+			digest !== fingerprint(context, tuples, version)
+		)
 			return null;
-		return tuples.map(([seasonNumber, episodeNumber, watched]) => ({
-			seasonNumber,
-			episodeNumber,
-			watched: watched === 1,
-		}));
+		return {
+			version,
+			coordinates: tuples.map(([seasonNumber, episodeNumber, watched]) => ({
+				seasonNumber,
+				episodeNumber,
+				watched: watched === 1,
+			})),
+		};
 	} catch {
 		return null;
 	}

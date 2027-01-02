@@ -27,6 +27,11 @@ import {
 	type JellyfinLibraryRowFingerprintInput,
 } from "./jellyfin-generation-metadata.js";
 import {
+	readLegacyMappedEvidence,
+	supportsMappedReceipt,
+	verifyLegacyMappedEvidence,
+} from "./jellyfin-legacy-mapped-progress.js";
+import {
 	decodeJellyfinMappedProgressReceipt,
 	jellyfinMappedProgressMatchesPositiveRows,
 	MAX_JELLYFIN_MAPPED_PROGRESS_COORDINATES,
@@ -166,7 +171,10 @@ async function readPreviousMappedProgress(
 		FROM bounded b JOIN "jellyfin_episode_generation_show_receipts" r ON r."id" = b."id"
 		WHERE b.bytes <= ${input.bytesRemaining}
 	`);
-	const coordinatesByShow = new Map<number, readonly EpisodeCoordinate[]>();
+	const proofs = new Map<
+		number,
+		NonNullable<ReturnType<typeof decodeJellyfinMappedProgressReceipt>>
+	>();
 	let rowsRemaining = input.rowsRemaining;
 	for (const receipt of receipts) {
 		if (receipt.rowCount < 0 || receipt.rowCount > rowsRemaining) continue;
@@ -192,7 +200,7 @@ async function readPreviousMappedProgress(
 			fingerprintJellyfinEpisodeRows(rows) !== receipt.contentFingerprint
 		)
 			continue;
-		const coordinates = decodeJellyfinMappedProgressReceipt(
+		const proof = decodeJellyfinMappedProgressReceipt(
 			{
 				instanceId: instance.id,
 				generationId: previousRunId,
@@ -204,11 +212,19 @@ async function readPreviousMappedProgress(
 			},
 			receipt.payload,
 		);
-		if (coordinates?.length && jellyfinMappedProgressMatchesPositiveRows(coordinates, rows)) {
-			coordinatesByShow.set(receipt.showTmdbId, coordinates);
+		if (
+			proof?.coordinates.length &&
+			jellyfinMappedProgressMatchesPositiveRows(proof.coordinates, rows)
+		) {
+			proofs.set(receipt.showTmdbId, proof);
 		}
 	}
-	return { catalog, observedAt: observedAt.toISOString(), coordinatesByShow };
+	return {
+		catalog,
+		observedAt: observedAt.toISOString(),
+		proofs,
+		receipts: receipts.filter((r) => proofs.has(r.showTmdbId)),
+	};
 }
 
 function unavailable(
@@ -272,6 +288,9 @@ async function readGenerationScopedDisplay(
 		requested.some((id) => !Number.isSafeInteger(id) || id <= 0)
 	)
 		throw new Error("Invalid Jellyfin episode display scope");
+	// Limit optional evidence across both generations and the whole read,
+	// including an expiry between the last query and transaction completion.
+	const legacyBudget = { rows: MAX_SCOPED_EPISODE_ROWS, started: false };
 	async function readSnapshot(tx: Prisma.TransactionClient) {
 		const instance = await tx.serviceInstance.findFirst({
 			where: { id: input.instanceId, userId: input.userId, service: { in: ["JELLYFIN", "EMBY"] } },
@@ -344,8 +363,10 @@ async function readGenerationScopedDisplay(
 				activeRunId: true,
 				activeCacheGenerationId: true,
 				activeObservedAt: true,
+				activeExpectedScopeCount: true,
 				previousRunId: true,
 				previousObservedAt: true,
+				previousExpectedScopeCount: true,
 				connectionGeneration: true,
 				identityGeneration: true,
 			},
@@ -562,6 +583,32 @@ async function readGenerationScopedDisplay(
 			tx as unknown as TransactionReader,
 			{ userId: input.userId, instanceId: instance.id, now, maxAgeMs },
 		);
+		let legacy = null;
+		let previousLegacy = null;
+		if (!legacyBudget.started && pointer && metadata.catalogProvenance && readMappedProgress) {
+			legacy = await readLegacyMappedEvidence(tx, {
+				instance,
+				userId: input.userId,
+				runId: status.generationId,
+				observedAt: status.lastRefreshedAt,
+				catalog: metadata.catalogProvenance,
+				expectedScopeCount: pointer.activeExpectedScopeCount,
+				receipts: mappedReceipts,
+				budget: legacyBudget,
+			});
+			if (previousMapped && previousId && previousTime) {
+				previousLegacy = await readLegacyMappedEvidence(tx, {
+					instance,
+					userId: input.userId,
+					runId: previousId,
+					observedAt: previousTime,
+					catalog: previousMapped.catalog,
+					expectedScopeCount: pointer.previousExpectedScopeCount,
+					receipts: previousMapped.receipts,
+					budget: legacyBudget,
+				});
+			}
+		}
 		return {
 			instance,
 			service,
@@ -575,11 +622,20 @@ async function readGenerationScopedDisplay(
 			rows,
 			receiptedShows,
 			mappedReceipts,
+			legacy,
+			previousLegacy,
 			previousMapped,
 			incompleteRequestedScope,
 		};
 	}
-	const snapshot = await input.prisma.$transaction(readSnapshot, transactionOptions);
+	const snapshot = await input.prisma
+		.$transaction(readSnapshot, transactionOptions)
+		.catch((error: unknown) => {
+			if (!legacyBudget.started) throw error;
+			// Discard the failed transaction. Recheck ownership, parent and publication
+			// in one fresh read without the optional V1 evidence or any prior rows.
+			return input.prisma.$transaction(readSnapshot, transactionOptions);
+		});
 	if (!snapshot || "available" in snapshot) return { library: undefined, episodes: snapshot };
 	const {
 		instance,
@@ -594,6 +650,8 @@ async function readGenerationScopedDisplay(
 		rows,
 		receiptedShows,
 		mappedReceipts,
+		legacy,
+		previousLegacy,
 		previousMapped,
 		incompleteRequestedScope,
 	} = snapshot;
@@ -698,7 +756,7 @@ async function readGenerationScopedDisplay(
 		}
 	}
 	const currentBindings =
-		mappedReceipts.length || previousMapped?.coordinatesByShow.size
+		mappedReceipts.length || previousMapped?.proofs.size
 			? parent.rows.flatMap((row) =>
 					row.mediaType === "series" && row.jellyfinId
 						? [{ libraryId: row.libraryId, seriesId: row.jellyfinId, tmdbId: row.tmdbId }]
@@ -720,10 +778,11 @@ async function readGenerationScopedDisplay(
 				currentBindings,
 			).map(({ tmdbId }) => tmdbId),
 		);
+		const legacyProof = await verifyLegacyMappedEvidence(legacy);
 		let remainingCoordinates = MAX_JELLYFIN_MAPPED_PROGRESS_COORDINATES;
 		for (const receipt of mappedReceipts) {
 			if (!eligibleMappedIds.has(receipt.showTmdbId)) continue;
-			const coordinates = decodeJellyfinMappedProgressReceipt(
+			const proof = decodeJellyfinMappedProgressReceipt(
 				{
 					instanceId: instance.id,
 					generationId: status.generationId,
@@ -736,18 +795,19 @@ async function readGenerationScopedDisplay(
 				receipt.payload,
 			);
 			if (
-				!coordinates ||
-				coordinates.length > remainingCoordinates ||
-				!jellyfinMappedProgressMatchesPositiveRows(coordinates, receipt.rows)
+				!proof ||
+				proof.coordinates.length > remainingCoordinates ||
+				!jellyfinMappedProgressMatchesPositiveRows(proof.coordinates, receipt.rows) ||
+				!supportsMappedReceipt(legacyProof, receipt.showTmdbId, proof)
 			)
 				continue;
-			remainingCoordinates -= coordinates.length;
-			coordinatesByShow.set(receipt.showTmdbId, coordinates);
+			remainingCoordinates -= proof.coordinates.length;
+			coordinatesByShow.set(receipt.showTmdbId, proof.coordinates);
 		}
 	}
 	const previousCoordinates = new Map<number, readonly EpisodeCoordinate[]>();
 	if (
-		previousMapped?.coordinatesByShow.size &&
+		previousMapped?.proofs.size &&
 		parentFresh &&
 		catalogCompatible &&
 		currentScopes &&
@@ -767,11 +827,14 @@ async function readGenerationScopedDisplay(
 				currentBindings,
 			).map(({ tmdbId }) => tmdbId),
 		);
-		for (const [id, coordinates] of previousMapped.coordinatesByShow) {
+		const previousProof = await verifyLegacyMappedEvidence(previousLegacy);
+		for (const [id, proof] of previousMapped.proofs) {
+			const { coordinates } = proof;
 			if (
 				!eligiblePreviousIds.has(id) ||
 				coordinatesByShow.has(id) ||
-				coordinates.length > remaining
+				coordinates.length > remaining ||
+				!supportsMappedReceipt(previousProof, id, proof)
 			)
 				continue;
 			previousCoordinates.set(id, coordinates);
