@@ -7699,6 +7699,871 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 		60_000,
 	);
 
+	it.each(["inline", "prepared"] as const)(
+		"withholds duplicate distinct-ID watched coordinates in V3 %s publication while publishing unaffected positive episodes",
+		async (path) => {
+			const prisma = await database();
+			const seed = await completeFinalizerFixture(prisma);
+			const { id: _parentRowId, ...parentRow } = await prisma.jellyfinCache.findFirstOrThrow({
+				where: { instanceId: "jellyfin-1", tmdbId: 42 },
+			});
+			await prisma.jellyfinCache.create({
+				data: { ...parentRow, tmdbId: 43, jellyfinId: "series-2", title: "Unaffected Series" },
+			});
+			await rewriteAuthoritativeParent(prisma);
+			await prisma.serviceInstance.update({
+				where: { id: "jellyfin-1" },
+				data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+			});
+			const scopes = [
+				{ userId: "user-1", userName: "Alice", libraryId: "library-1" },
+				{ userId: "user-2", userName: "Bob", libraryId: "library-1" },
+			];
+			const watchedAt = new Date("2026-09-07T00:00:00.000Z");
+			const { run } = await replaceRunWithScopes(prisma, seed.attempt, scopes, {
+				"user-1:library-1": [
+					{
+						jellyfinId: "episode-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "episode-1-dup",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "episode-2",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 2,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "series2-ep1",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: false,
+						lastPlayedAt: null,
+					},
+					{
+						jellyfinId: "series2-ep2",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 2,
+						played: false,
+						lastPlayedAt: null,
+					},
+				],
+				"user-2:library-1": [
+					{
+						jellyfinId: "episode-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "episode-1-dup",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: false,
+						lastPlayedAt: null,
+					},
+					{
+						jellyfinId: "episode-2",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 2,
+						played: false,
+						lastPlayedAt: null,
+					},
+					{
+						jellyfinId: "series2-ep1",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "series2-ep2",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 2,
+						played: false,
+						lastPlayedAt: null,
+					},
+				],
+			});
+			await bindV3Fixture(prisma, run.id, { episodeScopes: scopes });
+			const input = {
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: run.id,
+				scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			};
+			if (path === "prepared") {
+				const prepared = await prepareJellyfinEpisodeRun(input);
+				expect(prepared.kind).toBe("ready");
+				if (prepared.kind !== "ready") throw new Error("Expected ready V4 positive-only run");
+				expect(prepared.publishedRows).toEqual([
+					expect.objectContaining({
+						showTmdbId: 42,
+						seasonNumber: 1,
+						episodeNumber: 2,
+						jellyfinId: "episode-2",
+						watched: true,
+						watchedByUsers: '["Alice"]',
+					}),
+					expect.objectContaining({
+						showTmdbId: 43,
+						seasonNumber: 1,
+						episodeNumber: 1,
+						jellyfinId: "series2-ep1",
+						watched: true,
+						watchedByUsers: '["Bob"]',
+					}),
+				]);
+				// Colliding series-1 is withheld from series progress; unaffected series-2 retains verified progress.
+				expect(prepared.mappedSeriesProgress?.has(42)).toBe(false);
+				expect(prepared.mappedSeriesProgress?.get(43)).toEqual([
+					{ seasonNumber: 1, episodeNumber: 1, watched: true },
+					{ seasonNumber: 1, episodeNumber: 2, watched: false },
+				]);
+				expect(prepared.nativePublication?.candidates).toHaveLength(10);
+				const staged = await stagePreparedCommit(prisma, input, prepared);
+				await prepareNativeWatchGeneration(prisma, {
+					...staged.nativePublication!,
+					userId: input.userId,
+					preparationToken: staged.episodePreparationToken,
+				});
+				await expect(
+					prisma.$transaction((tx) =>
+						commitPreparedJellyfinEpisodeRun(
+							tx,
+							{ ...input, testHooks: { commitClock: () => input.now } },
+							staged,
+						),
+					),
+				).resolves.toEqual({ published: true, itemCount: 2 });
+			} else {
+				await expect(finalizeJellyfinEpisodeRun(input)).resolves.toEqual({
+					published: true,
+					itemCount: 2,
+				});
+			}
+
+			const publishedCacheRows =
+				path === "prepared"
+					? await prisma.jellyfinEpisodeGenerationRow.findMany({
+							where: { instanceId: "jellyfin-1", generationId: run.id },
+							orderBy: [{ showTmdbId: "asc" }, { seasonNumber: "asc" }, { episodeNumber: "asc" }],
+						})
+					: await prisma.jellyfinEpisodeCache.findMany({
+							where: { instanceId: "jellyfin-1" },
+							orderBy: [{ showTmdbId: "asc" }, { seasonNumber: "asc" }, { episodeNumber: "asc" }],
+						});
+			expect(publishedCacheRows).toHaveLength(2);
+			expect(
+				publishedCacheRows.map((row) => ({
+					showTmdbId: row.showTmdbId,
+					seasonNumber: row.seasonNumber,
+					episodeNumber: row.episodeNumber,
+					jellyfinId: row.jellyfinId,
+					watched: row.watched,
+					watchedByUsers: row.watchedByUsers,
+				})),
+			).toEqual([
+				{
+					showTmdbId: 42,
+					seasonNumber: 1,
+					episodeNumber: 2,
+					jellyfinId: "episode-2",
+					watched: true,
+					watchedByUsers: '["Alice"]',
+				},
+				{
+					showTmdbId: 43,
+					seasonNumber: 1,
+					episodeNumber: 1,
+					jellyfinId: "series2-ep1",
+					watched: true,
+					watchedByUsers: '["Bob"]',
+				},
+			]);
+
+			const status = await prisma.cacheRefreshStatus.findUniqueOrThrow({
+				where: {
+					instanceId_cacheType: { instanceId: "jellyfin-1", cacheType: "jellyfin_episode" },
+				},
+			});
+			const decoded = decodeJellyfinEpisodeGenerationMetadata(status.generationMetadata);
+			expect(decoded.ok).toBe(true);
+			if (!decoded.ok) throw new Error("Expected valid episode generation metadata");
+			expect(decoded.metadata).toMatchObject({
+				version: path === "prepared" ? 4 : 3,
+				publicationLevel: "positive-only",
+				completeness: "partial",
+				itemCount: 2,
+			});
+			// Every unit's canonicalEntities excludes the withheld colliding coordinate (series-1 S01E01).
+			for (const unit of decoded.metadata.coverageReceipt.units) {
+				expect(unit).toMatchObject({
+					rawObserved: 5,
+					sourceBindings: 5,
+					canonicalEntities: 2,
+				});
+			}
+			expect(evaluateProviderCoverageReceipt(decoded.metadata.coverageReceipt)).toMatchObject({
+				valid: true,
+				complete: false,
+				evidence: "positive-only",
+				publishedCanonicalEntities: 2,
+			});
+			expect(
+				evaluateProviderDomainCoverageMap(decoded.metadata.coverageReceipt).get(
+					"episode-inventory",
+				),
+			).toMatchObject({
+				availability: "current",
+				evidence: "positive-only",
+				valueSemantics: "lower-bound",
+			});
+
+			// Positive-only episode cache must remain strictly display-only and never grant mutation authority.
+			await expect(
+				readOwnedJellyfinObservation({
+					prisma,
+					userId: "user-1",
+					instanceId: "jellyfin-1",
+					cacheType: "jellyfin_episode",
+					mode: "mutation",
+					now: seed.attempt.attemptedAt,
+				}),
+			).resolves.toMatchObject({ available: false, mutationAvailable: false });
+			if (path === "prepared") {
+				const display = await readOwnedJellyfinEpisodeDisplaySources({
+					prisma,
+					userId: "user-1",
+					instances: [{ id: "jellyfin-1", label: "Synthetic", service: "JELLYFIN" }],
+					showTmdbIds: [42, 43],
+					now: seed.attempt.attemptedAt,
+					includeSeriesProgressProof: true,
+				});
+				expect(display.sources[0]?.rows).toEqual([
+					expect.objectContaining({ showTmdbId: 42, seasonNumber: 1, episodeNumber: 2 }),
+					expect.objectContaining({ showTmdbId: 43, seasonNumber: 1, episodeNumber: 1 }),
+				]);
+				const progress = projectJellyfinSeriesProgress(
+					[{ id: "jellyfin-1", label: "Synthetic", service: "JELLYFIN" }],
+					display,
+					[42, 43],
+				).progress;
+				expect(progress[42]).toMatchObject({
+					status: "partial",
+					total: null,
+					watched: 1,
+					percent: null,
+					watchedSemantics: "lower-bound",
+				});
+				expect(progress[43]).toMatchObject({
+					status: "mapped",
+					total: 2,
+					watched: 1,
+					percent: 50,
+					watchedSemantics: "matched",
+				});
+			} else {
+				await expect(
+					readOwnedJellyfinObservation({
+						prisma,
+						userId: "user-1",
+						instanceId: "jellyfin-1",
+						cacheType: "jellyfin_episode",
+						mode: "display",
+						now: seed.attempt.attemptedAt,
+					}),
+				).resolves.toMatchObject({
+					available: true,
+					mutationAvailable: false,
+					rows: [
+						expect.objectContaining({ showTmdbId: 42, seasonNumber: 1, episodeNumber: 2 }),
+						expect.objectContaining({ showTmdbId: 43, seasonNumber: 1, episodeNumber: 1 }),
+					],
+				});
+			}
+		},
+		60_000,
+	);
+
+	it("still fails closed when only unmapped positive rows survive duplicate coordinate withholding", async () => {
+		const prisma = await database();
+		const seed = await completeFinalizerFixture(prisma);
+		await bindV3Fixture(prisma, seed.run.id);
+		await addStagePair(prisma, seed.run.id, {
+			jellyfinId: "episode-1-dup",
+			seriesId: "series-1",
+			seasonNumber: 1,
+			episodeNumber: 1,
+			played: true,
+		});
+		await addStagePair(prisma, seed.run.id, {
+			jellyfinId: "unmapped-ep-1",
+			seriesId: "unmapped-series",
+			seasonNumber: 1,
+			episodeNumber: 1,
+			played: true,
+		});
+		await prisma.providerObservationUnit.updateMany({
+			where: { runId: seed.run.id },
+			data: { cursor: 3, expectedRawCount: 3, observedRawCount: 3 },
+		});
+
+		await expect(
+			prepareJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: seed.run.id,
+				scopes: seed.scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			}),
+		).resolves.toMatchObject({
+			kind: "invalid",
+			guardReason: "replay-state",
+			evidenceConflict: "duplicate-publication-candidate",
+		});
+	});
+
+	it.each(["missing-in-verify", "coordinate-changed-in-verify"] as const)(
+		"still fails closed when a duplicate positive coordinate fails verify (%s)",
+		async (drift) => {
+			const prisma = await database();
+			const seed = await completeFinalizerFixture(prisma);
+			await bindV3Fixture(prisma, seed.run.id);
+			await addStagePair(prisma, seed.run.id, {
+				jellyfinId: "episode-1-dup",
+				seriesId: "series-1",
+				seasonNumber: 1,
+				episodeNumber: 1,
+				played: true,
+			});
+			await addStagePair(prisma, seed.run.id, {
+				jellyfinId: "episode-2",
+				seriesId: "series-1",
+				seasonNumber: 1,
+				episodeNumber: 2,
+				played: true,
+			});
+			await prisma.providerObservationUnit.updateMany({
+				where: { runId: seed.run.id },
+				data: { cursor: 3, expectedRawCount: 3, observedRawCount: 3 },
+			});
+			if (drift === "missing-in-verify") {
+				await prisma.jellyfinEpisodeObservationStage.updateMany({
+					where: { runId: seed.run.id, pass: "verify", jellyfinId: "episode-1-dup" },
+					data: { jellyfinId: "episode-1-other" },
+				});
+			} else {
+				await prisma.jellyfinEpisodeObservationStage.updateMany({
+					where: { runId: seed.run.id, pass: "verify", jellyfinId: "episode-1-dup" },
+					data: { episodeNumber: 9 },
+				});
+			}
+
+			await expect(
+				prepareJellyfinEpisodeRun({
+					prisma,
+					userId: "user-1",
+					instance: { id: "jellyfin-1" },
+					runId: seed.run.id,
+					scopes: seed.scopes,
+					attempt: seed.attempt,
+					now: seed.attempt.attemptedAt,
+				}),
+			).resolves.toMatchObject({
+				kind: "invalid",
+				guardReason: "replay-state",
+				evidenceConflict:
+					drift === "missing-in-verify"
+						? "collect-verify-disagreement"
+						: "source-coordinate-conflict",
+			});
+		},
+	);
+
+	it("still fails closed on duplicate distinct-ID coordinates in non-V3 runs", async () => {
+		const prisma = await database();
+		const seed = await completeFinalizerFixture(prisma);
+		await addStagePair(prisma, seed.run.id, {
+			jellyfinId: "episode-1-dup",
+			seriesId: "series-1",
+			seasonNumber: 1,
+			episodeNumber: 1,
+			played: true,
+		});
+		await addStagePair(prisma, seed.run.id, {
+			jellyfinId: "episode-2",
+			seriesId: "series-1",
+			seasonNumber: 1,
+			episodeNumber: 2,
+			played: true,
+		});
+		await prisma.providerObservationUnit.updateMany({
+			where: { runId: seed.run.id },
+			data: { cursor: 3, expectedRawCount: 3, observedRawCount: 3 },
+		});
+
+		await expect(
+			prepareJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: seed.run.id,
+				scopes: seed.scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			}),
+		).resolves.toMatchObject({
+			kind: "invalid",
+			guardReason: "replay-state",
+		});
+	});
+
+	it.each(["unplayed", "played"] as const)(
+		"downgrades cross-user disjoint-visibility distinct-ID collisions (%s) and never grants mutation authority",
+		async (mode) => {
+			const prisma = await database();
+			const seed = await completeFinalizerFixture(prisma);
+			const { id: _parentRowId, ...parentRow } = await prisma.jellyfinCache.findFirstOrThrow({
+				where: { instanceId: "jellyfin-1", tmdbId: 42 },
+			});
+			await prisma.jellyfinCache.create({
+				data: { ...parentRow, tmdbId: 43, jellyfinId: "series-2", title: "Unaffected Series" },
+			});
+			await rewriteAuthoritativeParent(prisma);
+			await prisma.serviceInstance.update({
+				where: { id: "jellyfin-1" },
+				data: { expectedIdentity: "verified-provider", identityStatus: "VERIFIED" },
+			});
+			const scopes = [
+				{ userId: "user-1", userName: "Alice", libraryId: "library-1" },
+				{ userId: "user-2", userName: "Bob", libraryId: "library-1" },
+			];
+			const watchedAt = new Date("2026-09-07T00:00:00.000Z");
+			const played = mode === "played";
+			const { run } = await replaceRunWithScopes(prisma, seed.attempt, scopes, {
+				"user-1:library-1": [
+					{
+						jellyfinId: "ep-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played,
+						lastPlayedAt: played ? watchedAt : null,
+					},
+					{
+						jellyfinId: "series2-ep1",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+				],
+				"user-2:library-1": [
+					{
+						jellyfinId: "ep-2",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played,
+						lastPlayedAt: played ? watchedAt : null,
+					},
+					{
+						jellyfinId: "series2-ep1",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: false,
+						lastPlayedAt: null,
+					},
+				],
+			});
+			await bindV3Fixture(prisma, run.id, { episodeScopes: scopes });
+
+			await expect(
+				finalizeJellyfinEpisodeRun({
+					prisma,
+					userId: "user-1",
+					instance: { id: "jellyfin-1" },
+					runId: run.id,
+					scopes,
+					attempt: seed.attempt,
+					now: seed.attempt.attemptedAt,
+				}),
+			).resolves.toEqual({ published: true, itemCount: 1 });
+
+			const rows = await prisma.jellyfinEpisodeCache.findMany({
+				where: { instanceId: "jellyfin-1" },
+			});
+			expect(rows).toEqual([
+				expect.objectContaining({
+					showTmdbId: 43,
+					seasonNumber: 1,
+					episodeNumber: 1,
+					jellyfinId: "series2-ep1",
+					watched: true,
+				}),
+			]);
+			const status = await prisma.cacheRefreshStatus.findUniqueOrThrow({
+				where: {
+					instanceId_cacheType: { instanceId: "jellyfin-1", cacheType: "jellyfin_episode" },
+				},
+			});
+			expect(decodeJellyfinEpisodeGenerationMetadata(status.generationMetadata)).toMatchObject({
+				ok: true,
+				metadata: {
+					version: 3,
+					publicationLevel: "positive-only",
+					completeness: "partial",
+					itemCount: 1,
+				},
+			});
+			await expect(
+				readOwnedJellyfinObservation({
+					prisma,
+					userId: "user-1",
+					instanceId: "jellyfin-1",
+					cacheType: "jellyfin_episode",
+					mode: "mutation",
+					now: seed.attempt.attemptedAt,
+				}),
+			).resolves.toMatchObject({ available: false, mutationAvailable: false });
+		},
+	);
+
+	it.each(["with-unaffected", "no-unaffected"] as const)(
+		"withholds shared multi-version cross-user watched collisions without merging (%s)",
+		async (variant) => {
+			const prisma = await database();
+			const seed = await completeFinalizerFixture(prisma);
+			const { id: _parentRowId, ...parentRow } = await prisma.jellyfinCache.findFirstOrThrow({
+				where: { instanceId: "jellyfin-1", tmdbId: 42 },
+			});
+			if (variant === "with-unaffected") {
+				await prisma.jellyfinCache.create({
+					data: { ...parentRow, tmdbId: 43, jellyfinId: "series-2", title: "Unaffected Series" },
+				});
+				await rewriteAuthoritativeParent(prisma);
+			}
+			const scopes = [
+				{ userId: "user-1", userName: "Alice", libraryId: "library-1" },
+				{ userId: "user-2", userName: "Bob", libraryId: "library-1" },
+			];
+			const watchedAt = new Date("2026-09-07T00:00:00.000Z");
+			const extra =
+				variant === "with-unaffected"
+					? [
+							{
+								jellyfinId: "series2-ep1",
+								seriesId: "series-2",
+								seasonNumber: 1,
+								episodeNumber: 1,
+								played: true,
+								lastPlayedAt: watchedAt,
+							},
+						]
+					: [];
+			const { run } = await replaceRunWithScopes(prisma, seed.attempt, scopes, {
+				"user-1:library-1": [
+					{
+						jellyfinId: "ep-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					{
+						jellyfinId: "ep-2",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: false,
+						lastPlayedAt: null,
+					},
+					...extra,
+				],
+				"user-2:library-1": [
+					{
+						jellyfinId: "ep-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: false,
+						lastPlayedAt: null,
+					},
+					{
+						jellyfinId: "ep-2",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						played: true,
+						lastPlayedAt: watchedAt,
+					},
+					...extra.map((row) => ({ ...row, played: false, lastPlayedAt: null })),
+				],
+			});
+			await bindV3Fixture(prisma, run.id, { episodeScopes: scopes });
+			const prepared = await prepareJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: run.id,
+				scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			});
+			if (variant === "no-unaffected") {
+				expect(prepared).toMatchObject({
+					kind: "invalid",
+					guardReason: "replay-state",
+					evidenceConflict: "duplicate-publication-candidate",
+				});
+				return;
+			}
+			expect(prepared).toMatchObject({
+				kind: "ready",
+				publishedRows: [
+					expect.objectContaining({
+						showTmdbId: 43,
+						seasonNumber: 1,
+						episodeNumber: 1,
+						jellyfinId: "series2-ep1",
+					}),
+				],
+			});
+		},
+	);
+
+	it("still rejects duplicate (user, jellyfinId) across ordinary and selected replay units alongside unaffected rows", async () => {
+		const prisma = await database();
+		const seed = await completeFinalizerFixture(prisma);
+		const { id: _parentRowId, ...parentRow } = await prisma.jellyfinCache.findFirstOrThrow({
+			where: { instanceId: "jellyfin-1", tmdbId: 42 },
+		});
+		await prisma.jellyfinCache.create({
+			data: {
+				...parentRow,
+				tmdbId: 43,
+				libraryId: "library-2",
+				libraryName: "Other Library",
+				jellyfinId: "series-2",
+				title: "Unaffected Series",
+			},
+		});
+		await rewriteAuthoritativeParent(prisma);
+		const scopes = [
+			{ userId: "user-1", userName: "Alice", libraryId: "library-1" },
+			{ userId: "user-1", userName: "Alice", libraryId: "library-2" },
+		];
+		const watchedAt = new Date("2026-09-07T00:00:00.000Z");
+		const { run } = await replaceRunWithScopes(prisma, seed.attempt, scopes, {
+			"user-1:library-1": [
+				{
+					jellyfinId: "episode-1",
+					seriesId: "series-1",
+					seasonNumber: 1,
+					episodeNumber: 1,
+					played: true,
+					lastPlayedAt: watchedAt,
+				},
+			],
+			"user-1:library-2": [
+				{
+					jellyfinId: "series2-ep1",
+					seriesId: "series-2",
+					seasonNumber: 1,
+					episodeNumber: 1,
+					played: true,
+					lastPlayedAt: watchedAt,
+				},
+			],
+		});
+		await bindV3Fixture(prisma, run.id, { episodeScopes: scopes });
+		const units = await prisma.providerObservationUnit.findMany({
+			where: { runId: run.id },
+			orderBy: { ordinal: "asc" },
+		});
+		const lib2Collect = units.find((u) => u.scopeKey === "collect:user-1:library-2")!;
+		const lib2Verify = units.find((u) => u.scopeKey === "verify:user-1:library-2")!;
+		await prisma.providerObservationUnit.update({
+			where: { id: lib2Verify.id },
+			data: {
+				jellyfinReplayState: JSON.stringify({
+					version: 1,
+					collectUnitId: lib2Collect.id,
+					state: "selected",
+					rawCount: 2,
+					collectPages: 1,
+					verifyPages: 1,
+					completedMs: seed.attempt.attemptedAt.getTime(),
+				}),
+			},
+		});
+		for (const [pass, unitId] of [
+			["collect-replay", lib2Collect.id],
+			["verify-replay", lib2Verify.id],
+		] as const) {
+			await prisma.jellyfinEpisodeObservationStage.createMany({
+				data: [
+					{
+						runId: run.id,
+						unitId,
+						userKeyDigest: hash(["jellyfin-user", "user-1"]),
+						pass,
+						jellyfinId: "episode-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						title: "Overlapping Item",
+						played: true,
+						playCount: 1,
+						lastPlayedAt: watchedAt,
+						userName: "",
+					},
+					{
+						runId: run.id,
+						unitId,
+						userKeyDigest: hash(["jellyfin-user", "user-1"]),
+						pass,
+						jellyfinId: "series2-ep1",
+						seriesId: "series-2",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						title: "Unaffected Episode",
+						played: true,
+						playCount: 1,
+						lastPlayedAt: watchedAt,
+						userName: "",
+					},
+				],
+			});
+		}
+
+		await expect(
+			prepareJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: run.id,
+				scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			}),
+		).resolves.toMatchObject({
+			kind: "replay-rejected",
+			verifyUnitId: lib2Verify.id,
+		});
+	});
+
+	it("returns replay-rejected when zero mapped positive rows survive duplicate coordinate withholding on a selected replay", async () => {
+		const prisma = await database();
+		const seed = await completeFinalizerFixture(prisma);
+		await bindV3Fixture(prisma, seed.run.id);
+		const units = await prisma.providerObservationUnit.findMany({
+			where: { runId: seed.run.id },
+			orderBy: { ordinal: "asc" },
+		});
+		const collectUnit = units.find((u) => u.phase === "collect")!;
+		const verifyUnit = units.find((u) => u.phase === "verify")!;
+		const watchedAt = new Date("2026-09-07T00:00:00.000Z");
+		await prisma.providerObservationUnit.update({
+			where: { id: verifyUnit.id },
+			data: {
+				jellyfinReplayState: JSON.stringify({
+					version: 1,
+					collectUnitId: collectUnit.id,
+					state: "selected",
+					rawCount: 2,
+					collectPages: 1,
+					verifyPages: 1,
+					completedMs: seed.attempt.attemptedAt.getTime(),
+				}),
+			},
+		});
+		for (const [pass, unitId] of [
+			["collect-replay", collectUnit.id],
+			["verify-replay", verifyUnit.id],
+		] as const) {
+			await prisma.jellyfinEpisodeObservationStage.createMany({
+				data: [
+					{
+						runId: seed.run.id,
+						unitId,
+						userKeyDigest: hash(["jellyfin-user", "user-1"]),
+						pass,
+						jellyfinId: "episode-1",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						title: "Copy 1",
+						played: true,
+						playCount: 1,
+						lastPlayedAt: watchedAt,
+						userName: "",
+					},
+					{
+						runId: seed.run.id,
+						unitId,
+						userKeyDigest: hash(["jellyfin-user", "user-1"]),
+						pass,
+						jellyfinId: "episode-1-dup",
+						seriesId: "series-1",
+						seasonNumber: 1,
+						episodeNumber: 1,
+						title: "Copy 2",
+						played: true,
+						playCount: 1,
+						lastPlayedAt: watchedAt,
+						userName: "",
+					},
+				],
+			});
+		}
+
+		await expect(
+			prepareJellyfinEpisodeRun({
+				prisma,
+				userId: "user-1",
+				instance: { id: "jellyfin-1" },
+				runId: seed.run.id,
+				scopes: seed.scopes,
+				attempt: seed.attempt,
+				now: seed.attempt.attemptedAt,
+			}),
+		).resolves.toMatchObject({
+			kind: "replay-rejected",
+			verifyUnitId: verifyUnit.id,
+		});
+	});
+
 	it("publishes a fully verified empty V3 scan as authoritative V2", async () => {
 		const prisma = await database();
 		const seed = await completeFinalizerFixture(prisma);
@@ -7872,7 +8737,8 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 			});
 			const before = await finalizerState(prisma, run.id);
 			const { attempt } = seed;
-			const published = scenario === "clean";
+			const published = scenario !== "changed-coordinate";
+			const expectedCount = scenario === "clean" ? 2 : scenario === "two-editions" ? 1 : 0;
 			const result = await finalizeJellyfinEpisodeRun({
 				prisma,
 				userId: "user-1",
@@ -7882,7 +8748,7 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 				attempt,
 				now,
 			});
-			expect(result).toEqual({ published, itemCount: published ? 2 : 0 });
+			expect(result).toEqual({ published, itemCount: expectedCount });
 			if (!published) {
 				expect(
 					await finishProviderCacheRefreshAttemptFailure(
@@ -7916,7 +8782,7 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 					attempt,
 					inlineV3: true,
 				}),
-			).toBe(published ? 2 : null);
+			).toBe(published ? expectedCount : null);
 			const read = {
 				prisma: cold,
 				userId: "user-1",
@@ -7925,12 +8791,38 @@ describe("Jellyfin durable episode refresh repository", { timeout: 30_000 }, () 
 				now,
 			};
 			const mutation = await readOwnedJellyfinObservation({ ...read, mode: "mutation" });
-			if (published) {
+			if (scenario === "clean") {
 				expect(after.rows.map((row) => row.showTmdbId).sort()).toEqual([42, 43]);
 				expect(after.status.lastAttemptResult).toBe("success");
 				expect(
 					(await readOwnedJellyfinObservation({ ...read, mode: "display" }))?.rows,
 				).toHaveLength(2);
+				return;
+			}
+			if (scenario === "two-editions") {
+				// Library-1's colliding coordinate is withheld while library-2's verified
+				// positive episode publishes strictly as display-only partial evidence.
+				expect(after.rows.map((row) => row.showTmdbId)).toEqual([43]);
+				expect(after.status.lastAttemptResult).toBe("success");
+				expect(
+					decodeJellyfinEpisodeGenerationMetadata(after.status.generationMetadata),
+				).toMatchObject({
+					ok: true,
+					metadata: {
+						version: 3,
+						publicationLevel: "positive-only",
+						completeness: "partial",
+						itemCount: 1,
+					},
+				});
+				expect((await readOwnedJellyfinObservation({ ...read, mode: "display" }))?.rows).toEqual([
+					expect.objectContaining({ showTmdbId: 43 }),
+				]);
+				expect(mutation).toMatchObject({
+					available: false,
+					mutationAvailable: false,
+					authority: null,
+				});
 				return;
 			}
 			expect(after.rows).toEqual(before.rows);

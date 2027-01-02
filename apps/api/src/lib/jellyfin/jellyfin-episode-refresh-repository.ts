@@ -1980,6 +1980,12 @@ async function evaluateJellyfinEpisodeRun(
 			: collect;
 		const itemIds = new Map<string, string>();
 		const coordinates = new Map<string, string>();
+		const positiveItemByNativeCoordinate = new Map<
+			string,
+			{ jellyfinId: string; unitId: string }
+		>();
+		const ambiguousPositiveCoordinates = new Set<string>();
+		const duplicateCoordinateUnitIds = new Set<string>();
 		const sourceCoordinateByItemId = new Map<string, { coordinate: string; unitId: string }>();
 		if (isV3Run) {
 			const positiveItemIds = new Set(positivePublicationCandidates.map((row) => row.jellyfinId));
@@ -2008,22 +2014,52 @@ async function evaluateJellyfinEpisodeRun(
 			const pause = checkpoint?.();
 			if (pause) await pause;
 			const key = `${row.userKeyDigest}\u0000${row.jellyfinId}`;
-			const coordinate = `${row.userKeyDigest}\u0000${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
-			const priorUnitId = itemIds.get(key) ?? coordinates.get(coordinate);
-			if (priorUnitId)
-				return await rejectReplay([priorUnitId, row.unitId], "duplicate-publication-candidate");
+			const priorItemUnitId = itemIds.get(key);
+			if (priorItemUnitId)
+				return await rejectReplay([priorItemUnitId, row.unitId], "duplicate-publication-candidate");
+			const nativeCoordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
+			const coordinate = `${row.userKeyDigest}\u0000${nativeCoordinate}`;
+			const priorCoordinateUnitId = coordinates.get(coordinate);
+			if (priorCoordinateUnitId) {
+				// Distinct Jellyfin items sharing one (series, season, episode) coordinate
+				// (for example multi-version or duplicate episode files) cannot be merged
+				// or granted absence authority. In V3, withhold only that ambiguous native
+				// coordinate and downgrade to positive-only so unrelated verified episodes
+				// still publish.
+				if (!isV3Run)
+					return await rejectReplay(
+						[priorCoordinateUnitId, row.unitId],
+						"duplicate-publication-candidate",
+					);
+				ambiguousPositiveCoordinates.add(nativeCoordinate);
+				duplicateCoordinateUnitIds.add(priorCoordinateUnitId);
+				duplicateCoordinateUnitIds.add(row.unitId);
+			} else {
+				coordinates.set(coordinate, row.unitId);
+			}
+			if (isV3Run) {
+				const priorNative = positiveItemByNativeCoordinate.get(nativeCoordinate);
+				if (priorNative && priorNative.jellyfinId !== row.jellyfinId) {
+					ambiguousPositiveCoordinates.add(nativeCoordinate);
+					duplicateCoordinateUnitIds.add(priorNative.unitId);
+					duplicateCoordinateUnitIds.add(row.unitId);
+				} else if (!priorNative) {
+					positiveItemByNativeCoordinate.set(nativeCoordinate, {
+						jellyfinId: row.jellyfinId,
+						unitId: row.unitId,
+					});
+				}
+			}
 			if (!isV3Run) {
-				const sourceCoordinate = `${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				const prior = sourceCoordinateByItemId.get(row.jellyfinId);
-				if (prior && prior.coordinate !== sourceCoordinate)
+				if (prior && prior.coordinate !== nativeCoordinate)
 					return await invalidate("source-identity-conflict");
 				sourceCoordinateByItemId.set(row.jellyfinId, {
-					coordinate: sourceCoordinate,
+					coordinate: nativeCoordinate,
 					unitId: row.unitId,
 				});
 			}
 			itemIds.set(key, row.unitId);
-			coordinates.set(coordinate, row.unitId);
 		}
 		if (checkpoint) await checkpoint(true);
 		if (
@@ -2087,6 +2123,7 @@ async function evaluateJellyfinEpisodeRun(
 		let exactV3Mapping = true;
 		const exactCanonicalCoordinates = new Set<string>();
 		const canonicalByNativeId = new Map<string, string>();
+		const nativeIdByCanonicalCoordinate = new Map<string, string>();
 		if (exactV3Identity) {
 			for (const row of collect) {
 				const pause = checkpoint?.();
@@ -2108,6 +2145,12 @@ async function evaluateJellyfinEpisodeRun(
 					break;
 				}
 				canonicalByNativeId.set(row.jellyfinId, nativeCanonicalIdentity);
+				const priorNativeId = nativeIdByCanonicalCoordinate.get(nativeCanonicalIdentity);
+				if (priorNativeId !== undefined && priorNativeId !== row.jellyfinId) {
+					exactV3Mapping = false;
+					break;
+				}
+				nativeIdByCanonicalCoordinate.set(nativeCanonicalIdentity, row.jellyfinId);
 				const coordinate = `${row.userKeyDigest}\u0000${showTmdbId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`;
 				if (exactCanonicalCoordinates.has(coordinate)) {
 					exactV3Mapping = false;
@@ -2139,6 +2182,7 @@ async function evaluateJellyfinEpisodeRun(
 			});
 		if (checkpoint) await checkpoint(true);
 		const exactV3Passes =
+			ambiguousPositiveCoordinates.size === 0 &&
 			exactV3Cardinality &&
 			exactV3Mapping &&
 			(await hasV3ExactNativeIdentityConsistency([...collect, ...verify], checkpoint)) &&
@@ -2171,6 +2215,15 @@ async function evaluateJellyfinEpisodeRun(
 		for (const row of publicationCandidates) {
 			const pause = checkpoint?.();
 			if (pause) await pause;
+			if (
+				!exactV3Publication &&
+				isV3Run &&
+				ambiguousPositiveCoordinates.size > 0 &&
+				ambiguousPositiveCoordinates.has(
+					`${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`,
+				)
+			)
+				continue;
 			const showTmdbId = mapped.get(
 				isV3Run
 					? `${scopesByUnitId.get(row.unitId)?.libraryId ?? ""}\u0000${row.seriesId}`
@@ -2230,6 +2283,8 @@ async function evaluateJellyfinEpisodeRun(
 			publishedRows.push({ ...row, watchedByUsers: JSON.stringify([...row.names].sort()) });
 			publishedCoordinates.add(`${row.showTmdbId}\0${row.seasonNumber}\0${row.episodeNumber}`);
 		}
+		if (isV3Run && ambiguousPositiveCoordinates.size > 0 && publishedRows.length === 0)
+			return await rejectReplay([...duplicateCoordinateUnitIds], "duplicate-publication-candidate");
 		if (checkpoint) await checkpoint(true);
 		const hasMissingMappings = [...coverageByUnit.values()].some(
 			(coverage) => coverage.missingMappings > 0,
@@ -2250,7 +2305,14 @@ async function evaluateJellyfinEpisodeRun(
 				for (const row of stagesByUnit.get(unit.id) ?? []) {
 					const pause = checkpoint?.();
 					if (pause) await pause;
-					if (excludedIds.has(row.jellyfinId)) continue;
+					if (
+						excludedIds.has(row.jellyfinId) ||
+						(ambiguousPositiveCoordinates.size > 0 &&
+							ambiguousPositiveCoordinates.has(
+								`${row.seriesId}\u0000${row.seasonNumber}\u0000${row.episodeNumber}`,
+							))
+					)
+						continue;
 					const tmdbId = mapped.get(
 						`${scopesByUnitId.get(unit.id)?.libraryId ?? ""}\0${row.seriesId}`,
 					);
