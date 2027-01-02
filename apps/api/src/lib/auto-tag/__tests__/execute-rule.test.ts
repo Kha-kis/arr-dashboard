@@ -738,17 +738,75 @@ describe("executeAutoTagRule (orchestration)", () => {
 		it("uses the same positive grant in preview and before tag creation and update", async () => {
 			const { arr, run } = harness();
 			expect((await run(true)).preview).toMatchObject({ itemsMatched: 1, itemsUnknown: 0 });
+			const previewRun = readTargetCounts.mock.calls[0]![4];
+			expect(previewRun).toBeDefined();
 			expect(arr.movie.getById).not.toHaveBeenCalled();
 			expect(arr.tag.create).not.toHaveBeenCalled();
 			readTargetCounts.mockClear();
 			expect((await run()).totals).toMatchObject({ itemsMatched: 1, tagsApplied: 1, failures: 0 });
 			expect(readTargetCounts).toHaveBeenCalledTimes(4);
+			const writeRun = readTargetCounts.mock.calls[0]![4];
+			expect(writeRun).toBeDefined();
+			expect(writeRun).not.toBe(previewRun);
+			for (const call of readTargetCounts.mock.calls) expect(call[4]).toBe(writeRun);
 			expect(arr.tag.create).toHaveBeenCalledOnce();
 			expect(arr.movie.update).toHaveBeenCalledExactlyOnceWith(
 				100,
 				expect.objectContaining({ tags: [7] }),
 			);
 		});
+		it("stops at the fresh destination tag without another Plex proof", async () => {
+			const { arr, run } = harness();
+			arr.movie.getById.mockResolvedValue(fullMovie(100, [7]));
+			arr.tag.getAll.mockResolvedValue([{ id: 7, label: "premium" }]);
+			expect((await run()).totals).toMatchObject({ tagsApplied: 1, failures: 0 });
+			expect(arr.movie.getById).toHaveBeenCalledTimes(2);
+			expect(readTargetCounts).toHaveBeenCalledTimes(2);
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			expect(arr.movie.update).not.toHaveBeenCalled();
+		});
+		it("rechecks the write if the destination tag disappears during the listing", async () => {
+			const { arr, run } = harness();
+			arr.movie.getById.mockResolvedValue(fullMovie(100, [7]));
+			arr.tag.getAll.mockImplementation(async () => {
+				arr.movie.getById.mockResolvedValue(fullMovie(100, [3]));
+				return [{ id: 7, label: "premium" }];
+			});
+			expect((await run()).totals).toMatchObject({ tagsApplied: 1, failures: 0 });
+			expect(readTargetCounts).toHaveBeenCalledTimes(3);
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			expect(arr.movie.update).toHaveBeenCalledExactlyOnceWith(
+				100,
+				expect.objectContaining({ tags: [3, 7] }),
+			);
+		});
+		it.each([false, true])(
+			"does not count an already tagged replacement as applied (series: %s)",
+			async (series) => {
+				const { arr, run } = harness({}, series);
+				arr.tag.getAll.mockResolvedValue([{ id: 7, label: "premium" }]);
+				if (series) {
+					const record = { ...fact({ targetKey: "series:100" }), tvdbId: 93 };
+					readTargetCounts.mockResolvedValue(new Map([["series:100", [record]]]));
+					arr.series.getById
+						.mockResolvedValueOnce(fullSeries(100, [7], { tmdbId: 100, tvdbId: 93 }))
+						.mockResolvedValue(fullSeries(100, [7], { tmdbId: 100, tvdbId: 94 }));
+				} else {
+					arr.movie.getById
+						.mockResolvedValueOnce(fullMovie(100, [7]))
+						.mockResolvedValue(fullMovie(100, [7], { tmdbId: 101 }));
+				}
+				expect((await run()).totals).toMatchObject({
+					itemsMatched: 1,
+					itemsSkipped: 1,
+					tagsApplied: 0,
+				});
+				expect(readTargetCounts).toHaveBeenCalledTimes(2);
+				expect(arr.tag.create).not.toHaveBeenCalled();
+				expect(arr.movie.update).not.toHaveBeenCalled();
+				expect(arr.series.update).not.toHaveBeenCalled();
+			},
+		);
 		it.each(
 			[
 				undefined,

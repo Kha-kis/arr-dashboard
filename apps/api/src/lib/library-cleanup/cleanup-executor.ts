@@ -6949,6 +6949,7 @@ export async function loadTargetScopedPlexWatchCountFacts(
 	userId: string,
 	items: readonly CacheItemForEval[],
 	scope?: "single-partial",
+	autoTagRun?: object,
 ): Promise<Map<string, ProviderWatchCountFact[]>> {
 	const targets = [
 		...new Map(
@@ -6971,7 +6972,7 @@ export async function loadTargetScopedPlexWatchCountFacts(
 				userId,
 				instanceId: instance.id,
 				targets: targets.map(([, target]) => target),
-				...(scope === "single-partial" ? { requireViewerReconciliation: true } : {}),
+				...(scope === "single-partial" ? { requireViewerReconciliation: true, autoTagRun } : {}),
 				maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
 			}),
 		),

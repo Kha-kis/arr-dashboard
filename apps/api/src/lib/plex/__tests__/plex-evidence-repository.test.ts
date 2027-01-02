@@ -628,8 +628,8 @@ async function loadTargetScopedWatchCount(testFixture: ReturnType<typeof fixture
 }
 
 describe("Plex evidence repository", () => {
-	it("bounds 500 V6 target selections while verifying one complete ledger", async () => {
-		const targets = Array.from({ length: 500 }, (_, index) => ({
+	function selectionFixture(size: number, reconciled = false) {
+		const targets = Array.from({ length: size }, (_, index) => ({
 			id: `target-${index + 1}`,
 			instanceId: "plex-1",
 			generationId: "generation-1",
@@ -647,14 +647,16 @@ describe("Plex evidence repository", () => {
 			identityGeneration: 9,
 			targets,
 		});
-		const metadata = JSON.parse(v6Metadata("positive-only", targets.length)) as Record<
-			string,
-			unknown
-		>;
-		Object.assign(metadata, targetLedger);
+		const metadata = JSON.parse(v6Metadata("positive-only", targets.length));
+		if (reconciled) {
+			const attribution = metadata.coverageReceipt.domains.find(
+				(entry: { domain: string }) => entry.domain === "watch-attribution",
+			);
+			attribution.units.push({ ...attribution.units[0], scopeKey: "plex:current-viewers:v1" });
+		}
 		const current = status({
 			itemCount: targets.length,
-			generationMetadata: JSON.stringify(metadata),
+			generationMetadata: JSON.stringify({ ...metadata, ...targetLedger }),
 		});
 		const rows = targets.map((target) =>
 			row({
@@ -666,7 +668,7 @@ describe("Plex evidence repository", () => {
 				watchCount: 1,
 			}),
 		);
-		const testFixture = fixture({ statuses: [current, current], rows, targets });
+		const testFixture = fixture({ statuses: Array(24).fill(current), rows, targets });
 		type Selection = { mediaType: "movie" | "series"; tmdbId: number };
 		const ledgerFindMany = vi.fn(
 			async ({ where, cursor }: { where: { OR?: Selection[] }; cursor?: unknown }) => {
@@ -692,6 +694,168 @@ describe("Plex evidence repository", () => {
 		);
 		testFixture.prisma.plexGenerationTarget.findMany = ledgerFindMany as never;
 		testFixture.prisma.plexCache.findMany = cacheFindMany as never;
+		const read = (autoTagRun?: object, tmdbId = 1) => {
+			const input = {
+				userId: "user-1",
+				instanceId: "plex-1",
+				targets: [{ mediaType: "series" as const, tmdbId }],
+				now,
+				requireViewerReconciliation: true,
+				autoTagRun,
+			};
+			return loadTargetScopedPlexWatchCountMutationEvidenceBatch(
+				testFixture.prisma as never,
+				input,
+			);
+		};
+		const scans = () =>
+			ledgerFindMany.mock.calls.filter(([query]) => !query.where.OR && !query.cursor).length;
+		return { testFixture, current, targets, rows, ledgerFindMany, cacheFindMany, read, scans };
+	}
+
+	it("verifies once per Auto-Tag run and rereads each selected row and play count", async () => {
+		const { read, scans, rows, testFixture, cacheFindMany } = selectionFixture(500, true);
+		const run = {};
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ observedValue: 1 }] });
+		expect(await read(run, 500)).toMatchObject({ available: true, targets: [{ tmdbId: 500 }] });
+		rows[0]!.watchCount = 4;
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ observedValue: 4 }] });
+		expect(scans()).toBe(1);
+		expect(cacheFindMany).toHaveBeenCalledTimes(3);
+		expect(testFixture.prisma.plexCache.count).toHaveBeenCalledTimes(2);
+		expect(testFixture.findFirst).toHaveBeenCalledTimes(6);
+		expect(testFixture.prisma.cacheRefreshStatus.findMany).toHaveBeenCalledTimes(6);
+		await read({});
+		await read();
+		await read();
+		expect(scans()).toBe(4);
+	});
+
+	it("carries the run through the fact reader only for single-source Auto-Tag", async () => {
+		const { loadTargetScopedPlexWatchCountFacts } = await import(
+			"../../library-cleanup/cleanup-executor.js"
+		);
+		const { testFixture, scans } = selectionFixture(2, true);
+		const { prisma } = testFixture;
+		prisma.serviceInstance.findMany.mockResolvedValue([instance()]);
+		const run = {};
+		const items = [{ itemType: "series", data: JSON.stringify({ tmdbId: 1 }) }];
+		const facts = (scope?: "single-partial") =>
+			loadTargetScopedPlexWatchCountFacts(
+				{ prisma } as never,
+				"user-1",
+				items as never,
+				scope,
+				run,
+			);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(now);
+			for (let i = 0; i < 2; i++)
+				expect((await facts("single-partial")).get("series:1")).toMatchObject([
+					{ observedValue: 1 },
+				]);
+			expect(scans()).toBe(1);
+			await facts();
+			expect(scans()).toBe(2);
+			prisma.serviceInstance.findMany.mockResolvedValue([instance(), instance({ id: "plex-2" })]);
+			expect((await facts("single-partial")).size).toBe(0);
+			expect(scans()).toBe(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["generation", "digest", "machine", "connection", "mid-read connection"])(
+		"refuses a different %s during the same Auto-Tag run",
+		async (drift) => {
+			const { read, current, testFixture } = selectionFixture(2, true);
+			const run = {};
+			expect(await read(run)).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+			if (drift === "generation") current.generationId = "generation-2";
+			else if (drift === "digest") {
+				current.generationMetadata = JSON.stringify({
+					...JSON.parse(current.generationMetadata),
+					targetDigest: "c".repeat(64),
+				});
+			} else {
+				if (drift === "mid-read connection")
+					testFixture.findFirst.mockResolvedValueOnce(instance());
+				testFixture.findFirst.mockResolvedValue(
+					instance(
+						drift === "machine"
+							? { expectedIdentity: "machine-2" }
+							: { baseUrl: "https://other.invalid" },
+					),
+				);
+			}
+			expect(await read(run)).toEqual({ available: false });
+		},
+	);
+
+	it("never substitutes a changed, deleted or duplicated target under the same digest", async () => {
+		const { read, targets, rows, scans } = selectionFixture(2, true);
+		const run = {};
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+		targets[0]!.sectionUuid = "changed";
+		expect(await read(run)).toMatchObject({ targets: [] });
+		targets[0]!.sectionUuid = "shows-uuid";
+		targets[0]!.ratingKey = rows[0]!.ratingKey = "other";
+		expect(await read(run)).toMatchObject({ targets: [] });
+		const original = targets.shift()!;
+		expect(await read(run)).toMatchObject({ targets: [] });
+		original.ratingKey = rows[0]!.ratingKey = "show-1";
+		targets.push(original, { ...original, id: "other", ratingKey: "another" });
+		expect(await read(run)).toMatchObject({ targets: [] });
+		targets.push({ ...original, id: "duplicate-rating-key" });
+		expect(await read(run)).toEqual({ available: false });
+		expect(scans()).toBe(1);
+	});
+
+	it("accepts an equivalent settled refresh between checks but never one during a read", async () => {
+		const { read, current, scans, testFixture } = selectionFixture(2, true);
+		const run = {};
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+		const previous = { ...current };
+		const metadata = JSON.parse(current.generationMetadata);
+		current.lastRefreshedAt = new Date("2026-08-20T12:30:00.000Z");
+		current.lastAttemptAt = current.lastRefreshedAt;
+		metadata.coverageReceipt.attemptStartedAt = "2026-08-20T12:29:00.000Z";
+		metadata.coverageReceipt.observedAt = current.lastRefreshedAt.toISOString();
+		current.generationMetadata = JSON.stringify(metadata);
+		testFixture.prisma.cacheRefreshStatus.findMany.mockResolvedValueOnce([previous]);
+		expect(await read(run)).toEqual({ available: false });
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+		testFixture.prisma.cacheRefreshStatus.findMany.mockResolvedValue([previous]);
+		expect(await read(run)).toEqual({ available: false });
+		expect(scans()).toBe(1);
+	});
+
+	it("holds a failed ledger for the run and never accepts a legacy viewer receipt", async () => {
+		const { read, targets, scans } = selectionFixture(2, true);
+		const run = {};
+		targets[1]!.ratingKey = "corrupt";
+		expect(await read(run)).toEqual({ available: false });
+		expect(await read(run)).toEqual({ available: false });
+		expect(scans()).toBe(1);
+		targets[1]!.ratingKey = "show-2";
+		expect(await read(run)).toEqual({ available: false });
+		expect(await read({})).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+		expect(scans()).toBe(2);
+		expect(await selectionFixture(2).read({})).toEqual({ available: false });
+	});
+
+	it("keeps the verified ledger private to one database and refuses a lost cache row", async () => {
+		const run = {};
+		const { read, rows } = selectionFixture(2, true);
+		expect(await read(run)).toMatchObject({ available: true, targets: [{ tmdbId: 1 }] });
+		expect(await selectionFixture(2, true).read(run)).toEqual({ available: false });
+		rows.shift();
+		expect(await read(run)).toMatchObject({ targets: [] });
+	});
+
+	it("bounds 500 V6 target selections while verifying one complete ledger", async () => {
+		const { testFixture, targets, ledgerFindMany, cacheFindMany } = selectionFixture(500);
 
 		const result = await loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			testFixture.prisma as never,

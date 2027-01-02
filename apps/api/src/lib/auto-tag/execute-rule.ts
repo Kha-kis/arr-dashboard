@@ -155,9 +155,12 @@ export async function executeAutoTagRule(opts: ExecuteOpts): Promise<AutoTagRunR
 	let totalFailures = 0;
 	let totalSkipped = 0;
 	const previewItems: AutoTagPreviewResponse["items"] = [];
+	// A preview and a later execution must each verify their own Plex publication.
+	const autoTagRun = {};
 
 	for (const instance of instances) {
 		const result = await processInstance({
+			autoTagRun,
 			dryRun: opts.dryRun,
 			previewItems,
 			rule,
@@ -239,6 +242,7 @@ export async function executeAutoTagRule(opts: ExecuteOpts): Promise<AutoTagRunR
 }
 
 interface ProcessInstanceArgs {
+	autoTagRun: object;
 	dryRun?: boolean;
 	previewItems: AutoTagPreviewResponse["items"];
 	rule: AutoTagRuleInput;
@@ -293,6 +297,7 @@ async function readPartialCounts(
 			rule.userId,
 			items,
 			"single-partial",
+			args.autoTagRun,
 		);
 		return { now: new Date(), providerWatchCountFacts };
 	} catch {
@@ -524,7 +529,7 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 				if (threshold !== undefined) {
 					const counts = await readPartialCounts(args, [latestItem]);
 					const current = partialCountDecision(latestItem, threshold, counts, rule.userId);
-					return { matches: !!grant && grant === current.grant, nativePresence: undefined };
+					return { matches: !!grant && grant === current.grant, nativePresence: undefined, counts };
 				}
 				const evidence = await buildRuleEvalContext({
 					rule,
@@ -554,7 +559,7 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 				if (usesWriteEvidence) skipped++;
 				continue;
 			}
-			const assertWriteAuthority = async () => {
+			const assertWriteAuthority = async (destinationTagId?: number) => {
 				if (usesFileEvidence || threshold !== undefined) {
 					({ fullItem, item: latestItem } = await loadCurrentItem());
 					latestTags = liveTagIds(fullItem, threshold !== undefined);
@@ -563,10 +568,20 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 					)
 						throw new AutoTagAuthorityChangedError();
 				}
-				if (
-					!(await checkEvidence(latest.nativePresence)).matches ||
-					!(await isCurrentAutoTagTarget(prisma, rule.userId, instance))
-				)
+				// The tag listing may have raced a removal. Only a fresh live
+				// no-op can skip the final Plex check. Creation has no id yet.
+				const alreadyTagged =
+					threshold !== undefined &&
+					destinationTagId !== undefined &&
+					latestTags.includes(destinationTagId);
+				// Rebind a no-op to the original movie or series. Never reuse the
+				// earlier counts to authorize tag creation or a resource update.
+				const matches = alreadyTagged
+					? latest.counts &&
+						!!grant &&
+						partialCountDecision(latestItem, threshold, latest.counts, rule.userId).grant === grant
+					: (await checkEvidence(latest.nativePresence)).matches;
+				if (!matches || !(await isCurrentAutoTagTarget(prisma, rule.userId, instance)))
 					throw new AutoTagAuthorityChangedError();
 			};
 			// The callback runs after the remote tag listing, immediately before creation.
@@ -577,7 +592,7 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 				rule.tagName,
 				usesWriteEvidence ? assertWriteAuthority : undefined,
 			);
-			if (usesWriteEvidence) await assertWriteAuthority();
+			if (usesWriteEvidence) await assertWriteAuthority(tagId);
 			if (latestTags.includes(tagId)) {
 				applied++;
 				continue;
