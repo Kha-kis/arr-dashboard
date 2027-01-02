@@ -496,7 +496,26 @@ export interface PlexAccountsResponse {
 // Cache Health (F13)
 // ============================================================================
 
+export type PlexCoverageLevel = "complete" | "positive-only" | "unknown";
+
+/** Read-only summary for one current V6 parent publication. Never authorizes an action. */
+export interface PlexCacheCoverage {
+	libraryInventory: PlexCoverageLevel;
+	mapping: PlexCoverageLevel;
+	watchCount: PlexCoverageLevel;
+	watchAttribution: PlexCoverageLevel;
+	onDeck: PlexCoverageLevel;
+	/** Supported source items before provider duplicates are grouped. */
+	libraryItems?: number;
+	mappedItems?: number;
+	/** Counts from the same history observation. Recovered keys support positive evidence only. */
+	historyKeyGaps?: { recovered: number; unresolved: number };
+	/** Mapped items with a count or date beyond the linked plays. */
+	itemsWithUnexplainedPlayback?: number;
+}
+
 export interface CacheHealthItem {
+	plexCoverage?: PlexCacheCoverage;
 	/** Sanitized durable work progress. Never includes run/unit identifiers or scopes. */
 	progress?:
 		| ({

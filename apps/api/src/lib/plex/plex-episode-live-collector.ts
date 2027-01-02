@@ -9,6 +9,11 @@ import {
 	type PlannedPlexEpisodeUnit,
 	planPlexEpisodeRefresh,
 } from "./plex-episode-refresh-plan.js";
+import {
+	conflictingEpisodeBindings,
+	indexPlexAccounts,
+	validPlayTime,
+} from "./plex-history-identity.js";
 
 const MAX_SHOWS_PER_REFRESH = 50;
 const REFRESHES_PER_FRESHNESS_WINDOW = 4;
@@ -265,25 +270,50 @@ export async function collectPlexEpisodeLiveEvidence(
 			return failedResult([message], eligibleShows, 0);
 		}
 	}
-	const accountMap = new Map(accounts.map((account) => [account.id, account.name]));
+	const accountMap = indexPlexAccounts(accounts);
 	const historyMap = new Map<
 		string,
-		{ users: Set<string>; lastWatched: number; eventCount: number }
+		{ users: Set<string>; lastWatched: number; eventCount: number; showKey?: string }
 	>();
+	const hasConflict = conflictingEpisodeBindings(
+		history,
+		new Set([...showMap.values()].flatMap((keys) => [...keys])),
+	);
 	for (const item of history) {
 		if (item.type !== "episode") continue;
+		if (
+			!item.ratingKey.trim() ||
+			!validPlayTime(item.viewedAt) ||
+			hasConflict(item) ||
+			item.grandparentKeyConflict ||
+			item.ratingKeyConflict
+		) {
+			return failedResult(
+				["Plex episode history identity is incomplete or contradictory"],
+				eligibleShows,
+				0,
+			);
+		}
 		const userName = accountMap.get(item.accountID);
 		if (!userName?.trim()) {
 			const message = `Plex history account ${item.accountID} was absent from the complete account inventory`;
 			return failedResult([message], eligibleShows, 0);
 		}
 		const current = historyMap.get(item.ratingKey);
+		const showKey = item.grandparentRatingKey?.trim()
+			? item.grandparentRatingKey
+			: item.grandparentKeyHint;
 		if (current) {
+			if (showKey && current.showKey && showKey !== current.showKey) {
+				return failedResult(["Plex episode history references competing shows"], eligibleShows, 0);
+			}
+			current.showKey ??= showKey;
 			current.users.add(userName);
 			current.lastWatched = Math.max(current.lastWatched, item.viewedAt);
 			current.eventCount++;
 		} else {
 			historyMap.set(item.ratingKey, {
+				showKey,
 				users: new Set([userName]),
 				lastWatched: item.viewedAt,
 				eventCount: 1,
@@ -294,12 +324,41 @@ export async function collectPlexEpisodeLiveEvidence(
 	const rows: PlexEpisodeRow[] = [];
 	const completedAt = new Date();
 	let refreshedShows = 0;
+	const seenEpisodeKeys = new Set<string>();
 
 	for (const [tmdbId, ratingKeys] of [...showMap.entries()].sort(([a], [b]) => a - b)) {
 		const copies: PlexEpisodeItem[] = [];
 		for (const ratingKey of [...ratingKeys].sort()) {
 			try {
-				copies.push(...(await client.getEpisodes(ratingKey)));
+				for (const episode of await client.getEpisodes(ratingKey)) {
+					const matched = historyMap.get(episode.ratingKey);
+					const showKey = matched?.showKey;
+					if (seenEpisodeKeys.has(episode.ratingKey) || (showKey && showKey !== ratingKey)) {
+						return failedResult(
+							["Plex episode does not identify a unique current show"],
+							eligibleShows,
+							refreshedShows,
+						);
+					}
+					// Positive episode counts can be published independently. Complete
+					// viewer and age evidence also needs the corresponding history.
+					const unwatchedZero = episode.lastViewedAt === 0 && episode.viewCount === 0 && !matched;
+					if (
+						episode.viewCount > (matched?.eventCount ?? 0) ||
+						(episode.lastViewedAt !== undefined &&
+							!unwatchedZero &&
+							(!validPlayTime(episode.lastViewedAt) ||
+								episode.lastViewedAt > (matched?.lastWatched ?? 0)))
+					) {
+						return failedResult(
+							["Plex episode playback exceeds the available history"],
+							eligibleShows,
+							refreshedShows,
+						);
+					}
+					seenEpisodeKeys.add(episode.ratingKey);
+					copies.push(episode);
+				}
 			} catch (error) {
 				const message = `Failed to fetch episodes for show tmdb:${tmdbId} copy:${ratingKey}: ${getErrorMessage(error)}`;
 				errorMessages.push(message);

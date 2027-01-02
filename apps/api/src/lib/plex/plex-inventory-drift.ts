@@ -14,6 +14,19 @@ const DOMAIN_FIELDS = [
 	["labels", [12]],
 ] as const;
 
+function rejectedCandidates(value: unknown) {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		Object.keys(value).length === 1 &&
+		"rejected" in value &&
+		Array.isArray(value.rejected) &&
+		value.rejected.every(
+			(id: unknown) => typeof id === "number" && Number.isSafeInteger(id) && id > 0,
+		)
+	);
+}
+
 function indexSignatures(signatures: readonly string[]): Map<string, unknown[]> | null {
 	const indexed = new Map<string, unknown[]>();
 	for (const signature of signatures) {
@@ -27,13 +40,15 @@ function indexSignatures(signatures: readonly string[]): Map<string, unknown[]> 
 			![5, 6, 7, 8].every(
 				(index) =>
 					fields[index] === null ||
+					(index === 7 && fields[index] === "playback-conflict") ||
 					(typeof fields[index] === "number" && Number.isFinite(fields[index])),
 			) ||
 			(fields[9] !== null && typeof fields[9] !== "string") ||
 			![10, 11, 12].every(
 				(index) =>
-					Array.isArray(fields[index]) &&
-					fields[index].every((value: unknown) => typeof value === "string"),
+					(index === 10 && rejectedCandidates(fields[index])) ||
+					(Array.isArray(fields[index]) &&
+						fields[index].every((value: unknown) => typeof value === "string")),
 			)
 		)
 			return null;

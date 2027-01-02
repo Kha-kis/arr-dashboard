@@ -193,6 +193,8 @@ export type JellyfinWatchMap = Map<string, JellyfinWatchInfo>;
  * current published generation before an upstream write.
  */
 export interface ProviderWatchCountFact {
+	/** Only supplied from the verified provider target ledger. */
+	tvdbId?: number | null;
 	userId: string;
 	provider: "PLEX" | "JELLYFIN" | "TAUTULLI";
 	cacheType: "plex" | "jellyfin" | "tautulli";

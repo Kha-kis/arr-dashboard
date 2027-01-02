@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JellyfinClient } from "../../jellyfin/jellyfin-client.js";
 import { buildJellyfinEpisodeScopePlan } from "../../jellyfin/jellyfin-episode-refresh-repository.js";
 import { collectPlexCacheLiveEvidence } from "../../plex/plex-cache-refresher.js";
-import type { PlexClient } from "../../plex/plex-client.js";
+import type { PlexClient, PlexLibraryItem } from "../../plex/plex-client.js";
 import { collectPlexEpisodeUnit } from "../../plex/plex-episode-live-collector.js";
 import {
 	PLEX_EPISODE_PARENT_COPIES_PER_UNIT,
@@ -47,20 +47,46 @@ function plexTarget(index: number) {
 	};
 }
 
-function plexCollectionClient(items: unknown[]): PlexClient {
-	const sections = [{ key: "library", title: "Library", type: "movie" as const }];
-	const coverage = {
-		items,
-		expectedRawCount: items.length,
-		pagesAttempted: 1,
-		pagesCompleted: 1,
-		rawObserved: items.length,
-		reason: null,
+function plexVideoItems() {
+	return {
+		movie: {
+			ratingKey: "movie",
+			title: "movie",
+			type: "movie",
+			Guid: [{ id: "tmdb://1" }],
+			viewCount: 1,
+		},
+		show: {
+			ratingKey: "series",
+			title: "series",
+			type: "show",
+			Guid: [{ id: "tmdb://2" }, { id: "tvdb://2" }],
+			viewCount: 1,
+		},
+		unmapped: { ratingKey: "unmapped", title: "unmapped", type: "movie", Guid: [], viewCount: 0 },
 	};
+}
+
+function plexCollectionClient(movies: PlexLibraryItem[], shows?: PlexLibraryItem[]): PlexClient {
+	const sections = [
+		{ key: "movies", title: "Movies", type: "movie" },
+		...(shows ? [{ key: "shows", title: "Shows", type: "show" }] : []),
+	];
 	return {
 		getAccounts: vi.fn().mockResolvedValue([{ id: 1, name: "user" }]),
 		getLibrarySections: vi.fn().mockResolvedValue(sections),
-		getLibraryItemsWithCoverage: vi.fn().mockResolvedValue(coverage),
+		getLibraryItemsWithCoverage: vi.fn(async (sectionId: string) => {
+			const items = sectionId === "movies" ? movies : sectionId === "shows" ? shows : undefined;
+			if (!items) throw new Error("Unexpected Plex section");
+			return {
+				items,
+				expectedRawCount: items.length,
+				pagesAttempted: 1,
+				pagesCompleted: 1,
+				rawObserved: items.length,
+				reason: null,
+			};
+		}),
 		getHistory: vi.fn().mockResolvedValue([]),
 		verifyHistorySnapshot: vi.fn().mockResolvedValue(undefined),
 		getOnDeck: vi.fn().mockResolvedValue([]),
@@ -155,29 +181,25 @@ describe("assembled provider usability acceptance", () => {
 	});
 
 	it(acceptanceCases[1], async () => {
-		const client = plexCollectionClient([
-			{
-				ratingKey: "movie",
-				title: "movie",
-				type: "movie",
-				Guid: [{ id: "tmdb://1" }],
-				viewCount: 1,
-			},
-			{
-				ratingKey: "series",
-				title: "series",
-				type: "show",
-				Guid: [{ id: "tmdb://2" }, { id: "tvdb://2" }],
-				viewCount: 1,
-			},
-			{ ratingKey: "unmapped", title: "unmapped", type: "movie", Guid: [], viewCount: 0 },
-		]);
+		const { movie, show, unmapped } = plexVideoItems();
+		const client = plexCollectionClient([movie, unmapped], [show]);
 		const result = await collectPlexCacheLiveEvidence(client, "plex-instance", log);
 		expect(result.kind).toBe("positive-observation");
 		if (result.kind !== "positive-observation")
 			throw new Error("expected bounded positive observation");
 		expect(result.observation.rows.map((row) => row.mediaType).sort()).toEqual(["movie", "series"]);
 		expect(result.observation.observedTargets).toHaveLength(2);
+		expect(result.observation.observedTargets).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ sectionId: "movies", mediaType: "movie", tmdbId: 1 }),
+				expect.objectContaining({ sectionId: "shows", mediaType: "series", tmdbId: 2 }),
+			]),
+		);
+		expect(
+			result.receipt.domains?.find((domain) => domain.domain === "watch-attribution"),
+		).toMatchObject({
+			evidence: "unknown",
+		});
 		expect(result.receipt.domains?.find((domain) => domain.domain === "mapping")).toMatchObject({
 			evidence: "positive-only",
 			valueSemantics: "lower-bound",
@@ -193,6 +215,27 @@ describe("assembled provider usability acceptance", () => {
 				maxAgeMs: 1_000,
 			}),
 		).toMatchObject({ availability: "partial", evidence: "positive-only" });
+	});
+
+	it("withholds a show returned inside a movie section without losing a valid movie", async () => {
+		const { movie, show, unmapped } = plexVideoItems();
+		const client = plexCollectionClient([movie, show, unmapped]);
+		const result = await collectPlexCacheLiveEvidence(client, "plex-instance", log);
+		if (result.kind !== "positive-observation") throw new Error("Expected incomplete mapping");
+		expect(result.observation.rows).toMatchObject([{ mediaType: "movie", tmdbId: 1 }]);
+		expect(result.observation.observedTargets).toMatchObject([
+			{ sectionId: "movies", mediaType: "movie", tmdbId: 1 },
+		]);
+		expect(result.observation.ambiguousTmdbCandidates).toEqual(
+			expect.arrayContaining([
+				{ mediaType: "movie", tmdbId: 2 },
+				{ mediaType: "series", tmdbId: 2 },
+			]),
+		);
+		expect(result.receipt.domains?.find((domain) => domain.domain === "mapping")).toMatchObject({
+			evidence: "positive-only",
+			valueSemantics: "lower-bound",
+		});
 	});
 
 	it(acceptanceCases[2], async () => {

@@ -18,7 +18,8 @@ export type PlexGenerationPublication = {
 	generationMetadata: string;
 };
 
-function comparableMetadata(raw: string): string {
+/** Compare validated V6 publications across settled refreshes of the same generation. */
+export function comparablePlexGenerationMetadata(raw: string): string {
 	const metadata = JSON.parse(raw);
 	delete metadata.coverageReceipt.attemptStartedAt;
 	delete metadata.coverageReceipt.observedAt;
@@ -85,8 +86,8 @@ export async function findReusablePlexGeneration(
 		if (
 			!fresh.ok ||
 			fresh.metadata.version !== 6 ||
-			comparableMetadata(prior.generationMetadata!) !==
-				comparableMetadata(candidate.generationMetadata)
+			comparablePlexGenerationMetadata(prior.generationMetadata!) !==
+				comparablePlexGenerationMetadata(candidate.generationMetadata)
 		)
 			return null;
 		const targets = await readPlexGenerationTargetsForReuse(

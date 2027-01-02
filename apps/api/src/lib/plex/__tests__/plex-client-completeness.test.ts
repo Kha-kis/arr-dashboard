@@ -145,6 +145,172 @@ describe("PlexClient authoritative inventory completeness", () => {
 		expect(metadataBatchSizes).toEqual([50, 50, 50, 50, 1]);
 	});
 
+	describe("section fields confirmed by the existing item detail batch", () => {
+		async function read(list: Record<string, unknown>, detail: Record<string, unknown>) {
+			const fetchMock = vi
+				.fn()
+				.mockResolvedValueOnce(
+					response({
+						offset: 0,
+						size: 1,
+						totalSize: 1,
+						Metadata: [{ ratingKey: "41", type: "movie", title: "One", ...list }],
+					}),
+				)
+				.mockResolvedValueOnce(
+					response({
+						size: 1,
+						Metadata: [
+							{
+								ratingKey: "41",
+								type: "movie",
+								librarySectionID: 5,
+								Guid: [{ id: "tmdb://77" }],
+								viewCount: 2,
+								lastViewedAt: 1234,
+								...detail,
+							},
+						],
+					}),
+				);
+			vi.stubGlobal("fetch", fetchMock);
+			const items = await new PlexClient("http://plex.test", "token", log).getLibraryItems("5");
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			return { item: items[0]!, url: new URL(fetchMock.mock.calls[1]![0]) };
+		}
+		it("fills missing identifiers and explicit watch state from the same movie and section", async () => {
+			const { item, url } = await read({ Guid: [{ id: "imdb://tt01" }] }, {});
+			expect(item.Guid).toEqual([{ id: "imdb://tt01" }, { id: "tmdb://77" }]);
+			expect(item.viewCount).toBe(2);
+			expect(item.lastViewedAt).toBe(1234);
+			expect(url.searchParams.get("includeGuids")).toBe("1");
+		});
+		it.each([null, "", false, "  "])(
+			"does not coerce missing or malformed watch fields (%j) into zero",
+			async (value) => {
+				const { item } = await read(
+					{ viewCount: value, lastViewedAt: value },
+					{ viewCount: value, lastViewedAt: value },
+				);
+				expect(item.viewCount).toBeUndefined();
+				expect(item.lastViewedAt).toBeUndefined();
+			},
+		);
+		it("accepts an explicit, corroborated zero", async () => {
+			const { item } = await read(
+				{ Guid: [{ id: "tmdb://77" }] },
+				{ viewCount: "0", lastViewedAt: 0 },
+			);
+			expect(item.viewCount).toBe(0);
+			expect(item.lastViewedAt).toBeUndefined();
+		});
+		it.each([
+			{ type: "show" },
+			{ librarySectionID: "6" },
+			{ librarySectionID: undefined },
+			{ Guid: [{ id: "tmdb://77" }, { id: "tmdb://78" }] },
+			{ Guid: [{ id: "tmdb://0" }] },
+			{ guid: "tmdb://88" },
+			{ Guid: undefined },
+		])("does not adopt an unverified or conflicting detail row %#", async (detail) => {
+			const { item } = await read({}, detail);
+			expect(item.viewCount).toBeUndefined();
+			expect(item.lastViewedAt).toBeUndefined();
+			expect(item.Guid).toBeUndefined();
+		});
+		it("does not adopt a different provider identity even for the same local key", async () => {
+			const { item } = await read({ guid: "plex://movie/one" }, { guid: "plex://movie/two" });
+			expect(item.Guid).toBeUndefined();
+			expect(item.viewCount).toBeUndefined();
+		});
+		it("keeps conflicting TMDB candidates ambiguous", async () => {
+			const { item } = await read({ Guid: [{ id: "tmdb://78" }] }, {});
+			expect(item.Guid).toBeUndefined();
+			expect(item.rejectedMappings).toEqual([77, 78]);
+			expect(item.viewCount).toBeUndefined();
+		});
+		it.each([
+			[{ viewCount: 1 }, { viewCount: 1, lastViewedAt: 1234 }],
+			[{}, { viewCount: 2, lastViewedAt: undefined }],
+			[{ viewCount: 1 }, { viewCount: undefined, lastViewedAt: 1234 }],
+		])(
+			"keeps an unjoined play or date from disappearing beside an older row %#",
+			async (list, detail) => {
+				const { item } = await read(
+					{ Guid: [{ id: "tmdb://77" }], ...list },
+					{ Guid: [{ id: "imdb://tt77" }], ...detail },
+				);
+				expect(item.playbackConflict).toBe(true);
+				expect(item.Guid).toEqual([{ id: "tmdb://77" }]);
+			},
+		);
+		it.each([
+			{ Guid: [{ id: "imdb://tt77" }] },
+			{ Guid: undefined },
+			{ type: undefined },
+			{ librarySectionID: undefined },
+			{ Guid: [], viewCount: undefined, lastViewedAt: 1234 },
+		])("compares play evidence even when detail enrichment is unavailable %#", async (detail) => {
+			const { item } = await read({ Guid: [{ id: "tmdb://77" }], viewCount: 0 }, detail);
+			expect(item.Guid).toEqual([{ id: "tmdb://77" }]);
+			expect(item.viewCount).toBeUndefined();
+			expect(item.playbackConflict).toBe(true);
+		});
+		it.each([
+			{ librarySectionID: undefined },
+			{ type: undefined },
+			{ librarySectionID: [5] },
+			{ guid: "tmdb://77", Guid: undefined },
+			{ Guid: [{ id: "tmdb://77" }, { id: "tmdb://77" }] },
+		])("preserves a detail-only candidate which could hide a duplicate %#", async (detail) => {
+			const { item } = await read({ Guid: [{ id: "imdb://tt77" }] }, detail);
+			expect(item.rejectedMappings).toEqual([77]);
+			expect(item.Guid).toBeUndefined();
+		});
+		it.each([
+			[{ guid: "plex://movie/other" }, { guid: "plex://movie/new" }, [77, 78]],
+			[{}, { librarySectionID: "9" }, [77, 78]],
+			[{}, { type: "show" }, [77, 78]],
+			[{}, { Guid: [{ id: "tmdb://77" }, { id: "imdb://tt77" }] }, [77, 78]],
+			[{}, { Guid: [{ id: "tmdb://77" }, {}] }, [77, 78]],
+			[{}, { guid: "tmdb://79", Guid: undefined }, [78, 79]],
+			[{}, { librarySectionID: undefined }, [77, 78]],
+			[{ guid: "tmdb://79" }, { Guid: [{ id: "tmdb://78" }] }, [78, 79]],
+		] as const)(
+			"remembers all possible targets even with a failed join %#",
+			async (list, detail, ids) => {
+				const { item } = await read(
+					{ Guid: [{ id: "tmdb://78" }, { id: "imdb://tt78" }], viewCount: 0, ...list },
+					detail,
+				);
+				expect(item.Guid).toBeUndefined();
+				expect(item.viewCount).toBeUndefined();
+				expect(item.rejectedMappings).toEqual(ids);
+			},
+		);
+		it.each([
+			[{ guid: "tmdb://78" }, {}],
+			[{ Guid: [{ id: "imdb://tt88" }] }, { Guid: [{ id: "tmdb://77" }, { id: "imdb://tt87" }] }],
+			[{ Guid: [{ id: "tvdb://88" }] }, { Guid: [{ id: "tmdb://77" }, { id: "tvdb://87" }] }],
+			[{ Guid: [{ id: "tmdb://broken" }] }, {}],
+		])("leaves contradictory alternate identities unmapped %#", async (list, detail) => {
+			const { item } = await read(list, detail);
+			expect(item.Guid ?? []).not.toContainEqual({ id: "tmdb://77" });
+			expect(item.viewCount).toBeUndefined();
+		});
+		it.each([
+			[
+				{ viewCount: 0, lastViewedAt: 400 },
+				{ viewCount: 0, lastViewedAt: 400 },
+			],
+			[{}, { viewCount: 0, lastViewedAt: 1234 }],
+		])("does not assert a zero count for a played item %#", async (list, detail) => {
+			const { item } = await read(list, detail);
+			expect(item.viewCount).toBeUndefined();
+			expect(item.lastViewedAt).toBeGreaterThan(0);
+		});
+	});
+
 	it("enriches complete section rows with item-level labels and collections", async () => {
 		const fetchMock = vi
 			.fn()
@@ -841,6 +1007,61 @@ describe("PlexClient authoritative inventory completeness", () => {
 
 		await expect(client.getLibrarySections()).rejects.toThrow(/complete single-page/i);
 		await expect(client.getAccounts()).rejects.toThrow(/complete single-page/i);
+	});
+
+	it.each([{ type: "movie" }, { grandparentRatingKey: "other" }])(
+		"rejects conflicting allLeaves identity even without a display title %#",
+		async (change) => {
+			vi.stubGlobal(
+				"fetch",
+				vi.fn().mockResolvedValue(
+					response({
+						offset: 0,
+						size: 1,
+						totalSize: 1,
+						Metadata: [
+							{
+								ratingKey: "211",
+								type: "episode",
+								parentIndex: 1,
+								index: 1,
+								viewCount: 2,
+								...change,
+							},
+						],
+					}),
+				),
+			);
+			await expect(
+				new PlexClient("http://plex.test", "token", log).getEpisodes("140"),
+			).rejects.toThrow(/identity/i);
+		},
+	);
+	it("keeps watched episodes with missing display titles and valid coordinates stageable", async () => {
+		const Metadata = [undefined, null, "", "  ", "Pilot"].map((title, index) => ({
+			ratingKey: String(300 + index),
+			title,
+			parentIndex: 0,
+			index: index + 1,
+			viewCount: 2,
+		}));
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValueOnce(response({ offset: 0, size: 5, totalSize: 5, Metadata })),
+		);
+		const client = new PlexClient("http://plex.test", "token", log);
+		const episodes = await client.getEpisodes("show-1");
+		expect(episodes).toEqual(
+			Metadata.map((item) =>
+				expect.objectContaining({
+					ratingKey: item.ratingKey,
+					seasonNumber: 0,
+					episodeNumber: item.index,
+					title: item.title?.trim() || `S00E0${item.index}`,
+					viewCount: 2,
+				}),
+			),
+		);
 	});
 
 	it("paginates allLeaves and rejects duplicate episode coordinates", async () => {

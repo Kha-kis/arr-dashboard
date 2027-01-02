@@ -32,9 +32,11 @@ describe("Plex inventory drift diagnostics", () => {
 		[4, "updated", "display"],
 		[5, 3, "watch"],
 		[7, 4, "watch"],
+		[7, "playback-conflict", "watch"],
 		[8, 5, "watch"],
 		[9, "updated", "display"],
 		[10, ["other-guid"], "membership"],
+		[10, { rejected: [77] }, "membership"],
 		[11, ["other-collection"], "collections"],
 		[12, ["other-label"], "labels"],
 	] as const)("classifies field %s without returning its value", (index, value, expected) => {
@@ -60,16 +62,30 @@ describe("Plex inventory drift diagnostics", () => {
 		).toEqual(["display", "watch", "labels"]);
 	});
 
-	it.each(["invalid-json", "{}", "[]", signature({ 2: null })])(
-		"treats malformed signatures as unknown",
-		(malformed) => {
-			expect(classifyPlexInventoryDrift([signature()], [malformed])).toEqual(["unknown"]);
-		},
-	);
+	it.each([
+		"invalid-json",
+		"{}",
+		"[]",
+		signature({ 2: null }),
+		signature({ 7: "other" }),
+		signature({ 10: { rejected: [0] } }),
+		signature({ 10: { rejected: [1], other: true } }),
+	])("treats malformed signatures as unknown", (malformed) => {
+		expect(classifyPlexInventoryDrift([signature()], [malformed])).toEqual(["unknown"]);
+	});
 
 	it("does not infer domains from ambiguous duplicate source identities", () => {
 		expect(classifyPlexInventoryDrift([signature(), signature()], [signature()])).toEqual([
 			"unknown",
 		]);
+	});
+	it("retains the catalog when only the play count on a different title changed", () => {
+		const rejected = signature({ 10: { rejected: [77] } });
+		expect(
+			classifyPlexInventoryDrift(
+				[rejected, signature({ 2: "other" })],
+				[rejected, signature({ 2: "other", 7: "playback-conflict" })],
+			),
+		).toEqual(["watch"]);
 	});
 });

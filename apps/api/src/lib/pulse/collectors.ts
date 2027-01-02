@@ -49,6 +49,10 @@ import {
 import { createJellyfinClient } from "../jellyfin/jellyfin-client.js";
 import { createPlexClient } from "../plex/plex-client.js";
 import {
+	describePlexCacheCoverage,
+	projectPlexCacheCoverage,
+} from "../plex/plex-coverage-summary.js";
+import {
 	decodePlexGenerationMetadata,
 	normalizePlexAttemptState,
 } from "../plex/plex-generation-metadata.js";
@@ -1092,6 +1096,10 @@ const collectCacheStaleness: Collector = async (app, userId) => {
 		{ lease: "phase" },
 	);
 
+	const parentObservations = new Map<
+		string,
+		Awaited<ReturnType<typeof loadUserGenerationObservations>>[number]
+	>();
 	const plexEvidenceByStatus = new Map<
 		string,
 		Awaited<ReturnType<typeof loadUserGenerationObservations>>[number]["evidence"]
@@ -1104,6 +1112,7 @@ const collectCacheStaleness: Collector = async (app, userId) => {
 		)) {
 			if (evidence.instanceId) {
 				plexEvidenceByStatus.set(`${evidence.instanceId}:plex`, evidence.evidence);
+				parentObservations.set(evidence.instanceId, evidence);
 			}
 		}
 	}
@@ -1252,12 +1261,19 @@ const collectCacheStaleness: Collector = async (app, userId) => {
 				timestamp: effectiveTimestamp.toISOString(),
 			});
 		} else if (effectiveResult === "partial" || effectiveResult === "informational") {
+			const parent =
+				status.cacheType === "plex" &&
+				status.lastRefreshedAt.getTime() >= staleThreshold &&
+				parentObservations.get(status.instanceId);
+			const coverage = parent && projectPlexCacheCoverage(status, parent);
 			items.push({
 				id: `cache-partial-${status.id}`,
 				severity: "info",
 				category: "health",
 				title: `${label}: ${cacheLabel} cache has informational coverage gaps`,
-				detail: "Current mapped data remains available; some provider coverage is bounded.",
+				detail: coverage
+					? describePlexCacheCoverage(coverage)
+					: "Current mapped data remains available; some provider coverage is bounded.",
 				actionUrl: "/settings",
 				actionLabel: "View status",
 				source: cacheSource(status.cacheType, status.instance.service),

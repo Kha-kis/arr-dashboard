@@ -15,6 +15,7 @@ import type { ProviderNativeWatchCoverage, ProviderObservationStatus } from "@ar
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_CONNECTION_ITEMS } from "../../lib/provider-observation/inventory-connection-repository.js";
+import { sectionCatalogFixture } from "../plex/__tests__/section-catalog-fixture.js";
 
 const evidenceMocks = vi.hoisted(() => ({
 	loadUserGenerationObservations: vi.fn(),
@@ -1145,6 +1146,28 @@ describe("GET /pulse — cache.refresh action emission", () => {
 			expect(item.action).toBeUndefined();
 		},
 	);
+
+	it("distinguishes completed library coverage from mapping gaps without offering a retry", async () => {
+		const { status, prisma } = sectionCatalogFixture();
+		const real = await vi.importActual<typeof import("../../lib/plex/plex-evidence-repository.js")>(
+			"../../lib/plex/plex-evidence-repository.js",
+		);
+		const observations = await real.loadUserGenerationObservations(prisma as never, {
+			userId: "user-1",
+		});
+		cacheStatuses = [makeRow({ ...status, lastResult: "success" })];
+		evidenceMocks.loadUserGenerationObservations.mockResolvedValueOnce(observations);
+		const { items } = (await injectAuthenticated("GET", "/pulse")).json();
+		const item = items.find(
+			(candidate: { id: string }) => candidate.id === "cache-partial-status-1",
+		);
+		expect(item?.severity).toBe("info");
+		expect(item?.detail).toContain("Library inventory complete");
+		expect(item?.detail).toContain("1 of 2");
+		expect(item?.detail).toContain("Play counts complete for mapped items");
+		expect(item?.detail).not.toMatch(/section:|generation|machine|historyItems/);
+		expect(item.action).toBeUndefined();
+	});
 
 	it("keeps future positive-only Plex evidence informational", async () => {
 		cacheStatuses = [makeRow({ id: "positive-only", lastRefreshedAt: new Date() })];

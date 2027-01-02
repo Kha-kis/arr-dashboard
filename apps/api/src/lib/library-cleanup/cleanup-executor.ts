@@ -6948,6 +6948,8 @@ export async function loadTargetScopedPlexWatchCountFacts(
 	deps: CleanupExecutorDeps,
 	userId: string,
 	items: readonly CacheItemForEval[],
+	scope?: "single-partial",
+	autoTagRun?: object,
 ): Promise<Map<string, ProviderWatchCountFact[]>> {
 	const targets = [
 		...new Map(
@@ -6962,13 +6964,15 @@ export async function loadTargetScopedPlexWatchCountFacts(
 	];
 	if (targets.length === 0) return new Map();
 	const instances = await loadProviderInstances(deps, userId, ["PLEX"]);
-	if (instances.length === 0) return new Map();
+	if (instances.length === 0 || (scope === "single-partial" && instances.length !== 1))
+		return new Map();
 	const observations = await Promise.all(
 		instances.map((instance) =>
 			cleanupPlexAuthority(deps).readTargetScopedWatchCountMutationEvidence({
 				userId,
 				instanceId: instance.id,
 				targets: targets.map(([, target]) => target),
+				...(scope === "single-partial" ? { requireViewerReconciliation: true, autoTagRun } : {}),
 				maxAgeMs: PROVIDER_EVIDENCE_FRESHNESS_MS,
 			}),
 		),
@@ -6976,6 +6980,13 @@ export async function loadTargetScopedPlexWatchCountFacts(
 	const facts = new Map<string, ProviderWatchCountFact[]>();
 	for (const observation of observations) {
 		if (!observation.available) continue;
+		if (
+			scope === "single-partial" &&
+			(observation.providerStatus.availability !== "partial" ||
+				observation.evidence.authority !== "positive-only" ||
+				observation.evidence.availability !== "current")
+		)
+			continue;
 		for (const target of observation.targets) {
 			const targetKey = `${target.mediaType}:${target.tmdbId}`;
 			const targetFacts = facts.get(targetKey) ?? [];
@@ -6987,6 +6998,7 @@ export async function loadTargetScopedPlexWatchCountFacts(
 				generationId: observation.generationId,
 				targetKey,
 				coordinate: target.coordinate,
+				...(scope === "single-partial" ? { tvdbId: target.tvdbId } : {}),
 				sectionTitle: target.sectionTitle,
 				observedValue: target.observedValue,
 				status: observation.providerStatus,

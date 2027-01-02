@@ -98,6 +98,7 @@ function PulseItemRow({
 	const CategoryIcon = CATEGORY_ICONS[item.category] ?? Activity;
 	const { title, detail } = incognito ? anonymizePulseItemContent(item) : item;
 	const formattedTimestamp = formatPulseTimestamp(item.timestamp);
+	const showFullCoverage = item.source === "plex" && item.id.startsWith("cache-partial-");
 
 	return (
 		// `id={item.id}` anchors deep-links from curated surfaces (e.g. the
@@ -125,7 +126,16 @@ function PulseItemRow({
 
 			<div className="min-w-0 flex-1 max-sm:basis-3/4 wrap-anywhere">
 				<p className="text-sm font-medium text-foreground">{title}</p>
-				{detail && <p className="mt-0.5 text-xs text-muted-foreground sm:line-clamp-2">{detail}</p>}
+				{detail && (
+					<p
+						className={cn(
+							"mt-0.5 text-xs text-muted-foreground",
+							!showFullCoverage && "sm:line-clamp-2",
+						)}
+					>
+						{detail}
+					</p>
+				)}
 				<p className="mt-1 text-xs text-muted-foreground/80">
 					{formattedTimestamp ? (
 						<time dateTime={item.timestamp}>Timestamp: {formattedTimestamp}</time>

@@ -31,6 +31,48 @@ function SwitchPrivacy() {
 	);
 }
 
+it("shows all Plex coverage counts without expanding unrelated details or exposing a private name", () => {
+	const item: PulseItem = {
+		id: "cache-partial-a",
+		source: "plex",
+		severity: "info",
+		category: "health",
+		timestamp: new Date().toISOString(),
+		title: "North Vault: Plex cache has informational coverage gaps",
+		detail:
+			"Library inventory complete. Mapped 31 of 32 library items. Viewer history incomplete. History rows with key gaps: 1 recovered, 7 unresolved.",
+	};
+	const items = [
+		item,
+		{ ...item, id: "cache-partial-b", source: "jellyfin", title: "Other", detail: "Other cache" },
+		{ ...item, id: "scheduler-health-c", title: "Unrelated", detail: "Other Plex detail" },
+	];
+	useFeed.mockReturnValue({
+		data: { items, summary: { info: 3, warning: 0, critical: 0 }, generatedAt: item.timestamp },
+		dataUpdatedAt: Date.now(),
+		isLoading: false,
+		isError: false,
+	});
+	localStorage.setItem(preference, "false");
+	render(
+		<QueryClientProvider
+			client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+		>
+			<IncognitoProvider>
+				<SwitchPrivacy />
+				<PulseClient />
+			</IncognitoProvider>
+		</QueryClientProvider>,
+	);
+	expect(screen.getByText(item.title)).toBeVisible();
+	expect(screen.getByText(/7 unresolved/)).not.toHaveClass("sm:line-clamp-2");
+	expect(screen.getByText("Other cache")).toHaveClass("sm:line-clamp-2");
+	expect(screen.getByText("Other Plex detail")).toHaveClass("sm:line-clamp-2");
+	fireEvent.click(screen.getByRole("button", { name: "Toggle privacy" }));
+	expect(screen.queryByText(/North Vault/)).not.toBeInTheDocument();
+	expect(screen.getByText(/7 unresolved/)).toBeVisible();
+});
+
 it.each([
 	["Pulse", PulseClient],
 	["Needs Attention", NeedsAttentionPanel],

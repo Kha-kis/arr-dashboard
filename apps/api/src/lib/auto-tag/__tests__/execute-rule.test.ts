@@ -11,6 +11,7 @@
 
 import type { FastifyBaseLogger } from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProviderWatchCountFact } from "../../library-cleanup/types.js";
 import type { ServiceInstance } from "../../prisma.js";
 import type { AutoTagRuleInput } from "../execute-rule.js";
 
@@ -67,11 +68,14 @@ function mockEvaluateCondition(...args: unknown[]) {
 		: { state: "false" };
 }
 
-vi.mock("../../library-cleanup/rule-evaluators.js", () => ({
+const readTargetCounts = vi.hoisted(() => vi.fn());
+vi.mock("../../library-cleanup/rule-evaluators.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../library-cleanup/rule-evaluators.js")>()),
 	evaluateSingleConditionState: vi.fn(mockEvaluateCondition),
 }));
 
 vi.mock("../../library-cleanup/cleanup-executor.js", () => ({
+	loadTargetScopedPlexWatchCountFacts: readTargetCounts,
 	buildEvalContextWithHealth: vi.fn(async () => {
 		if (mockState.buildContextThrows) {
 			throw new Error("prefetch failed");
@@ -647,6 +651,284 @@ describe("executeAutoTagRule (orchestration)", () => {
 		expect(result.status).toBe("success");
 		expect(result.totals.itemsMatched).toBe(0);
 		expect(arrClient.movie.update).not.toHaveBeenCalled();
+	});
+
+	describe("exact play counts in a partial Plex publication", () => {
+		function fact(change: Partial<ProviderWatchCountFact> = {}): ProviderWatchCountFact {
+			return {
+				userId: "user-1",
+				provider: "PLEX",
+				cacheType: "plex",
+				instanceId: "plex-1",
+				generationId: "pub-1",
+				targetKey: "movie:100",
+				coordinate: "1:74",
+				observedValue: 4,
+				targetScoped: true,
+				status: {
+					availability: "partial",
+					evidence: "positive-only",
+					reasonCodes: [],
+					observedAt: null,
+					ageSeconds: 0,
+					latestAttempt: "successful",
+					domains: [
+						{
+							domain: "watch-count",
+							availability: "current",
+							evidence: "complete",
+							valueSemantics: "exact",
+							observedAt: null,
+							reasonCodes: [],
+						},
+					],
+				},
+				...change,
+			};
+		}
+		function batch(...items: ProviderWatchCountFact[]) {
+			return new Map([["movie:100", items]]);
+		}
+		function harness(change: Partial<AutoTagRuleInput> = {}, series = false) {
+			const rule = makeRule({
+				ruleType: "plex_watch_count",
+				parameters: { operator: "greater_than", count: 1 },
+				...change,
+			});
+			const arr = makeArrClient();
+			arr.tag.getAll.mockResolvedValue([]);
+			const row = {
+				...makeCacheItem({ id: "c1", arrItemId: 100, itemType: series ? "series" : "movie" }),
+				data: JSON.stringify({
+					remoteIds: { tmdbId: 100, ...(series ? { tvdbId: 93 } : {}) },
+					tags: [],
+				}),
+			};
+			const prisma = {
+				labelSyncMutationAttempt: { findMany: vi.fn(async () => []) },
+				serviceInstance: {
+					findMany: vi
+						.fn()
+						.mockResolvedValue([makeInstance({ service: series ? "SONARR" : "RADARR" })]),
+					findFirst: vi.fn().mockResolvedValue({ id: "inst-1" }),
+				},
+				libraryCache: { findMany: vi.fn().mockResolvedValue([row]) },
+			};
+			const run = (dryRun = false) =>
+				executeAutoTagRule({
+					prisma: prisma as never,
+					arrClientFactory: { create: () => arr } as never,
+					rule,
+					encryptor: {} as never,
+					log,
+					dryRun,
+				});
+			return { arr, run };
+		}
+		beforeEach(async () => {
+			mockState.failedSources = new Set(["plex"]);
+			readTargetCounts.mockReset().mockResolvedValue(batch(fact()));
+			const real = await vi.importActual<typeof import("../../library-cleanup/rule-evaluators.js")>(
+				"../../library-cleanup/rule-evaluators.js",
+			);
+			vi.mocked(
+				(await import("../../library-cleanup/rule-evaluators.js")).evaluateSingleConditionState,
+			).mockImplementation(real.evaluateSingleConditionState);
+		});
+		it("uses the same positive grant in preview and before tag creation and update", async () => {
+			const { arr, run } = harness();
+			expect((await run(true)).preview).toMatchObject({ itemsMatched: 1, itemsUnknown: 0 });
+			const previewRun = readTargetCounts.mock.calls[0]![4];
+			expect(previewRun).toBeDefined();
+			expect(arr.movie.getById).not.toHaveBeenCalled();
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			readTargetCounts.mockClear();
+			expect((await run()).totals).toMatchObject({ itemsMatched: 1, tagsApplied: 1, failures: 0 });
+			expect(readTargetCounts).toHaveBeenCalledTimes(4);
+			const writeRun = readTargetCounts.mock.calls[0]![4];
+			expect(writeRun).toBeDefined();
+			expect(writeRun).not.toBe(previewRun);
+			for (const call of readTargetCounts.mock.calls) expect(call[4]).toBe(writeRun);
+			expect(arr.tag.create).toHaveBeenCalledOnce();
+			expect(arr.movie.update).toHaveBeenCalledExactlyOnceWith(
+				100,
+				expect.objectContaining({ tags: [7] }),
+			);
+		});
+		it("stops at the fresh destination tag without another Plex proof", async () => {
+			const { arr, run } = harness();
+			arr.movie.getById.mockResolvedValue(fullMovie(100, [7]));
+			arr.tag.getAll.mockResolvedValue([{ id: 7, label: "premium" }]);
+			expect((await run()).totals).toMatchObject({ tagsApplied: 1, failures: 0 });
+			expect(arr.movie.getById).toHaveBeenCalledTimes(2);
+			expect(readTargetCounts).toHaveBeenCalledTimes(2);
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			expect(arr.movie.update).not.toHaveBeenCalled();
+		});
+		it("rechecks the write if the destination tag disappears during the listing", async () => {
+			const { arr, run } = harness();
+			arr.movie.getById.mockResolvedValue(fullMovie(100, [7]));
+			arr.tag.getAll.mockImplementation(async () => {
+				arr.movie.getById.mockResolvedValue(fullMovie(100, [3]));
+				return [{ id: 7, label: "premium" }];
+			});
+			expect((await run()).totals).toMatchObject({ tagsApplied: 1, failures: 0 });
+			expect(readTargetCounts).toHaveBeenCalledTimes(3);
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			expect(arr.movie.update).toHaveBeenCalledExactlyOnceWith(
+				100,
+				expect.objectContaining({ tags: [3, 7] }),
+			);
+		});
+		it.each([false, true])(
+			"does not count an already tagged replacement as applied (series: %s)",
+			async (series) => {
+				const { arr, run } = harness({}, series);
+				arr.tag.getAll.mockResolvedValue([{ id: 7, label: "premium" }]);
+				if (series) {
+					const record = { ...fact({ targetKey: "series:100" }), tvdbId: 93 };
+					readTargetCounts.mockResolvedValue(new Map([["series:100", [record]]]));
+					arr.series.getById
+						.mockResolvedValueOnce(fullSeries(100, [7], { tmdbId: 100, tvdbId: 93 }))
+						.mockResolvedValue(fullSeries(100, [7], { tmdbId: 100, tvdbId: 94 }));
+				} else {
+					arr.movie.getById
+						.mockResolvedValueOnce(fullMovie(100, [7]))
+						.mockResolvedValue(fullMovie(100, [7], { tmdbId: 101 }));
+				}
+				expect((await run()).totals).toMatchObject({
+					itemsMatched: 1,
+					itemsSkipped: 1,
+					tagsApplied: 0,
+				});
+				expect(readTargetCounts).toHaveBeenCalledTimes(2);
+				expect(arr.tag.create).not.toHaveBeenCalled();
+				expect(arr.movie.update).not.toHaveBeenCalled();
+				expect(arr.series.update).not.toHaveBeenCalled();
+			},
+		);
+		it.each(
+			[
+				undefined,
+				null,
+				"7",
+				[7, 7],
+				[2, "7"],
+				[false],
+				[0],
+				[-1],
+				[2.5],
+				[Number.MAX_SAFE_INTEGER + 1],
+			].map((tags) => ({ tags })),
+		)("requires the entire existing tag list at creation and update %#", async ({ tags }) => {
+			for (const boundary of [1, 2, 3]) {
+				const { arr, run } = harness();
+				for (let call = 1; call < boundary; call++)
+					arr.movie.getById.mockResolvedValueOnce(fullMovie(100, [3]));
+				arr.movie.getById.mockResolvedValue(fullMovie(100, [], { tags }));
+				expect((await run()).totals).toMatchObject({ tagsApplied: 0, itemsSkipped: 1 });
+				expect(arr.tag.create).toHaveBeenCalledTimes(boundary === 3 ? 1 : 0);
+				expect(arr.movie.update).not.toHaveBeenCalled();
+			}
+		});
+		it.each([
+			[93, { tvdbId: 93 }, 1],
+			[undefined, { tvdbId: 93 }, 0],
+			[94, { tvdbId: 93 }, 0],
+			[93, { tvdbId: 94 }, 0],
+			[93, { tvdbId: undefined }, 0],
+			[93, { tvdbId: 93, remoteIds: { tvdbId: 97 } }, 0],
+		] as const)("agrees with the ledger on both series IDs %#", async (tvdbId, live, expected) => {
+			const { arr, run } = harness({}, true);
+			const record = { ...fact({ targetKey: "series:100" }), tvdbId };
+			readTargetCounts.mockResolvedValue(new Map([["series:100", [record]]]));
+			arr.series.getById.mockResolvedValue(fullSeries(100, [1], { tmdbId: 100, ...live }));
+			expect((await run()).totals.tagsApplied).toBe(expected);
+			expect(arr.tag.create).toHaveBeenCalledTimes(expected);
+			expect(arr.series.update).toHaveBeenCalledTimes(expected);
+		});
+		it("preserves a known non-match for a verified count below the threshold", async () => {
+			readTargetCounts.mockResolvedValue(batch(fact({ observedValue: 0 })));
+			expect((await harness().run(true)).preview).toMatchObject({
+				itemsMatched: 0,
+				itemsUnknown: 0,
+			});
+		});
+		it.each([
+			{ parameters: { operator: "less_than", count: 10 } },
+			{ parameters: { operator: "greater_than", count: -1 } },
+			{ plexLibraryFilter: ["Missing Library"] },
+			{ ruleType: "plex_last_watched", parameters: { operator: "never" } },
+			{
+				operator: "AND" as const,
+				conditions: [
+					{ ruleType: "plex_watch_count", parameters: { operator: "greater_than", count: 1 } },
+				],
+			},
+		])("does not widen other rules %#", async (change) => {
+			const { arr, run } = harness(change);
+			expect((await run(true)).preview).toMatchObject({ itemsMatched: 0, itemsUnknown: 1 });
+			expect(readTargetCounts).not.toHaveBeenCalled();
+			expect(arr.movie.update).not.toHaveBeenCalled();
+		});
+		it.each(["missing", "ambiguous", "inexact", "stale", "wrong-owner", "unscoped", "unavailable"])(
+			"keeps %s facts unknown",
+			async (kind) => {
+				const evidence = fact();
+				if (kind === "inexact")
+					Object.assign(evidence.status.domains![0]!, {
+						evidence: "positive-only",
+						valueSemantics: "lower-bound",
+					});
+				if (kind === "stale") evidence.status.availability = "last-known";
+				if (kind === "wrong-owner") evidence.userId = "other";
+				if (kind === "unscoped") delete evidence.targetScoped;
+				if (kind === "unavailable")
+					readTargetCounts.mockRejectedValue(new Error("read unavailable"));
+				else
+					readTargetCounts.mockResolvedValue(
+						kind === "missing"
+							? new Map()
+							: kind === "ambiguous"
+								? batch(evidence, fact({ instanceId: "other" }))
+								: batch(evidence),
+					);
+				expect((await harness().run(true)).preview).toMatchObject({
+					itemsMatched: 0,
+					itemsUnknown: 1,
+				});
+			},
+		);
+		it.each([
+			[2, { coordinate: "1:20" }],
+			[3, { generationId: "pub-2" }],
+			[4, { observedValue: 5 }],
+			[4, { instanceId: "plex-2" }],
+		] as const)("stops when a still-positive proof changes at read %i", async (n, change) => {
+			const { arr, run } = harness();
+			for (let i = 1; i < n; i++) readTargetCounts.mockResolvedValueOnce(batch(fact()));
+			readTargetCounts.mockResolvedValueOnce(batch(fact(change)));
+			expect((await run()).totals).toMatchObject({
+				itemsMatched: 1,
+				tagsApplied: 0,
+				itemsSkipped: 1,
+			});
+			expect(arr.tag.create).toHaveBeenCalledTimes(n === 4 ? 1 : 0);
+			expect(arr.movie.update).not.toHaveBeenCalled();
+		});
+		it("re-reads the ARR identity after listing tags and stops before create on a different title ID", async () => {
+			const { arr, run } = harness();
+			arr.movie.getById
+				.mockResolvedValueOnce(fullMovie(100))
+				.mockResolvedValue(fullMovie(100, [], { tmdbId: 300 }));
+			expect((await run()).totals).toMatchObject({
+				itemsMatched: 1,
+				tagsApplied: 0,
+				itemsSkipped: 1,
+			});
+			expect(arr.tag.create).not.toHaveBeenCalled();
+			expect(arr.movie.update).not.toHaveBeenCalled();
+		});
 	});
 
 	it("does not apply a tag for a negative Plex predicate when section evidence is missing", async () => {

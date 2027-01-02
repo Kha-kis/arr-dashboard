@@ -42,10 +42,13 @@ import {
 	type PlexGenerationMetadataV6,
 	projectPlexProviderObservationStatus,
 } from "./plex-generation-metadata.js";
+import { comparablePlexGenerationMetadata } from "./plex-generation-reuse.js";
 import {
+	type PlexGenerationTarget,
 	readPlexGenerationTargetsForSelection,
 	verifyPersistedPlexGenerationTargets,
 } from "./plex-generation-target-ledger.js";
+import { playbackCoverage } from "./plex-history-identity.js";
 import { isCurrentPlexPositiveEpisodeParentProof } from "./plex-positive-episode-display-proof.js";
 import {
 	decodePlexPositiveEpisodeGenerationMetadata,
@@ -1399,13 +1402,60 @@ export async function loadTargetScopedPlexWatchCountMutationEvidence(
 	};
 }
 
-/**
- * Bounded V6 target proof reader. It verifies the owning instance and complete
- * ledger once, then reads only requested cache/ledger coordinates in chunks.
- */
+// Only the repository can issue a proof. Its lifetime is one Auto-Tag invocation,
+// never a service instance, a process-wide generation, or a Cleanup decision.
+const autoTagLedgers = new WeakMap<
+	object,
+	{
+		prisma: PlexEvidencePrisma;
+		source: string;
+		generationId: string;
+		publishedAt: number;
+		metadata: string;
+		coordinates: ReadonlyMap<string, string | null>;
+	} | null
+>();
+
+function autoTagSource(instance: PlexEvidenceInstance) {
+	return JSON.stringify([
+		instance.userId,
+		instance.id,
+		instance.service,
+		instance.connectionGeneration,
+		instance.identityGeneration,
+		instance.expectedIdentity,
+		instance.identityKind,
+		instance.identityVerifiedAt,
+		plexConnectionFingerprint({
+			...instance,
+			baseUrl: instance.baseUrl ?? "",
+			encryptedApiKey: instance.encryptedApiKey ?? "",
+			encryptionIv: instance.encryptionIv ?? "",
+		}),
+	]);
+}
+
+function ledgerCoordinate(target: PlexGenerationTarget) {
+	return JSON.stringify([target.sectionId, target.sectionUuid, target.ratingKey, target.tvdbId]);
+}
+
+function indexVerifiedTargets(targets: readonly PlexGenerationTarget[]) {
+	const coordinates = new Map<string, string | null>();
+	for (const target of targets) {
+		const key = `${target.mediaType}:${target.tmdbId}`;
+		// A duplicate at verification time cannot become a grant by disappearing.
+		coordinates.set(key, coordinates.has(key) ? null : ledgerCoordinate(target));
+	}
+	return coordinates;
+}
+
+/** Verify V6 publication integrity, then reread the requested coordinates and counts on every call. */
 export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 	prisma: PlexEvidencePrisma,
 	input: {
+		/** New Auto-Tag decisions must wait for a publication by the corrected collector. */
+		requireViewerReconciliation?: boolean;
+		autoTagRun?: object;
 		userId: string;
 		instanceId: string;
 		targets: readonly { mediaType: "movie" | "series"; tmdbId: number }[];
@@ -1424,6 +1474,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			targets: Array<{
 				mediaType: "movie" | "series";
 				tmdbId: number;
+				tvdbId?: number | null;
 				coordinate: string;
 				sectionTitle: string;
 				observedValue: number;
@@ -1447,7 +1498,25 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 		const published = evaluatePublishedPlexGeneration(before, options);
 		if (!published.available || !hasCurrentV6TargetScopedWatchCountAuthority(published))
 			return { available: false };
+		if (input.requireViewerReconciliation && !playbackCoverage(published.metadata))
+			return { available: false };
 		if (validateExplicitStatusGenerationBinding(instance, before!)) return { available: false };
+		const run = input.requireViewerReconciliation ? input.autoTagRun : undefined;
+		const proof = run && autoTagLedgers.get(run);
+		// A settled, unchanged refresh can retain the same generation. Use the
+		// writer's equivalence test between reads, never within one live read.
+		if (
+			proof === null ||
+			(proof &&
+				(proof.prisma !== prisma ||
+					proof.source !== autoTagSource(instance) ||
+					proof.generationId !== published.generationId ||
+					proof.publishedAt > published.publishedAt.getTime() ||
+					(proof.metadata !== before!.generationMetadata &&
+						comparablePlexGenerationMetadata(proof.metadata) !==
+							comparablePlexGenerationMetadata(before!.generationMetadata!))))
+		)
+			return { available: false };
 		const status = projectPlexProviderObservationStatus({
 			status: before,
 			metadata: published.metadata,
@@ -1463,30 +1532,44 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 				),
 			),
 		);
-		const [totalCount, boundCount, ledger, rows] = await Promise.all([
-			countPlexCacheRows(prisma, { instanceId: instance.id }),
-			countPlexCacheRows(prisma, {
-				instanceId: instance.id,
-				connectionGeneration: instance.connectionGeneration,
-				identityGeneration: instance.identityGeneration,
-			}),
-			verifyPersistedPlexGenerationTargets(prisma, {
-				expected: {
+		let coordinates = proof?.coordinates;
+		if (!proof) {
+			// Leave the run blocked if any part of the full verification fails.
+			// Later batches must not walk the same damaged ledger again.
+			if (run) autoTagLedgers.set(run, null);
+			const [totalCount, boundCount, ledger] = await Promise.all([
+				countPlexCacheRows(prisma, { instanceId: instance.id }),
+				countPlexCacheRows(prisma, {
 					instanceId: instance.id,
-					generationId: published.generationId,
 					connectionGeneration: instance.connectionGeneration,
 					identityGeneration: instance.identityGeneration,
-					targetLedgerVersion: published.metadata.targetLedgerVersion,
-					targetCount: published.metadata.targetCount,
-					targetDigest: published.metadata.targetDigest,
-				},
-				sections: published.metadata.sections,
-			}),
-			listSelectedPlexCacheRows(prisma, instance.id, { kind: "targets", targets: requested }),
-		]);
+				}),
+				verifyPersistedPlexGenerationTargets(prisma, {
+					expected: {
+						instanceId: instance.id,
+						generationId: published.generationId,
+						connectionGeneration: instance.connectionGeneration,
+						identityGeneration: instance.identityGeneration,
+						targetLedgerVersion: published.metadata.targetLedgerVersion,
+						targetCount: published.metadata.targetCount,
+						targetDigest: published.metadata.targetDigest,
+					},
+					sections: published.metadata.sections,
+					collectTargets: !!run,
+				}),
+			]);
+			if (!ledger.ok || totalCount !== published.itemCount || boundCount !== totalCount)
+				return { available: false };
+			if (run) {
+				if (!ledger.targets) return { available: false };
+				coordinates = indexVerifiedTargets(ledger.targets);
+			}
+		}
+		const rows = await listSelectedPlexCacheRows(prisma, instance.id, {
+			kind: "targets",
+			targets: requested,
+		});
 		const selectedTargets = selectedTargetBatches.flat();
-		if (!ledger.ok || totalCount !== published.itemCount || boundCount !== totalCount)
-			return { available: false };
 		const targetsByMediaTypeAndTmdbId = new Map<string, typeof selectedTargets>();
 		for (const target of selectedTargets) {
 			const key = `${target.mediaType}:${target.tmdbId}`;
@@ -1518,6 +1601,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 		const exact = [] as Array<{
 			mediaType: "movie" | "series";
 			tmdbId: number;
+			tvdbId?: number | null;
 			coordinate: string;
 			sectionTitle: string;
 			observedValue: number;
@@ -1527,6 +1611,24 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			published.metadata.ambiguousTmdbCandidates === null
 		)
 			return { available: false };
+		if (run) {
+			const source = autoTagSource(instance);
+			if (
+				!coordinates ||
+				source !== autoTagSource(currentInstance) ||
+				before!.generationMetadata !== after!.generationMetadata
+			)
+				return { available: false };
+			if (proof?.metadata !== before!.generationMetadata)
+				autoTagLedgers.set(run, {
+					prisma,
+					source,
+					generationId: published.generationId,
+					publishedAt: published.publishedAt.getTime(),
+					metadata: before!.generationMetadata!,
+					coordinates,
+				});
+		}
 		const ambiguousTmdbCandidates = new Set(
 			published.metadata.publicationLevel === "positive-only"
 				? (published.metadata.ambiguousTmdbCandidates ?? []).map(
@@ -1541,6 +1643,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			const matchingRows = rowsByMediaTypeAndTmdbId.get(key) ?? [];
 			if (targets.length !== 1 || matchingRows.length !== 1) continue;
 			const target = targets[0]!;
+			if (coordinates && coordinates.get(key) !== ledgerCoordinate(target)) continue;
 			const row = matchingRows[0]!;
 			const sectionTitle = published.metadata.sections.find(
 				(section) => section.key === target.sectionId,
@@ -1561,6 +1664,7 @@ export async function loadTargetScopedPlexWatchCountMutationEvidenceBatch(
 			exact.push({
 				mediaType: requestedTarget.mediaType,
 				tmdbId: requestedTarget.tmdbId,
+				...(input.requireViewerReconciliation ? { tvdbId: target.tvdbId } : {}),
 				coordinate: `${target.sectionId}:${target.ratingKey}`,
 				sectionTitle,
 				observedValue: row.watchCount,

@@ -18,8 +18,15 @@ import type { ArrClient, ArrClientFactory } from "../arr/client-factory.js";
 import type { Encryptor } from "../auth/encryption.js";
 import { arrLabelWritePending } from "../label-sync/label-target-fence.js";
 import { triggerLabelSyncForItem } from "../label-sync/trigger-for-item.js";
-import { buildEvalContextWithHealth } from "../library-cleanup/cleanup-executor.js";
-import type { RuleEvaluationState } from "../library-cleanup/rule-evaluators.js";
+import {
+	buildEvalContextWithHealth,
+	loadTargetScopedPlexWatchCountFacts,
+} from "../library-cleanup/cleanup-executor.js";
+import { providerFactGrantDigest } from "../library-cleanup/provider-cache-evidence.js";
+import {
+	decideProviderWatchCountFact,
+	type RuleEvaluationState,
+} from "../library-cleanup/rule-evaluators.js";
 import type { CacheItemForEval, EvalContext } from "../library-cleanup/types.js";
 import type { PrismaClient, ServiceInstance } from "../prisma.js";
 import {
@@ -148,9 +155,12 @@ export async function executeAutoTagRule(opts: ExecuteOpts): Promise<AutoTagRunR
 	let totalFailures = 0;
 	let totalSkipped = 0;
 	const previewItems: AutoTagPreviewResponse["items"] = [];
+	// A preview and a later execution must each verify their own Plex publication.
+	const autoTagRun = {};
 
 	for (const instance of instances) {
 		const result = await processInstance({
+			autoTagRun,
 			dryRun: opts.dryRun,
 			previewItems,
 			rule,
@@ -232,6 +242,7 @@ export async function executeAutoTagRule(opts: ExecuteOpts): Promise<AutoTagRunR
 }
 
 interface ProcessInstanceArgs {
+	autoTagRun: object;
 	dryRun?: boolean;
 	previewItems: AutoTagPreviewResponse["items"];
 	rule: AutoTagRuleInput;
@@ -253,6 +264,105 @@ interface ProcessInstanceResult {
 	skipped?: number;
 }
 
+// A failed aggregate scan may still have one verified V6 count per title.
+// Never convert that observation into a general-purpose Plex map.
+function partialCountThreshold({ rule, failedSources, evalCtx }: ProcessInstanceArgs) {
+	const { count, operator } = rule.parameters;
+	if (
+		rule.ruleType !== "plex_watch_count" ||
+		operator !== "greater_than" ||
+		typeof count !== "number" ||
+		!Number.isSafeInteger(count) ||
+		count < 0 ||
+		rule.operator ||
+		rule.conditions?.length ||
+		rule.plexLibraryFilter?.length ||
+		failedSources.size !== 1 ||
+		!failedSources.has("plex") ||
+		evalCtx.plexMap ||
+		evalCtx.providerWatchCountFacts
+	)
+		return;
+	return count;
+}
+
+async function readPartialCounts(
+	args: ProcessInstanceArgs,
+	items: readonly CacheItemForEval[],
+): Promise<EvalContext> {
+	const { prisma, arrClientFactory, encryptor, log, rule } = args;
+	try {
+		const providerWatchCountFacts = await loadTargetScopedPlexWatchCountFacts(
+			{ prisma, arrClientFactory, encryptor, log },
+			rule.userId,
+			items,
+			"single-partial",
+			args.autoTagRun,
+		);
+		return { now: new Date(), providerWatchCountFacts };
+	} catch {
+		log.warn("Could not verify target-specific Plex counts for Auto-Tag");
+		return { now: new Date() };
+	}
+}
+
+function partialCountDecision(
+	item: CacheItemForEval,
+	count: number,
+	ctx: EvalContext,
+	userId: string,
+): { state: RuleEvaluationState; grant?: string } {
+	const unknown = { state: "unknown" } as const;
+	type MediaIds = { tmdbId?: number; tvdbId?: number };
+	const data = safeJsonParse<MediaIds & { remoteIds?: MediaIds }>(item.data);
+	const id = data?.remoteIds?.tmdbId ?? data?.tmdbId;
+	const tvdb = data?.remoteIds?.tvdbId ?? data?.tvdbId;
+	if (
+		!id ||
+		!Number.isSafeInteger(id) ||
+		id < 1 ||
+		(data?.remoteIds !== undefined &&
+			(!data.remoteIds || typeof data.remoteIds !== "object" || Array.isArray(data.remoteIds))) ||
+		(data?.remoteIds?.tmdbId !== undefined && id !== data.remoteIds.tmdbId) ||
+		(data?.tmdbId !== undefined && id !== data.tmdbId)
+	)
+		return unknown;
+	const facts = ctx.providerWatchCountFacts?.get(`${item.itemType}:${id}`);
+	const fact = facts?.[0];
+	if (
+		facts?.length !== 1 ||
+		!fact?.targetScoped ||
+		(item.itemType === "series" &&
+			(!tvdb ||
+				!Number.isSafeInteger(tvdb) ||
+				tvdb < 1 ||
+				tvdb !== fact.tvdbId ||
+				(data?.tvdbId !== undefined && data.tvdbId !== tvdb) ||
+				(data?.remoteIds?.tvdbId !== undefined && data.remoteIds.tvdbId !== tvdb))) ||
+		fact.userId !== userId ||
+		fact.status.availability !== "partial"
+	)
+		return unknown;
+	const decision = decideProviderWatchCountFact(
+		item,
+		{ operator: "greater_than", count },
+		ctx,
+		"PLEX",
+	);
+	if (decision.kind !== "known") return unknown;
+	if (!decision.matched) return { state: "false" };
+	if (decision.grant?.basis !== "exact") return unknown;
+	return {
+		state: "true",
+		grant: providerFactGrantDigest([
+			{
+				...decision.grant,
+				coordinate: JSON.stringify([fact.coordinate, fact.tvdbId ?? null]),
+			},
+		]),
+	};
+}
+
 async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstanceResult> {
 	const {
 		rule,
@@ -267,10 +377,12 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 	} = args;
 
 	// Retain only target coordinates; full ARR payloads are fetched again before writing.
-	const matched: Array<{ item: Pick<CacheItemForEval, "arrItemId" | "itemType"> }> = [];
+	const matched: Array<{ item: Pick<CacheItemForEval, "arrItemId" | "itemType">; grant?: string }> =
+		[];
+	const threshold = partialCountThreshold(args);
 	const usesNativePresence = collectNativePresenceInstances([rule]).length > 0;
 	const usesFileEvidence = instance.service === "RADARR" && autoTagRuleUsesFileEvidence(rule);
-	const usesWriteEvidence = usesNativePresence || usesFileEvidence;
+	const usesWriteEvidence = usesNativePresence || usesFileEvidence || threshold !== undefined;
 	let totalScanned = 0;
 	let skipped = 0;
 	let cursor: string | undefined;
@@ -304,6 +416,7 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 
 		if (batch.length === 0) break;
 		totalScanned += batch.length;
+		const counts = threshold !== undefined ? await readPartialCounts(args, batch) : undefined;
 
 		for (const item of batch) {
 			// Parse the data blob once per item — needed for excludeTags + tag merge.
@@ -314,10 +427,19 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 			}
 
 			const cacheItem = item as CacheItemForEval;
-			const state = evaluateAgainstRule(cacheItem, rule, instance.service, evalCtx, failedSources);
+			const scoped =
+				counts && threshold !== undefined
+					? partialCountDecision(cacheItem, threshold, counts, rule.userId)
+					: undefined;
+			const state =
+				scoped?.state ??
+				evaluateAgainstRule(cacheItem, rule, instance.service, evalCtx, failedSources);
 			if (state === "true")
-				matched.push({ item: { arrItemId: item.arrItemId, itemType: item.itemType } });
-			if (state === "unknown" && (args.dryRun || usesNativePresence)) skipped++;
+				matched.push({
+					item: { arrItemId: item.arrItemId, itemType: item.itemType },
+					grant: scoped?.grant,
+				});
+			if (state === "unknown" && (args.dryRun || usesNativePresence || counts)) skipped++;
 			if (args.dryRun && state !== "false" && args.previewItems.length < 200) {
 				args.previewItems.push({
 					instanceId: item.instanceId,
@@ -369,7 +491,7 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 
 	let applied = 0;
 	let failures = 0;
-	for (const { item } of matched) {
+	for (const { item, grant } of matched) {
 		const releaseTarget = await acquireAutoTagTargetLock(instance, item.arrItemId);
 		try {
 			if (await arrLabelWritePending(prisma, instance, item.arrItemId))
@@ -399,61 +521,67 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 					},
 				});
 			let { fullItem, item: latestItem } = await loadCurrentItem();
-			let latestTags = extractTagIds(fullItem);
+			let latestTags = liveTagIds(fullItem, threshold !== undefined);
 			if (isExcludedByRule(latestItem.title, latestTags, rule.excludeTags, compiledTitleRegexes)) {
 				continue;
 			}
-			const latestEvidence = await buildRuleEvalContext({
-				rule,
-				prisma,
-				arrClientFactory,
-				encryptor,
-				log,
-				previousNativePresence: evalCtx.nativePresence,
-			});
-			if (
-				evaluateAgainstRule(
-					latestItem,
-					rule,
-					instance.service,
-					latestEvidence.ctx,
-					latestEvidence.failedSources,
-				) !== "true"
-			) {
-				if (usesWriteEvidence) skipped++;
-				continue;
-			}
-			if (usesWriteEvidence && !(await isCurrentAutoTagTarget(prisma, rule.userId, instance))) {
-				skipped++;
-				continue;
-			}
-			const assertNativeAuthority = async () => {
-				if (usesFileEvidence) {
-					({ fullItem, item: latestItem } = await loadCurrentItem());
-					latestTags = extractTagIds(fullItem);
-					if (
-						isExcludedByRule(latestItem.title, latestTags, rule.excludeTags, compiledTitleRegexes)
-					)
-						throw new AutoTagAuthorityChangedError();
+			const checkEvidence = async (previousNativePresence?: NativePresenceContext) => {
+				if (threshold !== undefined) {
+					const counts = await readPartialCounts(args, [latestItem]);
+					const current = partialCountDecision(latestItem, threshold, counts, rule.userId);
+					return { matches: !!grant && grant === current.grant, nativePresence: undefined, counts };
 				}
-				const boundaryEvidence = await buildRuleEvalContext({
+				const evidence = await buildRuleEvalContext({
 					rule,
 					prisma,
 					arrClientFactory,
 					encryptor,
 					log,
-					previousNativePresence: latestEvidence.ctx.nativePresence,
+					previousNativePresence,
 				});
-				if (
-					evaluateAgainstRule(
-						latestItem,
-						rule,
-						instance.service,
-						boundaryEvidence.ctx,
-						boundaryEvidence.failedSources,
-					) !== "true" ||
-					!(await isCurrentAutoTagTarget(prisma, rule.userId, instance))
-				)
+				return {
+					matches:
+						evaluateAgainstRule(
+							latestItem,
+							rule,
+							instance.service,
+							evidence.ctx,
+							evidence.failedSources,
+						) === "true",
+					nativePresence: evidence.ctx.nativePresence,
+				};
+			};
+			const latest = await checkEvidence(evalCtx.nativePresence);
+			if (
+				!latest.matches ||
+				(usesWriteEvidence && !(await isCurrentAutoTagTarget(prisma, rule.userId, instance)))
+			) {
+				if (usesWriteEvidence) skipped++;
+				continue;
+			}
+			const assertWriteAuthority = async (destinationTagId?: number) => {
+				if (usesFileEvidence || threshold !== undefined) {
+					({ fullItem, item: latestItem } = await loadCurrentItem());
+					latestTags = liveTagIds(fullItem, threshold !== undefined);
+					if (
+						isExcludedByRule(latestItem.title, latestTags, rule.excludeTags, compiledTitleRegexes)
+					)
+						throw new AutoTagAuthorityChangedError();
+				}
+				// The tag listing may have raced a removal. Only a fresh live
+				// no-op can skip the final Plex check. Creation has no id yet.
+				const alreadyTagged =
+					threshold !== undefined &&
+					destinationTagId !== undefined &&
+					latestTags.includes(destinationTagId);
+				// Rebind a no-op to the original movie or series. Never reuse the
+				// earlier counts to authorize tag creation or a resource update.
+				const matches = alreadyTagged
+					? latest.counts &&
+						!!grant &&
+						partialCountDecision(latestItem, threshold, latest.counts, rule.userId).grant === grant
+					: (await checkEvidence(latest.nativePresence)).matches;
+				if (!matches || !(await isCurrentAutoTagTarget(prisma, rule.userId, instance)))
 					throw new AutoTagAuthorityChangedError();
 			};
 			// The callback runs after the remote tag listing, immediately before creation.
@@ -462,9 +590,9 @@ async function processInstance(args: ProcessInstanceArgs): Promise<ProcessInstan
 				instance,
 				arrClient,
 				rule.tagName,
-				usesWriteEvidence ? assertNativeAuthority : undefined,
+				usesWriteEvidence ? assertWriteAuthority : undefined,
 			);
-			if (usesWriteEvidence) await assertNativeAuthority();
+			if (usesWriteEvidence) await assertWriteAuthority(tagId);
 			if (latestTags.includes(tagId)) {
 				applied++;
 				continue;
@@ -605,6 +733,18 @@ function isExcludedByRule(
 ): boolean {
 	if (excludeTitlePatterns.some((pattern) => pattern.test(title))) return true;
 	return excludeTags?.some((tagId) => tags.includes(tagId)) ?? false;
+}
+
+function liveTagIds(item: Record<string, unknown>, requireComplete: boolean): number[] {
+	if (!requireComplete) return extractTagIds(item);
+	const tags = item.tags;
+	if (
+		!Array.isArray(tags) ||
+		new Set(tags).size !== tags.length ||
+		!tags.every((id) => Number.isSafeInteger(id) && id > 0)
+	)
+		throw new AutoTagAuthorityChangedError();
+	return tags;
 }
 
 function extractTagIds(parsed: unknown): number[] {

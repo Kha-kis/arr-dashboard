@@ -730,7 +730,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 
 		const serialized = captured.serialized();
 		expect(serialized).toContain("library section coverage incomplete");
-		expect(serialized).toContain("skipping eviction");
+		expect(serialized).toContain("collection has incomplete evidence");
 		for (const canary of canaries) expect(serialized).not.toContain(canary);
 	});
 
@@ -1052,6 +1052,54 @@ describe("collectPlexCacheLiveEvidence", () => {
 		expect(result.kind).toBe("unpublished");
 	});
 
+	it.each(["stable", "swap", "order", "replacement"] as const)(
+		"compares event-to-title bindings, not just totals (%s)",
+		async (mode) => {
+			const client = receiptCollectionClient({
+				sections: [{ key: "1", title: "Movies", type: "movie" }],
+				itemsBySection: {
+					"1": [101, 102].map((id) => ({
+						ratingKey: String(id),
+						title: `Film${id}`,
+						type: "movie",
+						Guid: [{ id: `tmdb://${id}` }],
+						viewCount: 1,
+					})),
+				},
+			});
+			let pass = 0;
+			client.getHistory = vi.fn(async () => {
+				const later = pass++ > 0;
+				const data = [101, 102].map((id) => ({
+					historyKey: `/status/sessions/history/${id + (mode === "replacement" && later ? 2 : 0)}`,
+					librarySectionID: "1",
+					accountID: 1,
+					type: "movie",
+					ratingKey: String(id),
+					title: `Film${id}`,
+					viewedAt: 1_750_000_000,
+					...(id === (mode === "swap" && later ? 101 : 102)
+						? { ratingKeyFallback: true as const }
+						: {}),
+				}));
+				return mode === "order" && later ? data.reverse() : data;
+			});
+			const result = await collectSettledPlexCacheLiveEvidence(client, "fixture", silentLog);
+			expect(result.kind).toBe("positive-observation");
+			if (result.kind !== "positive-observation") return;
+			const moving = mode === "swap" || mode === "replacement";
+			const receipt = evaluateProviderCoverageReceipt(result.receipt);
+			expect(receipt.domains?.get("library-inventory")?.evidence).toBe("complete");
+			expect(receipt.domains?.get("watch-count")?.evidence).toBe(moving ? "unknown" : "complete");
+			expect(receipt.domains?.get("watch-attribution")?.evidence).toBe(
+				moving ? "unknown" : "positive-only",
+			);
+			expect(
+				result.receipt.domains.find((d) => d.domain === "watch-attribution")?.units.length,
+			).toBe(moving ? 1 : 2);
+		},
+	);
+
 	it("isolates account lookup failure to watch attribution", async () => {
 		const client = positiveObservationClient({});
 		client.getAccounts = vi.fn().mockRejectedValue(new Error("accounts unavailable"));
@@ -1153,6 +1201,111 @@ describe("collectPlexCacheLiveEvidence", () => {
 		).toMatchObject({ evidence: "positive-only", valueSemantics: "lower-bound" });
 	});
 
+	it.each([false, true])(
+		"reconciles playback per Plex copy before grouping, reversed %s",
+		async (reversed) => {
+			const copies = [
+				{
+					ratingKey: "101",
+					title: "A",
+					type: "movie",
+					Guid: [{ id: "tmdb://42" }],
+					viewCount: 1,
+					lastViewedAt: 123,
+				},
+				{ ratingKey: "102", title: "B", type: "movie", Guid: [{ id: "tmdb://42" }], viewCount: 1 },
+			];
+			const collect = (items: typeof copies) =>
+				collectPlexCacheLiveEvidence(
+					receiptCollectionClient({
+						sections: [{ key: "1", type: "movie", title: "Movies" }],
+						itemsBySection: { "1": items },
+						history: [
+							{
+								ratingKey: "101",
+								historyKey: "/status/sessions/history/1",
+								type: "movie",
+								accountID: 1,
+								viewedAt: 123,
+								librarySectionID: "1",
+							},
+						],
+					}),
+					"inst",
+					silentLog,
+				);
+			expect((await collect(copies.slice(0, 1))).kind).toBe("authoritative-snapshot");
+			const result = await collect(reversed ? copies.reverse() : copies);
+			expect(result.kind).toBe("positive-observation");
+			if (result.kind !== "positive-observation") return;
+			expect(result.observation.rows).toMatchObject([
+				{ lastWatchedAt: null, watchedByUsers: '["Alice"]' },
+			]);
+			expect(result.receipt.domains.find((d) => d.domain === "watch-attribution")).toMatchObject({
+				evidence: "positive-only",
+				units: [{ sourceBindings: 1 }, { rawObserved: 2, sourceBindings: 1 }],
+			});
+		},
+	);
+
+	it("records rejected movie bindings even when the list says collection", async () => {
+		const rejected = {
+			type: "collection",
+			ratingKey: "108",
+			title: "Uncertain",
+			rejectedMappings: [42],
+		};
+		const client = receiptCollectionClient({
+			sections: [{ key: "1", type: "movie", title: "Films" }],
+			itemsBySection: {
+				"1": [
+					rejected,
+					{
+						ratingKey: "101",
+						title: "Film",
+						type: "movie",
+						Guid: [{ id: "tmdb://42" }],
+						viewCount: 2,
+					},
+				],
+			},
+		});
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.ambiguousTmdbCandidates).toEqual(
+			expect.arrayContaining([
+				{ mediaType: "movie", tmdbId: 42 },
+				{ mediaType: "series", tmdbId: 42 },
+			]),
+		);
+	});
+	it("preserves mapping while withholding conflicting play observations", async () => {
+		const item = {
+			type: "movie",
+			ratingKey: "101",
+			title: "Film",
+			Guid: [{ id: "tmdb://42" }],
+			playbackConflict: true,
+			viewCount: 0,
+		};
+		const client = receiptCollectionClient({
+			sections: [{ key: "1", type: "movie", title: "Films" }],
+			itemsBySection: { "1": [item] },
+		});
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.receipt.domains.find((d) => d.domain === "watch-attribution")).toMatchObject({
+			evidence: "unknown",
+		});
+		expect(result.receipt.domains.find((d) => d.domain === "watch-count")).toMatchObject({
+			evidence: "unknown",
+		});
+		expect(result.receipt.domains.find((d) => d.domain === "mapping")).toMatchObject({
+			evidence: "complete",
+		});
+	});
 	it("accounts for duplicate source bindings separately from canonical entities", async () => {
 		const result = await collectPlexCacheLiveEvidence(
 			receiptCollectionClient({
@@ -2005,7 +2158,9 @@ describe("collectPlexCacheLiveEvidence", () => {
 
 		const result = await collectPlexCacheLiveEvidence(mockClient, "inst-1", silentLog);
 
-		expect(result.snapshot?.rows).toEqual([
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toEqual([
 			expect.objectContaining({
 				tmdbId: 12345,
 				watchCount: 3,
@@ -2264,7 +2419,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 			),
 			getHistory: vi.fn().mockResolvedValue([
 				{
-					ratingKey: "stale",
+					ratingKey: "410002",
 					title: "Stale Movie",
 					type: "movie",
 					viewedAt: 1_700_000_000,
@@ -2321,8 +2476,8 @@ describe("collectPlexCacheLiveEvidence", () => {
 			),
 			getHistory: vi.fn().mockResolvedValue([
 				{
-					ratingKey: "stale-episode",
-					grandparentRatingKey: "stale-show",
+					ratingKey: "410003",
+					grandparentRatingKey: "410004",
 					title: "Stale Episode",
 					type: "episode",
 					viewedAt: 1_700_000_000,
@@ -2359,7 +2514,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 			Guid: [{ id: "tmdb://42" }],
 		};
 		const importedMovie = {
-			ratingKey: "imported",
+			ratingKey: "410006",
 			title: "Imported Movie",
 			type: "movie",
 			Guid: [{ id: "tmdb://84" }],
@@ -2377,7 +2532,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 				.mockResolvedValueOnce(completeCoverage([currentMovie, importedMovie])),
 			getHistory: vi.fn().mockResolvedValue([
 				{
-					ratingKey: "imported",
+					ratingKey: "410006",
 					title: "Imported Movie",
 					type: "movie",
 					viewedAt: 1_700_000_000,
@@ -2811,7 +2966,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 			),
 			getHistory: vi.fn().mockResolvedValue([
 				{
-					ratingKey: "stale",
+					ratingKey: "410002",
 					title: "Stale Movie",
 					type: "movie",
 					viewedAt: 1_700_000_000,
@@ -2972,7 +3127,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 			expect.objectContaining({
 				incompleteReasons: expect.objectContaining({ currentItemsWithoutTmdbMetadata: 1 }),
 			}),
-			"Plex cache: skipping eviction because the refreshed inventory was incomplete",
+			"Plex cache: collection has incomplete evidence",
 		);
 	});
 
@@ -3155,7 +3310,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 					{
 						historyKey: "history-stale-supported",
 						type: "movie",
-						ratingKey: "stale-supported",
+						ratingKey: "410005",
 						librarySectionID: "movies",
 						accountID: 1,
 						viewedAt: 1_700_000_002,
@@ -3249,7 +3404,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 					{
 						historyKey: "retained-deleted-movie",
 						type: "movie",
-						ratingKey: "movie-deleted",
+						ratingKey: "410001",
 						librarySectionID: "movies",
 						accountID: 1,
 						viewedAt: 1_700_000_000,
@@ -3294,7 +3449,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 					ratingKey: "show-current",
 				},
 			]);
-			expect(result.snapshot?.rows.map((row) => row.ratingKey)).not.toContain("movie-deleted");
+			expect(result.snapshot?.rows.map((row) => row.ratingKey)).not.toContain("410001");
 			expect(result.inventoryTargets?.map((target) => target.ratingKey)).not.toContain(
 				"personal-current",
 			);
@@ -3380,11 +3535,15 @@ describe("collectPlexCacheLiveEvidence", () => {
 					.mockImplementation((key: string) =>
 						completeCoverage(key === "1" ? [supportedMovie] : [personalMediaItem]),
 					),
-				getHistory: vi
-					.fn()
-					.mockResolvedValue([
-						{ type: "movie", ratingKey: "personal-1", accountID: 1, viewedAt: 1_700_000_000 },
-					]),
+				getHistory: vi.fn().mockResolvedValue([
+					{
+						type: "movie",
+						ratingKey: "personal-1",
+						librarySectionID: "2",
+						accountID: 1,
+						viewedAt: 1_700_000_000,
+					},
+				]),
 				verifyHistorySnapshot: vi.fn().mockResolvedValue(undefined),
 				getOnDeck: vi.fn().mockResolvedValue([]),
 			} as unknown as PlexClient;
@@ -3643,7 +3802,7 @@ describe("collectPlexCacheLiveEvidence", () => {
 			const mockClient = clientWith([
 				{
 					type: "movie",
-					ratingKey: "stale",
+					ratingKey: "410002",
 					librarySectionID: "1",
 					accountID: 1,
 					viewedAt: 1_700_000_000,
@@ -3683,6 +3842,374 @@ describe("collectPlexCacheLiveEvidence", () => {
 			expect(result.snapshot?.rows).toHaveLength(1);
 			expect(result.snapshot?.rows[0]).toEqual(expect.objectContaining({ tmdbId: 42 }));
 		});
+	});
+});
+
+it("orders mixed attribution reasons exactly as the generation readers require", async () => {
+	const movie = { ratingKey: "140", title: "Film", type: "movie", Guid: [{ id: "tmdb://42" }] };
+	const history = { type: "movie", viewedAt: 1_700_000_000, title: "Film" };
+	const client = receiptCollectionClient({
+		sections: [{ key: "7", title: "Library", type: "movie" }],
+		itemsBySection: { "7": [movie] },
+		history: [
+			{ ...history, ratingKey: "", accountID: 1 },
+			{ ...history, ratingKey: "140", accountID: 99 },
+		],
+	});
+	const result = await collectSettledPlexCacheLiveEvidence(client, "inst-1", silentLog);
+	expect(result.kind).toBe("positive-observation");
+	if (result.kind !== "positive-observation") return;
+	expect(result.observation.partialReasons).toEqual([
+		{ code: "historyItemsWithUnknownAccounts", count: 1 },
+		{ code: "historyItemsWithoutUsableMediaKey", count: 1 },
+	]);
+});
+
+it.each([
+	["direct show ID on a movie", "movie", { type: "episode", grandparentRatingKey: "140" }],
+	[
+		"derived show ID on a movie",
+		"movie",
+		{ type: "episode", grandparentRatingKey: "140", grandparentKeyDerived: true },
+	],
+	["movie ID on a show", "show", { type: "movie", ratingKey: "140" }],
+	["different movie section", "movie", { type: "movie", ratingKey: "140", librarySectionID: "8" }],
+	[
+		"different show section",
+		"show",
+		{ type: "episode", grandparentRatingKey: "140", librarySectionID: "8" },
+	],
+	[
+		"derived show without section",
+		"show",
+		{
+			type: "episode",
+			grandparentRatingKey: "140",
+			grandparentKeyDerived: true,
+			librarySectionID: undefined,
+		},
+	],
+	[
+		"contradictory path to another show",
+		"show",
+		{ type: "episode", grandparentRatingKey: "140", grandparentKeyConflict: true },
+	],
+	[
+		"contradictory removed ID",
+		"show",
+		{ type: "episode", grandparentRatingKey: "999", grandparentKeyConflict: true },
+	],
+] as const)(
+	"withholds a %s without losing the independent inventory",
+	async (_name, type, fields) => {
+		const client = receiptCollectionClient({
+			sections: [{ key: "7", title: "Library", type }],
+			itemsBySection: {
+				"7": [{ ratingKey: "140", title: "Current", type, Guid: [{ id: "tmdb://42" }] }],
+			},
+			history: [
+				{
+					ratingKey: "142",
+					librarySectionID: "7",
+					title: "History",
+					viewedAt: 1_700_000_000,
+					accountID: 1,
+					...fields,
+				},
+			],
+		});
+		const result = await collectPlexCacheLiveEvidence(client, "inst-1", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toEqual([
+			expect.objectContaining({ watchCount: 0, watchedByUsers: "[]", lastWatchedAt: null }),
+		]);
+		expect(result.receipt.domains).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ domain: "library-inventory", evidence: "complete" }),
+				expect.objectContaining({ domain: "watch-attribution", evidence: "unknown" }),
+			]),
+		);
+	},
+);
+
+describe("recover current episode history from an independently verified child", () => {
+	const child = {
+		type: "episode",
+		ratingKey: "142",
+		parentRatingKey: "141",
+		grandparentRatingKey: "140",
+		librarySectionID: "7",
+		guid: "plex://episode/one",
+		Guid: [{ id: "tvdb://24" }],
+	};
+	const play = {
+		historyKey: "/status/sessions/history/11",
+		type: "episode",
+		ratingKey: "142",
+		parentRatingKey: "141",
+		librarySectionID: "7",
+		accountID: 1,
+		viewedAt: 1_700_000_000,
+	};
+	function fixture(history: unknown[] = [play]) {
+		const client = receiptCollectionClient({
+			sections: [{ key: "7", type: "show", title: "TV" }],
+			itemsBySection: {
+				"7": [
+					{
+						ratingKey: "140",
+						type: "show",
+						title: "Show",
+						Guid: [{ id: "tmdb://42" }],
+						viewCount: 2,
+					},
+				],
+			},
+			history,
+		});
+		const read = vi.fn().mockResolvedValue([child]);
+		client.getTargetMetadataBatch = read;
+		return { client, read };
+	}
+	it.each([
+		[
+			{ id: 1, name: "Alice" },
+			{ id: 1, name: "Bob" },
+		],
+		[
+			{ id: 1, name: "Alice" },
+			{ id: 2, name: "ALICE" },
+		],
+		[{ id: 1, name: "  " }],
+	])("withholds ambiguous account identities %#", async (...accounts) => {
+		const { client, read } = fixture([{ ...play, grandparentRatingKey: "140" }]);
+		vi.mocked(client.getAccounts).mockResolvedValue(accounts);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]", lastWatchedAt: null }]);
+		expect(result.observation.partialReasons).toContainEqual({
+			code: "historyItemsWithUnknownAccounts",
+			count: 1,
+		});
+		expect(read).not.toHaveBeenCalled();
+	});
+	it("logs the current domains without blaming inventory for a history gap", async () => {
+		const { client } = fixture([{ ...play, ratingKey: "" }]);
+		const captured = pinoCapture();
+		await collectPlexCacheLiveEvidence(client, "inst", captured.log);
+		const output = captured.serialized();
+		expect(output).not.toContain("inventory was incomplete");
+		expect(output).toContain('"library-inventory":"complete"');
+		expect(output).toContain('"watch-attribution":"unknown"');
+		expect(output).toContain('"itemsWithUnexplainedPlayback":1');
+		expect(output).not.toContain(play.historyKey);
+		expect(output).not.toContain("Alice");
+	});
+	it("rejects a noncanonical season identity even when both metadata reads agree", async () => {
+		const { client, read } = fixture([{ ...play, parentRatingKey: undefined }]);
+		read.mockResolvedValue([{ ...child, parentRatingKey: "invalid" }]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind === "positive-observation")
+			expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]" }]);
+	});
+	it.each([
+		[{ ...play, viewedAt: 0 }],
+		[{ ...play, viewedAt: -1, grandparentRatingKey: "140" }],
+		[{ ...play, viewedAt: 1.5, grandparentRatingKey: "140" }],
+		[{ ...play, viewedAt: Number.MAX_SAFE_INTEGER }],
+		[{ ...play, ratingKey: "140", grandparentRatingKey: "140" }],
+		[{ ...play, parentRatingKey: "140", grandparentRatingKey: "140" }],
+		[{ ...play, parentRatingKey: "142", grandparentRatingKey: "140" }],
+		[{ ...play, grandparentRatingKey: " 140 " }],
+		[{ ...play, grandparentRatingKey: "bad" }],
+		[{ ...play, grandparentRatingKey: "150", grandparentKeyDerived: true }],
+	])("never calls unusable identifiers deleted or bad times historical %#", async (row) => {
+		const { client } = fixture([row]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]", lastWatchedAt: null }]);
+		expect(result.observation.partialReasons).toContainEqual({
+			code: "historyItemsWithoutUsableMediaKey",
+			count: 1,
+		});
+	});
+	it.each([
+		{ grandparentRatingKey: "150" },
+		{ grandparentRatingKey: "140", parentRatingKey: "149" },
+		{ grandparentRatingKey: "140", librarySectionID: "8" },
+		{ grandparentRatingKey: "150", ratingKey: "144" },
+	])("withholds every side of a competing child or season binding %#", async (change) => {
+		const { client } = fixture([
+			play,
+			{ ...play, historyKey: "/status/sessions/history/12", ...change },
+		]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]", lastWatchedAt: null }]);
+		expect(result.observation.partialReasons).toContainEqual({
+			code: "historyItemsWithoutUsableMediaKey",
+			count: 2,
+		});
+	});
+	it.each([true, false])(
+		"checks recovered season conflicts when neither play carries a season (conflicting %s)",
+		async (conflict) => {
+			const client = receiptCollectionClient({
+				sections: [{ key: "7", type: "show", title: "TV" }],
+				itemsBySection: {
+					"7": ["140", "240"].map((key) => ({
+						ratingKey: key,
+						type: "show",
+						title: key,
+						Guid: [{ id: `tmdb://${key}` }],
+						viewCount: 1,
+					})),
+				},
+				history: ["142", "242"].map((key) => ({
+					...play,
+					ratingKey: key,
+					parentRatingKey: undefined,
+					historyKey: `/status/sessions/history/${key}`,
+				})),
+			});
+			client.getTargetMetadataBatch = vi.fn().mockResolvedValue([
+				child,
+				{
+					...child,
+					ratingKey: "242",
+					grandparentRatingKey: "240",
+					parentRatingKey: conflict ? "141" : "241",
+					guid: "plex://episode/two",
+					Guid: [{ id: "tvdb://25" }],
+				},
+			]);
+			const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+			if (conflict) {
+				expect(result.kind).toBe("positive-observation");
+				if (result.kind !== "positive-observation") return;
+				expect(result.observation.rows.map((row) => row.watchedByUsers)).toEqual(["[]", "[]"]);
+				expect(result.observation.partialReasons).toContainEqual({
+					code: "historyItemsWithoutUsableMediaKey",
+					count: 2,
+				});
+			} else {
+				expect(result.kind).toBe("authoritative-snapshot");
+				if (result.kind === "authoritative-snapshot")
+					expect(result.snapshot.rows.map((row) => row.watchedByUsers)).toEqual([
+						'["Alice"]',
+						'["Alice"]',
+					]);
+			}
+		},
+	);
+	it.each(["140", "240"])(
+		"checks a competing children path against a verified episode in %s",
+		async (hint) => {
+			const { client } = fixture([{ ...play, grandparentRatingKey: "", grandparentKeyHint: hint }]);
+			const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+			expect(result.kind).toBe("positive-observation");
+			if (result.kind === "positive-observation")
+				expect(result.observation.rows[0]?.watchedByUsers).toBe(
+					hint === "140" ? '["Alice"]' : "[]",
+				);
+		},
+	);
+	it("does not use one dated viewer to explain two plays or authorize age", async () => {
+		const { client } = fixture([{ ...play, grandparentRatingKey: "140" }]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toMatchObject([
+			{ watchCount: 2, watchedByUsers: '["Alice"]', lastWatchedAt: null },
+		]);
+		expect(result.receipt.domains.find((d) => d.domain === "watch-attribution")).toMatchObject({
+			evidence: "positive-only",
+			units: [{ sourceBindings: 1 }, { rawObserved: 1, sourceBindings: 0 }],
+		});
+		expect(result.receipt.domains.find((d) => d.domain === "watch-count")?.evidence).toBe(
+			"complete",
+		);
+	});
+	it("fully covers repeated plays after corroboration, with one batched lookup per read", async () => {
+		const { client, read } = fixture([
+			play,
+			{
+				...play,
+				historyKey: "/status/sessions/history/12",
+				grandparentRatingKey: "140",
+				grandparentKeyFallback: true,
+			},
+		]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("authoritative-snapshot");
+		if (result.kind !== "authoritative-snapshot") return;
+		expect(result.snapshot.rows).toMatchObject([
+			{ ratingKey: "140", watchedByUsers: '["Alice"]', watchCount: 2 },
+		]);
+		expect(evaluateProviderCoverageReceipt(result.receipt)).toMatchObject({
+			valid: true,
+			complete: true,
+		});
+		expect(read).toHaveBeenCalledTimes(2);
+		expect(read.mock.calls.map((args) => args[0])).toEqual([["142"], ["142"]]);
+	});
+	it.each([
+		{ librarySectionID: "2" },
+		{ type: "movie" },
+		{ parentRatingKey: "143" },
+		{ ratingKey: "150" },
+		{ grandparentRatingKey: "222" },
+		{ guid: "plex://episode/replacement" },
+		{ Guid: [{ id: "tvdb://25" }] },
+	])("keeps conflicting or unstable metadata unresolved %#", async (change) => {
+		const { client, read } = fixture();
+		read.mockResolvedValueOnce([child]).mockResolvedValueOnce([{ ...child, ...change }]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind !== "positive-observation") return;
+		expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]", lastWatchedAt: null }]);
+		expect(result.observation.partialReasons).toContainEqual({
+			code: "historyItemsWithoutUsableMediaKey",
+			count: 1,
+		});
+	});
+	it("withholds a conflicting canonical path rather than attributing it to either series", async () => {
+		const { client, read } = fixture([
+			{ ...play, grandparentRatingKey: "140", grandparentKeyFallback: true },
+		]);
+		read.mockResolvedValue([{ ...child, grandparentRatingKey: "700" }]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind === "positive-observation")
+			expect(result.observation.rows[0]?.watchedByUsers).toBe("[]");
+	});
+	it.each([
+		{ ratingKey: "" },
+		{ ratingKey: "/other" },
+		{ librarySectionID: undefined },
+		{ librarySectionID: "8" },
+		{ accountID: 100 },
+		{ grandparentKeyConflict: true },
+		{ ratingKeyConflict: true },
+	])("never probes an unbound history row %#", async (change) => {
+		const { client, read } = fixture([{ ...play, ...change }]);
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		expect(read).not.toHaveBeenCalled();
+	});
+	it("does not infer deletion or discard the catalog if metadata is unavailable", async () => {
+		const { client, read } = fixture();
+		read.mockRejectedValue(new Error("offline"));
+		const result = await collectPlexCacheLiveEvidence(client, "inst", silentLog);
+		expect(result.kind).toBe("positive-observation");
+		if (result.kind === "positive-observation")
+			expect(result.observation.rows).toMatchObject([{ watchedByUsers: "[]" }]);
+		expect(read).toHaveBeenCalledOnce();
 	});
 });
 
@@ -3861,7 +4388,7 @@ it("grants the same positive-only replacement path before and after blank-key re
 	]);
 });
 
-it("keeps known Personal Media history outside the new blank-key fallback", async () => {
+it("withholds a Personal Media assertion that collides with a current title", async () => {
 	const client = receiptCollectionClient({
 		sections: [
 			{ key: "7", title: "Shows", type: "show" },
@@ -3886,9 +4413,13 @@ it("keeps known Personal Media history outside the new blank-key fallback", asyn
 		],
 	});
 	const result = await collectPlexCacheLiveEvidence(client, "inst-1", silentLog);
-	expect(result.kind).toBe("authoritative-snapshot");
-	if (result.kind !== "authoritative-snapshot") return;
-	expect(result.snapshot.rows).toEqual([
+	expect(result.kind).toBe("positive-observation");
+	if (result.kind !== "positive-observation") return;
+	expect(result.observation.partialReasons).toContainEqual({
+		code: "historyItemsWithoutUsableMediaKey",
+		count: 1,
+	});
+	expect(result.observation.rows).toEqual([
 		expect.objectContaining({ ratingKey: "140", watchCount: 0, watchedByUsers: "[]" }),
 	]);
 });

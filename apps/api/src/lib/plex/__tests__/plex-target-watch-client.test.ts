@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { integrationHealth } from "../../validation/integration-health.js";
+import { schemaFingerprints } from "../../validation/schema-fingerprint.js";
+import { validationQuarantine } from "../../validation/validation-quarantine.js";
 import { PlexClient } from "../plex-client.js";
 
 const log = { warn: vi.fn() } as never;
@@ -24,9 +27,81 @@ function metadata(ratingKey: string, overrides: Record<string, unknown> = {}) {
 afterEach(() => {
 	vi.unstubAllGlobals();
 	vi.clearAllMocks();
+	integrationHealth.reset();
+	schemaFingerprints.reset();
+	validationQuarantine.clear();
 });
 
 describe("PlexClient target metadata", () => {
+	it("keeps watched keys out of shared validation categories for successful and rejected batches", async () => {
+		const first = "974163852";
+		const second = "974163853";
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(response({ Metadata: [metadata(first)] }))
+			.mockResolvedValueOnce(response({ Metadata: [metadata(second)] }))
+			.mockResolvedValueOnce(response({ Metadata: [{ ratingKey: first }] }));
+		vi.stubGlobal("fetch", fetchMock);
+		const client = new PlexClient("http://plex.test", "token", log);
+		for (const key of [first, second]) {
+			await expect(client.getTargetMetadataBatch([key])).resolves.toMatchObject([
+				{ ratingKey: key },
+			]);
+		}
+		await expect(client.getTargetMetadataBatch([first])).rejects.toThrow(
+			/Upstream validation failed/,
+		);
+		const category = "/library/metadata/:ids";
+		expect(integrationHealth.getByIntegration("plex")?.categories).toEqual({
+			[category]: { total: 3, validated: 2, rejected: 1 },
+		});
+		expect(Object.keys(schemaFingerprints.getAll().plex ?? {})).toEqual([category]);
+		const quarantined = validationQuarantine.getAll().plex?.map(({ raw: _raw, ...entry }) => entry);
+		expect(quarantined).toMatchObject([{ category }]);
+		expect(JSON.stringify(quarantined)).not.toMatch(/97416385[23]/);
+	});
+
+	it("never echoes history keys from failed metadata requests in warnings or errors", async () => {
+		const warn = vi.fn();
+		const keys = ["974163854", "974163855"];
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 503, statusText: keys.join(",") }))
+			.mockResolvedValueOnce(new Response("{", { headers: { "content-type": "application/json" } }))
+			.mockResolvedValueOnce(new Response(null, { headers: { "content-type": "text/plain" } }));
+		vi.stubGlobal("fetch", fetchMock);
+		const client = new PlexClient("http://plex.test", "token", { warn } as never);
+		for (const reason of [/503/, /invalid JSON/, /expected JSON/]) {
+			const failure = await client
+				.getTargetMetadataBatch(keys)
+				.catch((error: Error) => error.message);
+			expect(failure).toMatch(reason);
+			expect.soft(failure).not.toMatch(/97416385[45]/);
+		}
+		expect(warn.mock.calls).toEqual([
+			[{ status: 503, phase: "metadata" }, "Plex API non-OK response"],
+		]);
+	});
+
+	it.each([
+		{ librarySectionID: [7] },
+		{ librarySectionID: null },
+		{ librarySectionID: false },
+		{ ratingKey: " 9" },
+		{ parentRatingKey: " 8 " },
+	])("does not coerce a malformed episode binding %#", async (change) => {
+		const row = metadata("9", {
+			type: "episode",
+			guid: "plex://episode/9",
+			librarySectionID: 7,
+			parentRatingKey: "8",
+			grandparentRatingKey: "7",
+			...change,
+		});
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ Metadata: [row] })));
+		const plex = new PlexClient("http://plex.test", "token", log);
+		await expect(plex.getTargetMetadataBatch(["9"])).rejects.toThrow();
+	});
 	it("reads up to 100 target metadata records in one comma-separated request", async () => {
 		const ratingKeys = Array.from({ length: 100 }, (_, index) => `movie-${index + 1}`);
 		const fetchMock = vi
